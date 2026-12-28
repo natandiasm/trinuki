@@ -1,0 +1,190 @@
+--- a/src/host/fast_thread.hpp
++++ b/src/host/fast_thread.hpp
+@@ -0,0 +1,122 @@
++#pragma once
++
++// Android: the two threads a picture waits for (the one all the game's threads run on, the drawing worker) kept off the
++// slow cores. The system is asked first, by its performance hints (Android 12+, where the phone has them): it raises the
++// core and its frequency as needed. Where there are none, the thread is kept to the fast cores.
++// CTRN_FAST_CORES=1: kept to them in any case; 0: never.
++#if defined(__ANDROID__)
++#include <dirent.h>
++#include <dlfcn.h>
++#include <sched.h>
++#include <sys/resource.h>
++#include <sys/stat.h>
++#include <unistd.h>
++
++#include <algorithm>
++#include <atomic>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <string>
++#include <vector>
++
++namespace host {
++
++// how fast each core is (cpu_capacity, 1024 the fastest; else its highest frequency), 0 when the system does not say
++inline std::vector<long> core_speeds() {
++  std::vector<long> speeds;
++  for (long i = 0, n = std::min<long>(sysconf(_SC_NPROCESSORS_CONF), CPU_SETSIZE); i < n; ++i) {
++    long speed = 0;
++    for (const char* name : {"cpu_capacity", "cpufreq/cpuinfo_max_freq"}) {
++      const std::string path = "/sys/devices/system/cpu/cpu" + std::to_string(i) + "/" + name;
++      if (std::FILE* f = std::fopen(path.c_str(), "re")) {
++        if (std::fscanf(f, "%ld", &speed) != 1) speed = 0;
++        std::fclose(f);
++      }
++      if (speed > 0) break;
++    }
++    speeds.push_back(speed);
++  }
++  return speeds;
++}
++
++// the cores worth keeping a heavy thread to: those above the slowest kind. None when all are alike, when one is not
++// known (off, or not told: the two measures do not compare), or when fewer than two are fast: both threads on one core
++inline std::vector<int> fast_cores(const std::vector<long>& speeds) {
++  if (speeds.empty()) return {};
++  const auto [low, high] = std::minmax_element(speeds.begin(), speeds.end());
++  if (*low <= 0) return {};
++  std::vector<int> fast;
++  for (size_t i = 0; i < speeds.size(); ++i)
++    if (speeds[i] > *low + (*high - *low) / 4) fast.push_back(static_cast<int>(i));
++  return fast.size() < 2 ? std::vector<int>{} : fast;
++}
++
++class FastThread {
++  static constexpr int kPriority = -8;
++  static inline std::atomic<int> ours_[4]; // the threads raised on purpose
++
++public:
++  // on the thread itself; the time its work of one picture should take. `hinted`: it has a session of its own already
++  void begin(const char* role, int64_t target_ns, bool hinted = false) {
++    for (auto& tid : ours_)
++      if (int none = 0; tid.compare_exchange_strong(none, gettid())) break;
++    const bool raised = setpriority(PRIO_PROCESS, 0, kPriority) == 0;
++    if (!hinted && target_ns)
++      if (void* lib = dlopen("libandroid.so", RTLD_NOW)) {
++        const auto manager = reinterpret_cast<void* (*)()>(dlsym(lib, "APerformanceHint_getManager"));
++        const auto create = reinterpret_cast<void* (*)(void*, const int32_t*, size_t, int64_t)>(dlsym(lib, "APerformanceHint_createSession"));
++        report_ = reinterpret_cast<int (*)(void*, int64_t)>(dlsym(lib, "APerformanceHint_reportActualWorkDuration"));
++        const int32_t tid = gettid();
++        if (manager && create && report_)
++          if (void* m = manager()) session_ = create(m, &tid, 1, target_ns);
++      }
++    const char* asked = std::getenv("CTRN_FAST_CORES");
++    const bool keep = asked && *asked ? *asked == '1' : !hinted && !session_;
++    std::string kept;
++    if (keep)
++      if (const std::vector<int> cores = fast_cores(core_speeds()); !cores.empty()) {
++        cpu_set_t set;
++        CPU_ZERO(&set);
++        for (int c : cores) {
++          CPU_SET(c, &set);
++          kept += " " + std::to_string(c);
++        }
++        if (sched_setaffinity(0, sizeof set, &set) != 0) kept = " refused";
++      }
++    std::fprintf(stderr, "[%s] priority %s, performance hints %s, kept to the cores:%s\n", role, raised ? "raised" : "as it was",
++                 hinted || session_ ? "on" : "not there", kept.empty() ? " all" : kept.c_str());
++  }
++  bool hints() const { return session_ != nullptr; }
++  void worked(int64_t ns) { report_(session_, std::max<int64_t>(ns, 1)); }
++
++  // A thread starts with the priority and the cores of the one that made it: the shader compilers, which the drawing
++  // worker starts, would take the fast cores from the game. Those found with our priority are given back the usual one.
++  // Called now and then: one stat unless threads came or went
++  static void free_the_others() {
++    static nlink_t known = 0;
++    struct stat tasks{};
++    if (stat("/proc/self/task", &tasks) != 0 || tasks.st_nlink == known) return;
++    known = tasks.st_nlink;
++    DIR* list = opendir("/proc/self/task");
++    if (!list) return;
++    cpu_set_t every;
++    CPU_ZERO(&every);
++    for (long i = 0, n = std::min<long>(sysconf(_SC_NPROCESSORS_CONF), CPU_SETSIZE); i < n; ++i) CPU_SET(i, &every);
++    while (const dirent* e = readdir(list)) {
++      const int tid = std::atoi(e->d_name);
++      if (tid <= 0 || getpriority(PRIO_PROCESS, tid) != kPriority) continue;
++      if (std::any_of(std::begin(ours_), std::end(ours_), [&](auto& t) { return t.load() == tid; })) continue;
++      setpriority(PRIO_PROCESS, tid, 0);
++      sched_setaffinity(tid, sizeof every, &every);
++    }
++    closedir(list);
++  }
++
++private:
++  int (*report_)(void*, int64_t) = nullptr;
++  void* session_ = nullptr;
++};
++
++} // namespace host
++#endif
+--- a/src/host/gsp.cpp
++++ b/src/host/gsp.cpp
+@@ -1,4 +1,5 @@
+ #include "gsp.hpp"
++#include "fast_thread.hpp"
+ #include "savestate.hpp"
+ #include "profiler.hpp"
+ #include "trace.hpp"
+@@ -270,8 +271,8 @@
+     const int32_t tid = gettid();
+     if (manager && create && hint_report)
+       if (void* m = manager()) hint_session = create(m, &tid, 1, 4000000);
+-    std::fprintf(stderr, "[gsp-worker] performance hints: %s%c", hint_session ? "on" : "not there", 10);
+   }
++  FastThread().begin("gsp-worker", 0 /* asked above */, hint_session != nullptr);
+   int64_t hint_ns = 0;
+   int hint_lists = 0;
+   const bool per_image = std::getenv("CTRN_MPIT_DIRECT") != nullptr;
+--- a/src/host/kernel.cpp
++++ b/src/host/kernel.cpp
+@@ -1,5 +1,6 @@
+ #include "profiler.hpp"
+ #include "kernel.hpp"
++#include "fast_thread.hpp"
+ #include "savestate.hpp"
+ #include "rom.hpp"
+ 
+@@ -796,7 +797,27 @@
+   }
+ }
+ 
++#if defined(__ANDROID__)
++static FastThread& game_thread() {
++  static FastThread t; // the timekeeper's: with fibers, every game thread runs on it
++  return t;
++}
++#endif
++
+ void Kernel::pass() {
++#if defined(__ANDROID__)
++  if (fibers_ && !virtual_) { // the game's work of each 60th of a second, told to the system
++    static Clock::time_point told_at = Clock::now();
++    static double told_idle = 0;
++    static int times = 0;
++    if (const auto now = Clock::now(); now - told_at >= std::chrono::microseconds(16667)) {
++      const double idle = idle_seconds(), elapsed = std::chrono::duration<double>(now - told_at).count();
++      if (game_thread().hints()) game_thread().worked(static_cast<int64_t>(1e9 / 60 * std::max(0.0, 1 - (idle - told_idle) / elapsed)));
++      told_at = now, told_idle = idle;
++      if (++times % 15 == 0) FastThread::free_the_others();
++    }
++  }
++#endif
+   if (on_pass) on_pass();
+ #if defined(_WIN32)
+   for (void* f : dead_fibers_) DeleteFiber(f); // left for good (leave_fiber): never the one running this
+@@ -1114,6 +1135,9 @@
+ #endif
+   auto lock = this->lock();
+   if (virtual_) return virtual_keeper(lock);
++#if defined(__ANDROID__)
++  if (fibers_) game_thread().begin("game-thread", 8000000);
++#endif
+   while (!stopped_) {
+     pass();
+     if (!running_) {

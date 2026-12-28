@@ -42,17 +42,18 @@ STAGE=$(mktemp -d "$W/stage.XXXXXX"); trap 'rm -rf "${STAGE:?}"' EXIT # what thi
 echo "== native tools"
 L=$STAGE/lib/arm64-v8a; mkdir -p "$L"; cp "$W"/base/lib/arm64-v8a/*.so "$L"
 # the host (libmain.so: the 3DS's kernel and services, the frame rate) built from its published source with our changes,
-# against the official APK's engine. Flags of tools/release/faire_release.py: without a change it is that APK's own
+# against the official APK's engine. For any 64-bit ARM, tuned for small cores: phones without ARMv8.2 are still kept out by
+# the official engine alone
 H=$STAGE/host; mkdir -p "$H/src" "$H/pn" "$H/engine/SDL3"
 git -C "$W/ctrnative" archive HEAD | tar x -C "$H/src"
-for p in class-loader frame-rate device-script touch-controls; do patch -s -d "$H/src" -p1 < "$ROOT/patches/ctrnative-$p.patch"; done
+for p in class-loader frame-rate device-script touch-controls fast-cores; do patch -s -d "$H/src" -p1 < "$ROOT/patches/ctrnative-$p.patch"; done
 git -C "$W/picanative" archive $PICANATIVE include | tar x -C "$H/pn"
 patch -s -d "$H/pn" -p1 < "$ROOT/patches/picanative-engine-api.patch"
 cp "$L/libpicanative_engine.so" "$H/engine/"; cp "$L/libSDL3.so" "$H/engine/SDL3/"
 cmake -G Ninja -S "$H/src" -B "$H/build" -DCMAKE_BUILD_TYPE=Release -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-29 \
   -DCMAKE_TOOLCHAIN_FILE="$W/ndk/android-ndk-r29/build/cmake/android.toolchain.cmake" -DRECOMP_DIR="$W/3dsrecomp/abi" \
   -DPICANATIVE_DIR="$H/pn" -DPICANATIVE_ANDROID_BUILD="$H/engine" -DSDL3_INCLUDE="$W/SDL-release-3.4.10/include" \
-  -DCTRN_VERSION=$CTRN_TAG "-DCMAKE_CXX_FLAGS=-O3 -march=armv8.2-a -mtune=cortex-a710" > /dev/null
+  -DCTRN_VERSION=$CTRN_TAG "-DCMAKE_CXX_FLAGS=-O3 -march=armv8-a -mtune=cortex-a55" > /dev/null
 ninja -C "$H/build" --quiet
 "$NV/bin/llvm-strip" --strip-unneeded "$H/build/libmain.so" -o "$L/libmain.so"
 (cd "$W/3dsrecomp" && CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$CC cargo build -q --release --target aarch64-linux-android)
