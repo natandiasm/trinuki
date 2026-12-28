@@ -26,11 +26,12 @@
    }
    // CTRN_WARM_ONLY=1 (tools/ctrn.py, once the game is built): the pipelines made, kept in the GPU's disk cache, and
    // nothing run. The game's first launch then finds them there instead of compiling them (minutes for the games of
-@@ -704,6 +714,31 @@
+@@ -704,6 +714,33 @@
                                   : name == "top"  ? PN_LAYOUT_TOP_ONLY : name == "auto" ? PN_LAYOUT_AUTO : PN_LAYOUT_STACKED);
    }
    apply_look(settings_look);
 +#if defined(__ANDROID__)
++  bool always_60 = std::getenv("CTRN_FPS_ALWAYS") && std::atoi(std::getenv("CTRN_FPS_ALWAYS")) != 0;
 +  // the settings changed over the game (GameActivity.java), under the names the variables above have
 +  const auto read_changes = [&](std::map<std::string, std::string>& to) {
 +    const auto number = [&](const char* name, int none) { return to[name].empty() ? none : std::atoi(to[name].c_str()); };
@@ -46,6 +47,7 @@
 +    l.upscale = number("PN_TEXTURE_UPSCALE", 1);
 +    l.anisotropy = number("PN_ANISOTROPY", 0);
 +    l.target_fps = fps == "auto" ? 144 : number("CTRN_FPS", 0); // ("original": 0)
++    always_60 = number("CTRN_FPS_ALWAYS", 0) != 0;
 +    float top[4], bottom[4];
 +    if (name == "custom" && std::sscanf(to["CTRN_LAYOUT_TOP"].c_str(), "%f,%f,%f,%f", &top[0], &top[1], &top[2], &top[3]) == 4 &&
 +        std::sscanf(to["CTRN_LAYOUT_BOTTOM"].c_str(), "%f,%f,%f,%f", &bottom[0], &bottom[1], &bottom[2], &bottom[3]) == 4)
@@ -58,7 +60,7 @@
  
    host::Kernel kernel(memory, module);
  #if defined(_WIN32)
-@@ -1667,6 +1702,22 @@
+@@ -1667,6 +1704,22 @@
        default: break;
        }
      }
@@ -81,8 +83,13 @@
      // F1: the settings over the game, the game paused (its threads wait for the kernel's lock, the sound too)
      if (window && host::overlay_asked(input.buttons)) {
        stop_presenter();
-@@ -2003,7 +2054,7 @@
+@@ -2001,14 +2054,18 @@
+         double display_hz = pn_display_refresh_hz();
+         if (display_hz <= 0.0) display_hz = pn_window_display_hz(window);
          const int before = governor.fps();
++#if defined(__ANDROID__)
++        governor.set_always(always_60);
++#endif
          // a window over two seconds long: the app was in the background, or a menu was open
          const int fps = seconds < 2.0 ? governor.window(steps_hz, shown_hz, display_hz) : before;
 -        static const bool rates = std::getenv("CTRN_RATE_FRAMES") && *std::getenv("CTRN_RATE_FRAMES");
@@ -90,6 +97,12 @@
          if (rates || fps != before) {
            std::printf("[fps] shown %.1f/s, the game %.1f/s, asked %d, limit %d, display %.1f%s\n", shown_hz, steps_hz, before,
                        governor.limit(), display_hz, fps == before ? "" : fps > before ? ": higher" : ": lower");
+           std::fflush(stdout);
+         }
++        if (governor.failing()) std::printf("[fps] 60 does not hold: the game's own rate is %.0f\n", governor.nominal()), std::fflush(stdout);
+         if (fps != before) sync_fps_mode(fps, true);
+         since = now, given_at = given, steps_at = steps, made = 0;
+       }
 --- a/src/host/android.cpp
 +++ b/src/host/android.cpp
 @@ -19,6 +19,8 @@

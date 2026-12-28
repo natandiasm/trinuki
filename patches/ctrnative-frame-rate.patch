@@ -168,7 +168,7 @@
    cmdlist_mode_ = false;
 --- /dev/null
 +++ b/src/host/fps_governor.hpp
-@@ -0,0 +1,99 @@
+@@ -0,0 +1,120 @@
 +#pragma once
 +
 +// The rate the pictures are shown at: the highest that holds, for any game. The game's own speed is never touched: what
@@ -193,6 +193,14 @@
 +    good_ = bad_ = 0, settling_ = 2, since_climb_ = kLong, wait_ = kFirst;
 +  }
 +  int limit() const { return limit_; }
++  // always: 60 whatever happens, for a player who prefers it to a rate that changes
++  void set_always(bool always) {
++    if (always_ == always) return;
++    always_ = always, settling_ = 2, good_ = bad_ = 0, since_climb_ = kLong, wait_ = kFirst;
++    failed_.fill(false);
++  }
++  // always at 60, and the game slowed or its pictures late for most of the last windows
++  bool failing() const { return always_ && now_ > 0 && std::count(failed_.begin(), failed_.end(), true) >= 10; }
 +  int fps() const { return now_; }
 +  double nominal() const { return nominal_; }
 +
@@ -205,6 +213,13 @@
 +    recent_[at_++ % recent_.size()] = steps_hz;
 +    const double peak = *std::max_element(recent_.begin(), recent_.end());
 +    nominal_ = 60.0 / std::max(1.0, std::round(60.0 / peak)); // 60, 30, 20, 15
++    if (always_) {
++      now_ = allowed(60) ? 60 : 0; // 0: the game makes its 60 itself
++      const bool bad = settling_ == 0 && now_ > 0 && (steps_hz < 0.85 * nominal_ || shown_hz < 0.85 * now_);
++      if (settling_ > 0) --settling_;
++      failed_[at_ % failed_.size()] = bad;
++      return now_;
++    }
 +    if (!allowed(now_)) { // the game went to 60 steps by itself (a menu), the display to another rate
 +      now_ = below(now_), good_ = bad_ = 0, settling_ = 1;
 +      return now_;
@@ -214,9 +229,12 @@
 +    const bool slowed = steps_hz < 0.93 * nominal_ || (since_climb_ <= 5 && steps_hz < 0.95 * before_);
 +    const bool missed = now_ > 0 && shown_hz < 0.93 * now_;
 +    if (slowed || missed) {
++      const bool firm = now_ > 0 && good_ >= kFirm; // it held until now: a heavy moment, most likely
++      if (++bad_ < (firm ? 4 : 2) && now_ > 0) return now_;
 +      good_ = 0;
-+      if (++bad_ < 2 || now_ == 0) return now_;
++      if (now_ == 0) return now_;
 +      if (since_climb_ <= 10) wait_ = std::min(wait_ * 2, kMost);
++      else if (firm) wait_ = kFirst;
 +      now_ = below(now_), bad_ = 0, settling_ = 1, since_climb_ = kLong;
 +      return now_;
 +    }
@@ -233,6 +251,7 @@
 +
 +private:
 +  static constexpr int kFirst = 8, kMost = 240; // windows held before a higher rate is tried, at first and at most
++  static constexpr int kFirm = 20;              // good windows after which a rate is not left at the first bad ones
 +  static constexpr int kLong = 120;             // windows a rate tried has to hold to be trusted
 +  static constexpr std::array<int, 4> kRates{60, 90, 120, 144};
 +
@@ -264,6 +283,8 @@
 +  int good_ = 0, bad_ = 0, settling_ = 0, since_climb_ = kLong, wait_ = kFirst;
 +  double display_ = 0, nominal_ = 30, before_ = 0;
 +  std::array<double, 20> recent_{};
++  bool always_ = false;
++  std::array<bool, 15> failed_{};
 +  size_t at_ = 0;
 +};
 +

@@ -40,6 +40,7 @@ final class Settings {
     }
   }
 
+  private static final String ALWAYS_60 = "always60";
   private static final String[] NO_YES = {"off", "on"}, OFF_ON = {"Off", "On"};
 
   private static String[] v(String... s) { return s; }
@@ -60,9 +61,9 @@ final class Settings {
         "How many times the 3DS's resolution. Higher is sharper and heavier. Lower it if the game runs slow."),
     new Option("ssaa", "Smooth edges", 0, v("1", "2"), v("Off", "2×"),
         "Draws at twice the resolution, then scales down: no more jagged edges on 3D objects. Quite heavy."),
-    new Option("fps", "Frame rate", 5, v("original", "60", "90", "120", "144", "auto"),
-        v("Original", "Up to 60 FPS", "Up to 90 FPS", "Up to 120 FPS", "Up to 144 FPS", "Automatic"),
-        "Above the game's own rate, the engine makes the frames in between; the game's speed never changes. “Automatic” starts at 60 and goes higher when this device holds it, lower when it does not. “Original” shows the game's own frames only."),
+    new Option("fps", "Frame rate", 6, v("original", ALWAYS_60, "60", "90", "120", "144", "auto"),
+        v("Original", "Always 60 FPS", "Up to 60 FPS", "Up to 90 FPS", "Up to 120 FPS", "Up to 144 FPS", "Automatic"),
+        "Above the game's own rate, the engine makes the frames in between; the game's speed does not change. “Automatic” starts at 60 and goes higher when this device holds it, lower when it does not. “Always 60 FPS” never goes lower: where it is too much for this device, the game itself slows down. “Original” shows the game's own frames only."),
     new Option("compatible", "Compatible graphics", 0, NO_YES, OFF_ON,
         "Try it if a game closes when a 3D scene starts, which some phones' graphics drivers cause. Slower: the engine then uses one general shader in place of one for each material."),
     new Option("fast_cores", "Fast cores", 0, v("auto", "on", "off"), v("Automatic", "Always", "Never"),
@@ -128,7 +129,7 @@ final class Settings {
   }
 
   private static boolean offered(Option o, int i) {
-    return !o.key.equals("fps") || o.values[i].equals("original") || o.values[i].equals("auto") || Integer.parseInt(o.values[i]) <= displayRate + 1; // (59.94 is 60)
+    return !o.key.equals("fps") || !o.values[i].matches("[0-9]+") || Integer.parseInt(o.values[i]) <= displayRate + 1; // (59.94 is 60)
   }
 
   private static Option option(String key) {
@@ -227,7 +228,9 @@ final class Settings {
     l.add("PN_TEXTURE_UPSCALE=" + orElse(value("texture_upscale"), "1"));
     l.add("CTRN_SSAA=" + orElse(value("ssaa"), "1"));
     l.add("CTRN_PAD_REMAP=" + raw("pad"));
-    l.add("CTRN_FPS=" + orElse(value("fps"), "original"));
+    boolean always = value("fps").equals(ALWAYS_60);
+    l.add("CTRN_FPS=" + (always ? "60" : orElse(value("fps"), "original")));
+    l.add("CTRN_FPS_ALWAYS=" + (always ? "1" : ""));
     // the engine has no counter on the screen, but writes its rate to host.log each second: GameActivity shows it
     l.add("CTRN_SHOW_RATES=1");
     return l;
