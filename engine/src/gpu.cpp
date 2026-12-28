@@ -77,23 +77,32 @@ bool create(Context& context, std::string& error, wgpu::BackendType backend) {
   wgpu::RequestAdapterOptions options{};
   options.powerPreference = wgpu::PowerPreference::HighPerformance;
   options.backendType = backend;
+#if defined(__ANDROID__)
+  // left to choose, Dawn may take its Null backend, which draws nothing, over a Vulkan device it ranks low
+  if (backend == wgpu::BackendType::Undefined) options.backendType = wgpu::BackendType::Vulkan;
+#endif
   wait(context, context.instance.RequestAdapter(
                     &options, wgpu::CallbackMode::WaitAnyOnly,
                     [&](wgpu::RequestAdapterStatus status, wgpu::Adapter adapter, wgpu::StringView message) {
                       if (status == wgpu::RequestAdapterStatus::Success) {
                         context.adapter = std::move(adapter);
                       } else {
-                        error = std::string(message.data, message.length);
+                        error = std::string(std::string_view(message));
                       }
                     }));
   if (!context.adapter) {
-    if (error.empty()) error = "no GPU adapter";
+    if (error.empty()) error = "no usable GPU driver (Vulkan 1.1 is needed)";
     return false;
   }
   wgpu::AdapterInfo info;
   context.adapter.GetInfo(&info);
   context.adapter_name = std::string(info.device.data, info.device.length);
   context.backend = info.backendType;
+
+  if (context.backend == wgpu::BackendType::Null && backend != wgpu::BackendType::Null) {
+    error = "no usable GPU driver (Vulkan 1.1 is needed)";
+    return false;
+  }
 
   // depth and stencil the engine copies to and from the game's memory
   std::vector<wgpu::FeatureName> features_wanted;
@@ -118,13 +127,13 @@ bool create(Context& context, std::string& error, wgpu::BackendType backend) {
   device_descriptor.requiredFeatures = features_wanted.data();
   device_descriptor.SetUncapturedErrorCallback(
       [](const wgpu::Device&, wgpu::ErrorType type, wgpu::StringView message) {
-        std::fprintf(stderr, "WebGPU error %d: %.*s\n", static_cast<int>(type), static_cast<int>(message.length),
-                     message.data);
+        std::fprintf(stderr, "WebGPU error %d: %.*s\n", static_cast<int>(type), static_cast<int>(std::string_view(message).size()),
+                     message.data ? message.data : "");
       });
   device_descriptor.SetDeviceLostCallback(
       wgpu::CallbackMode::AllowSpontaneous, [](const wgpu::Device&, wgpu::DeviceLostReason reason, wgpu::StringView message) {
         if (reason != wgpu::DeviceLostReason::Destroyed)
-          std::fprintf(stderr, "WebGPU device lost: %.*s\n", static_cast<int>(message.length), message.data);
+          std::fprintf(stderr, "WebGPU device lost: %.*s\n", static_cast<int>(std::string_view(message).size()), message.data ? message.data : "");
       });
   wait(context, context.adapter.RequestDevice(
                     &device_descriptor, wgpu::CallbackMode::WaitAnyOnly,
@@ -132,7 +141,7 @@ bool create(Context& context, std::string& error, wgpu::BackendType backend) {
                       if (status == wgpu::RequestDeviceStatus::Success) {
                         context.device = std::move(device);
                       } else {
-                        error = std::string(message.data, message.length);
+                        error = std::string(std::string_view(message));
                       }
                     }));
   if (!context.device) {

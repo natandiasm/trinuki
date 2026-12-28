@@ -1062,7 +1062,7 @@ void Renderer::start_pipeline(const Recipe& recipe) {
         if (!making.empty()) std::filesystem::remove(making, ignored);
         if (status != wgpu::CreatePipelineAsyncStatus::Success) {
           ++stats_.shader_errors;
-          if (errors.size() < 3) errors.push_back(std::string(message.data, message.length) + "\n--- WGSL ---\n" + source);
+          if (errors.size() < 3) errors.push_back(std::string(std::string_view(message)) + "\n--- WGSL ---\n" + source);
         }
         pipelines_[id] = std::move(ready);
       });
