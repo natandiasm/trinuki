@@ -83,6 +83,8 @@ More memory makes converting a game faster.
 
 - Package: `io.github.natandiasm.trinuki`; it installs beside the official app instead of replacing it.
 - Games, saves and logs: `Android/data/io.github.natandiasm.trinuki/files` (`host.log`, and `host.log.1` for the previous run).
+- A game stopped? On its page, **More > Save problem report** makes a zip to attach to an issue: logs and phone details, no
+  ROM or saves.
   Uninstalling the app deletes them.
 
 ## Building
