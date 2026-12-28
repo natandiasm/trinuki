@@ -40,6 +40,7 @@ public final class GameActivity extends fr.portnatif.sm3dl.MainActivity {
   private static final Pattern READY = Pattern.compile("pipeline ready after [0-9.]+ ms \\((\\d+) compiling\\)");
   private static final Pattern MADE = Pattern.compile("\\[picanative\\] (?:specialised|generic) pipeline made in ");
   private static final Pattern EARLIER = Pattern.compile("\\[host\\] ([1-9]\\d*) GPU pipelines of earlier runs");
+  private static final Pattern LEFT = Pattern.compile("\\[host\\] earlier pipelines left (\\d+)");
   private static final Pattern UNDER_WAY = Pattern.compile("\\[host\\] command list (under way|over)");
   private static final int LOOK = 250, LINGER = 1500; // ms
   private TextView fps, shaders;
@@ -178,6 +179,7 @@ public final class GameActivity extends fr.portnatif.sm3dl.MainActivity {
       if ((m = RATE.matcher(line)).find()) rate = String.format(Locale.ROOT, "%.0f FPS", Double.parseDouble(m.group(1)));
       else if ((m = AHEAD.matcher(line)).find()) note = "Preparing shaders: " + m.group(1) + " of " + m.group(2);
       else if ((m = EARLIER.matcher(line)).find()) note = "Loading shaders: " + m.group(1);
+      else if ((m = LEFT.matcher(line)).find()) note = "Preparing shaders: " + m.group(1) + " left";
       else if ((m = READY.matcher(line)).find()) {
         int left = Integer.parseInt(m.group(1)) - 1; // (the one ready is still counted)
         note = left > 0 ? "Compiling shaders: " + left + " left" : "Shaders compiled";
