@@ -68,6 +68,8 @@ cmake -G Ninja -S "$H/src" -B "$H/build" -DCMAKE_BUILD_TYPE=Release -DANDROID_AB
   -DCTRN_VERSION=$CTRN_TAG "-DCMAKE_CXX_FLAGS=-O3 -march=armv8-a -mtune=cortex-a55" > /dev/null
 ninja -C "$H/build" --quiet
 "$NV/bin/llvm-strip" --strip-unneeded "$H/build/libmain.so" -o "$L/libmain.so"
+# the name Java looks for: another one is an error only once a button is touched
+"$NV/bin/llvm-nm" -D "$L/libmain.so" | grep ' T Java_trinuki_menu_TouchControls_hold$' > /dev/null || { echo "libmain.so: no TouchControls.hold"; exit 1; }
 (cd "$W/3dsrecomp" && CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$CC cargo build -q --release --target aarch64-linux-android)
 cp "$W/3dsrecomp/target/aarch64-linux-android/release/3dsrecomp" "$L/lib3dsrecomp.so"
 $CC -O2 -Wall -DTOOL='"clang"' "$ROOT/native/launcher.c" -o "$L/libclang.so"

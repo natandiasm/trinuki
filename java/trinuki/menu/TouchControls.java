@@ -95,8 +95,8 @@ final class TouchControls implements InputManager.InputDeviceListener {
     held = all;
     try {
       hold(all, padX, padY);
-    } catch (UnsatisfiedLinkError e) {
-      // the engine is not loaded yet
+    } catch (UnsatisfiedLinkError e) { // the engine is not loaded yet
+      android.util.Log.w("Trinuki", "touch controls: " + e.getMessage());
     }
   }
 
