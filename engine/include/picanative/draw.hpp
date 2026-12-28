@@ -58,10 +58,15 @@ struct Config {
   bool stencil = false;
   uint32_t stencil_test = 0, stencil_op = 0; // function and masks (reference is per draw), ops
   uint32_t cull = 0;
+  // what few draws use, told apart by features(): the key and the shaders of the others have no trace of it
+  bool clip_plane = false;                 // 0x047: the game's own clipping plane
   // the fragment stage read from the draw's uniforms (DrawUniforms::general) rather than written out for it: one
   // shader for all, slower to run, there while the draw's own compiles or where a driver cannot compile that one
   bool general = false;
 
+  uint32_t features() const {
+    return (clip_plane ? 1u : 0u);
+  }
   bool can_be_general() const { return proctex == 0; }
   Config as_general() const; // the draws the same general pipeline can do have the same one
   std::vector<uint32_t> key() const;
@@ -103,6 +108,8 @@ struct alignas(16) DrawUniforms {
   uint32_t general_lut[4];     // absolute, input, scale
   uint32_t general_flags[2][4];
   float lights[8][9][4];       // specular0, specular1, diffuse, ambient, position, direction, spot, distance(bias, scale), number
+  // declared only in the shaders of the draws with features() (kDrawExtra)
+  float clip_plane[4];
 };
 
 // the texture improvements (off by default), from PN_ANISOTROPY and PN_MIPMAPS; Renderer::set_texture_options

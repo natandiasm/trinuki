@@ -583,7 +583,10 @@ std::vector<uint32_t> Config::key() const {
                      light_config1});
   k.insert(k.end(), light_flags, light_flags + 8);
   k.insert(k.end(), {lut_absolute, lut_input, lut_scale, logic_mode, blend, color_mask, depth_test, depth_write,
-                     stencil, stencil_test, stencil_op, cull, proctex, proctex_coord, proctex_mode, proctex_lut,
+                     stencil, stencil_test, stencil_op, cull});
+  // two words more, where no other key has the same length (a field is four)
+  if (const uint32_t more = features()) k.insert(k.end(), {0x4D4F5245u, more});
+  k.insert(k.end(), {proctex, proctex_coord, proctex_mode, proctex_lut,
                      proctex_offset, general});
   return k;
 }
@@ -663,6 +666,7 @@ Config configure(const pica::State& state, const vertex::Layout& layout) {
     }
   }
   c.cull = r[0x040] & 3;
+  c.clip_plane = r[0x047] & 1;
   forget_unread(c);
   return c;
 }
@@ -704,16 +708,32 @@ const char* kVOut = R"(struct VOut {
 }
 )";
 
+// what features() add to both
+const char* kDrawExtra = R"(  clip_plane: vec4f,
+)";
+
+std::string draw_struct(const Config& c) {
+  std::string text = kDrawStruct;
+  if (c.features()) text.insert(text.find("}\n"), kDrawExtra);
+  return text;
+}
+
+std::string vout_struct(const Config& c) {
+  std::string text = kVOut;
+  if (c.clip_plane) text.insert(text.find("}\n"), "  @location(6) clip: f32,\n");
+  return text;
+}
+
 } // namespace
 
 std::string vertex_wgsl(const Config& c, const std::string& program) {
   std::ostringstream w;
   w << shadergen::kVertexUniformsWgsl;
-  w << kDrawStruct;
+  w << draw_struct(c);
   w << "@group(0) @binding(0) var<uniform> vsu: PicaVsUniforms;\n"
        "@group(0) @binding(2) var<storage, read> arena: array<u32>;\n";
   w << program;
-  w << kVOut;
+  w << vout_struct(c);
   // the four bytes from any address
   w << "fn word(a: u32) -> u32 {\n  let s = (a & 3u) * 8u;\n  let low = arena[a >> 2u];\n"
        "  if (s == 0u) { return low; }\n  return (low >> s) | (arena[(a >> 2u) + 1u] << (32u - s));\n}\n";
@@ -772,6 +792,7 @@ std::string vertex_wgsl(const Config& c, const std::string& program) {
   w << "  vout.quaternion = vec4f(" << pick(s.slots[4]) << ", " << pick(s.slots[5]) << ", " << pick(s.slots[6])
     << ", " << pick(s.slots[7]) << ");\n";
   w << "  vout.view = vec3f(" << pick(s.slots[18]) << ", " << pick(s.slots[19]) << ", " << pick(s.slots[20]) << ");\n";
+  if (c.clip_plane) w << "  vout.clip = dot(dr.clip_plane, pos);\n";
   w << "  return vout;\n}\n";
   return w.str();
 }
@@ -1019,6 +1040,7 @@ Config Config::as_general() const {
   g.logic_mode = logic_mode == 0 || logic_mode == 7 ? logic_mode : 1; // what the fixed functions make of it
   g.blend = blend, g.color_mask = color_mask, g.depth_test = depth_test, g.depth_write = depth_write;
   g.stencil = stencil, g.stencil_test = stencil_test, g.stencil_op = stencil_op, g.cull = cull;
+  g.clip_plane = clip_plane;
   g.general = true;
   return g;
 }
@@ -1041,9 +1063,21 @@ void fill_general(const Config& c, DrawUniforms& du) {
   for (int i = 0; i < 8; ++i) du.general_flags[i / 4][i % 4] = c.light_flags[i];
 }
 
+namespace {
+
+// the general fragment stage of a draw with features(): the same text, with them in it
+std::string general_wgsl(const Config& c) {
+  std::string text = kGeneralWgsl;
+  const std::string start = "@fragment fn fs(inp: VOut) -> FOut {\n";
+  if (c.clip_plane) text.insert(text.find(start) + start.size(), "  if (inp.clip < 0.0) { discard; }\n");
+  return text;
+}
+
+} // namespace
+
 std::string fragment_wgsl(const Config& c) {
   std::ostringstream w;
-  w << kDrawStruct;
+  w << draw_struct(c);
   w << "@group(0) @binding(3) var<storage, read> lut_data: array<vec2f>;\n"
        "@group(1) @binding(0) var tex0: texture_2d<f32>;\n"
        "@group(1) @binding(1) var tex1: texture_2d<f32>;\n"
@@ -1051,7 +1085,7 @@ std::string fragment_wgsl(const Config& c) {
        "@group(1) @binding(3) var smp0: sampler;\n"
        "@group(1) @binding(4) var smp1: sampler;\n"
        "@group(1) @binding(5) var smp2: sampler;\n";
-  w << kVOut;
+  w << vout_struct(c);
   // fragment stage
   w << "fn border(mode: u32) -> bool { return mode == 1u || mode == 5u; }\n"
        "fn compare(function: u32, a: f32, b: f32) -> bool {\n"
@@ -1066,13 +1100,14 @@ std::string fragment_wgsl(const Config& c) {
          "fn rate(uv: vec2f, size: vec4u) -> f32 {\n  let scaled = uv * vec2f(f32(size.x), f32(size.y));\n"
          "  let dx = dpdx(scaled);\n  let dy = dpdy(scaled);\n"
          "  return 0.5 * log2(max(dot(dx, dx), dot(dy, dy)));\n}\n"
-      << kGeneralWgsl << (c.plain_depth ? "" : "  fout.depth = floor(d * 16777215.0) / 16777215.0;\n") << "  return fout;\n}\n";
+      << general_wgsl(c) << (c.plain_depth ? "" : "  fout.depth = floor(d * 16777215.0) / 16777215.0;\n") << "  return fout;\n}\n";
     return w.str();
   }
   if (c.lighting) w << lighting_function(c);
   if (c.proctex) w << proctex_function(c);
   w << "struct FOut {\n  @location(0) color: vec4f,\n" << (c.plain_depth ? "" : "  @builtin(frag_depth) depth: f32,\n") << "}\n";
   w << "@fragment fn fs(inp: VOut) -> FOut {\n";
+  if (c.clip_plane) w << "  if (inp.clip < 0.0) { discard; }\n";
   w << "  let color = clamp(inp.color, vec4f(0.0), vec4f(1.0));\n";
   w << "  var t0 = vec4f(0.0, 0.0, 0.0, 1.0);\n  var t1 = t0;\n  var t2 = t0;\n  let t3 = "
     << (c.proctex == 0 ? "t0" : c.proctex_coord == 0 ? "proctex(inp.uv01.xy)" : c.proctex_coord == 1 ? "proctex(inp.uv01.zw)" : "proctex(inp.uv2)") << ";\n";

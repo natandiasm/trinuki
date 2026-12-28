@@ -1570,6 +1570,9 @@ void Renderer::record(const pica::State& state, bool indexed, const std::vector<
     du.lut[0] = at;
     du.lut[1] = at + 24 * 256;
   }
+  if (config.features()) {
+    for (int k = 0; k < 4; ++k) du.clip_plane[k] = f24(r[0x048 + k]);
+  }
   if (config.proctex) {
     const auto& tables = state.proctex_tables;
     std::vector<uint32_t> content;
