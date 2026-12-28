@@ -22,7 +22,7 @@ constexpr char kMagic[8] = {'P', 'N', 'V', 'S', 'W', 'G', 'S', 'L'};
 
 } // namespace
 
-std::vector<pica::ShaderUnit> read_dvlb(const uint8_t* data, size_t size, uint32_t& geometry) {
+std::vector<pica::ShaderUnit> read_dvlb(const uint8_t* data, size_t size, uint32_t& geometry, uint64_t*) {
   std::vector<pica::ShaderUnit> units;
   bool ok = size >= 8 && std::memcmp(data, "DVLB", 4) == 0;
   const uint32_t shaders = u32(data, size, 4, ok);

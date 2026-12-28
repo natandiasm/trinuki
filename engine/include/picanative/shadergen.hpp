@@ -41,7 +41,9 @@ pica::ShaderUnit reachable(const pica::ShaderUnit& unit);
 // Translation ahead of time. The vertex programs of a shader binary (DVLB, a
 // .shbin): one unit per vertex shader (DVLE), its code and descriptors where
 // the game uploads them (from 0); geometry shaders are only counted.
-std::vector<pica::ShaderUnit> read_dvlb(const uint8_t* data, size_t size, uint32_t& geometry);
+// The last parameter is not used: it keeps the name this function has in the engine ctrnative ships, for a translator
+// linked to either.
+std::vector<pica::ShaderUnit> read_dvlb(const uint8_t* data, size_t size, uint32_t& geometry, uint64_t* = nullptr);
 
 // program_key → vertex_function(unit, "vsu"), kept in a file. Loading fails
 // (with the reason) for a missing file or one another build of this

@@ -5,6 +5,7 @@
 #include "picanative/transfer.hpp"
 
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <string>
@@ -32,45 +33,53 @@ pn_engine* pn_create_ex(pn_map_fn map, void* user, uint32_t flags, char* error, 
 
 void pn_destroy(pn_engine* engine) { delete engine; }
 
-void pn_set_resolution_scale(pn_engine* e, uint32_t scale) { e->renderer->set_scale(scale); }
-void pn_set_texture_options(pn_engine* e, int anisotropy, int mipmaps) { e->renderer->set_texture_options(anisotropy, mipmaps != 0); }
+void pn_set_resolution_scale(pn_engine* e, uint32_t scale) { Hold hold(e->lock); e->renderer->set_scale(scale); }
+void pn_set_texture_options(pn_engine* e, int anisotropy, int mipmaps) { Hold hold(e->lock); e->renderer->set_texture_options(anisotropy, mipmaps != 0); }
 
-void pn_command_list(pn_engine* e, uint32_t address, uint32_t size) { e->renderer->command_list(address, size); }
+void pn_command_list(pn_engine* e, uint32_t address, uint32_t size) { Hold hold(e->lock); e->renderer->command_list(address, size); }
 
 void pn_memory_fill(pn_engine* e, uint32_t start, uint32_t end, uint32_t value, uint32_t width) {
+  Hold hold(e->lock);
   e->renderer->memory_fill(start, end, value, width);
 }
 
 void pn_display_transfer(pn_engine* e, uint32_t input, uint32_t output, uint32_t input_dimensions,
                          uint32_t output_dimensions, uint32_t flags) {
+  Hold hold(e->lock);
   e->renderer->display_transfer(input, output, input_dimensions, output_dimensions, flags);
 }
 
 void pn_texture_copy(pn_engine* e, uint32_t input, uint32_t output, uint32_t size, uint32_t input_gap,
                      uint32_t output_gap) {
+  Hold hold(e->lock);
   e->renderer->texture_copy(input, output, size, input_gap, output_gap);
 }
 
-void pn_sync_for_cpu(pn_engine* e, uint32_t address, uint32_t size) { e->renderer->sync(address, size); }
-void pn_cpu_wrote(pn_engine* e, uint32_t address, uint32_t size) { e->renderer->before_cpu_write(address, size); }
+void pn_sync_for_cpu(pn_engine* e, uint32_t address, uint32_t size) { Hold hold(e->lock); e->renderer->sync(address, size); }
+void pn_cpu_wrote(pn_engine* e, uint32_t address, uint32_t size) { Hold hold(e->lock); e->renderer->before_cpu_write(address, size); }
 
 void pn_set_pending_hook(pn_engine* e, pn_pending_fn hook, void* user) {
+  Hold hold(e->lock);
   if (hook) e->renderer->on_pending = [hook, user](uint32_t address, uint32_t size, bool pending) { hook(user, address, size, pending); };
   else e->renderer->on_pending = nullptr;
 }
 
 void pn_set_native_operations(pn_engine* e, pn_native_fn run, void* user) {
+  Hold hold(e->lock);
   if (run) e->renderer->processor().on_native = [run, user](uint32_t operation) { run(user, operation); };
   else e->renderer->processor().on_native = nullptr;
 }
 
 void pn_write_register(pn_engine* e, uint32_t reg, uint32_t value, uint32_t mask) {
+  Hold hold(e->lock);
   e->renderer->processor().write(reg, value, mask);
 }
 void pn_run_program(pn_engine* e, const uint32_t* words, uint32_t count) {
+  Hold hold(e->lock);
   e->renderer->processor().run_program(words, count);
 }
 void pn_print_register_stats(pn_engine* e) {
+  Hold hold(e->lock);
   e->renderer->processor().print_register_stats();
   const auto& s = e->renderer->stats();
   if (std::getenv("PN_REG_STATS"))
@@ -79,26 +88,31 @@ void pn_print_register_stats(pn_engine* e) {
                  s.submit_draws);
 }
 void pn_vertex_uniforms(pn_engine* e, uint32_t first, const uint32_t* words, uint32_t count) {
+  Hold hold(e->lock);
   e->renderer->processor().vertex_uniforms(first, words, count);
 }
 
 void pn_geometry_uniforms(pn_engine* e, uint32_t first, const uint32_t* words, uint32_t count) {
+  Hold hold(e->lock);
   e->renderer->processor().vertex_uniforms(first, words, count, true);
 }
 
 void pn_texture_times(pn_engine* e, double out[4], uint64_t* calls) {
+  Hold hold(e->lock);
   const auto& s = e->renderer->stats();
   out[0] = s.tex_writeback, out[1] = s.tex_known, out[2] = s.tex_hash, out[3] = s.tex_decode;
   calls[0] = s.tex_calls, calls[1] = s.textures_decoded, calls[2] = s.flushes, calls[3] = s.passes;
 }
 
 void pn_times(pn_engine* e, double out[7]) {
+  Hold hold(e->lock);
   const auto& s = e->renderer->stats();
   const double times[7] = {s.record, s.textures, s.pipelines_time, s.encode, s.wait, s.store, s.load};
   for (int i = 0; i < 7; ++i) out[i] = times[i];
 }
 
 void pn_print_stats(pn_engine* e) {
+  Hold hold(e->lock);
   const auto& s = e->renderer->stats();
   std::printf("[picanative] pipelines made ahead %llu; textures read from color buffers on the GPU %llu (seen by format "
               "RGBA8 %llu, RGB8 %llu, RGB5A1 %llu, RGB565 %llu, RGBA4 %llu); write-backs merged %llu\n",
@@ -112,10 +126,12 @@ void pn_print_stats(pn_engine* e) {
 }
 
 uint32_t pn_warm_pipelines(pn_engine* e, const char* path) {
+  Hold hold(e->lock);
   return static_cast<uint32_t>(e->renderer->warm_pipelines(path));
 }
 
 int pn_load_shaders(pn_engine* e, const char* path, char* error, uint32_t error_size) {
+  Hold hold(e->lock);
   std::string message;
   if (e->renderer->load_translations(path, message)) return 1;
   if (error && error_size) std::snprintf(error, error_size, "%s", message.c_str());
@@ -123,6 +139,7 @@ int pn_load_shaders(pn_engine* e, const char* path, char* error, uint32_t error_
 }
 
 void pn_shader_stats(pn_engine* e, uint64_t out[3]) {
+  Hold hold(e->lock);
   const auto& s = e->renderer->stats();
   out[0] = s.programs_ahead;
   out[1] = s.programs_translated;
@@ -130,10 +147,54 @@ void pn_shader_stats(pn_engine* e, uint64_t out[3]) {
 }
 
 void pn_stats(pn_engine* e, uint64_t out[3]) {
+  Hold hold(e->lock);
   const auto& s = e->renderer->stats();
   out[0] = s.draws;
   out[1] = s.pipelines;
   out[2] = s.shader_errors;
+}
+
+void pn_lock(pn_engine* e) { e->lock.lock(); }
+void pn_unlock(pn_engine* e) { e->lock.unlock(); }
+
+void pn_cpu_flushed(pn_engine* e, uint32_t address, uint32_t size) {
+  Hold hold(e->lock);
+  e->renderer->cpu_flushed(address, size);
+}
+
+pn_operation* pn_operation_create(const uint32_t* words, uint32_t count) {
+  return new pn_operation{std::vector<uint32_t>(words, words + count)};
+}
+void pn_operation_destroy(pn_operation* operation) { delete operation; }
+void pn_operation_run(pn_engine* e, pn_operation* operation) {
+  Hold hold(e->lock);
+  e->renderer->processor().run_program(operation->words.data(), operation->words.size());
+}
+// from on_native, thousands of times a picture: the command list that met the mark holds the lock already
+void pn_operation_run_nested(pn_engine* e, pn_operation* operation) {
+  e->renderer->processor().run_program(operation->words.data(), operation->words.size());
+}
+
+void pn_set_texture_upscale(pn_engine* e, int factor) {
+  Hold hold(e->lock);
+  e->renderer->set_texture_upscale(factor);
+}
+
+uint32_t pn_warm_some(pn_engine* e, uint32_t count) {
+  Hold hold(e->lock);
+  return static_cast<uint32_t>(e->renderer->warm_some(count));
+}
+
+uint32_t pn_state_size(void) { return static_cast<uint32_t>(pica::CommandProcessor::saved_size()); }
+void pn_save_state(pn_engine* e, uint8_t* out) {
+  Hold hold(e->lock);
+  e->renderer->processor().save(out);
+}
+int pn_load_state(pn_engine* e, const uint8_t* in, uint32_t size) {
+  Hold hold(e->lock);
+  if (!e->renderer->processor().load(in, size)) return 0;
+  e->renderer->state_replaced();
+  return 1;
 }
 
 } // extern "C"

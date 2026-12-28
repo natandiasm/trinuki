@@ -1,13 +1,12 @@
 #!/usr/bin/env bash
 # build.sh: the APK that prepares games on the device itself. The official APK (engine and menu, whose sources are
 # only partly published) plus the tools its preparation script expects beside it, which it does not carry.
-# ENGINE=own: with the graphics engine built here, from picanative's published source and patches/engine-*.patch, in
+# ENGINE=own: with the graphics engine built here, from engine/ (picanative's published source with our changes), in
 # place of the official APK's (the default, until ours is proven on phones).
 # Needs: Linux x86-64, git, curl, unzip, python3, cmake, ninja, a JDK 17+, cargo with the aarch64-linux-android target. Output: out/.
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")" && pwd); W=$ROOT/work; DL=$W/dl; OUT=$ROOT/out
 CTRN_TAG=v2026.12.18                                       # the official APK's release, and its tools/ and sysdata/
-PICANATIVE=c6b31963f88fdfebd15327ce8db1508b70850202         # zeranemesis/picanative, main: the engine's C interface
 RECOMP=f12caa7361279225a78737e27f88e6dc3e505d1e            # zeranemesis/3dsrecomp, multi-jeux: ABI 6, as that engine's
 ENGINE=${ENGINE:-official}; case $ENGINE in official|own) ;; *) echo "ENGINE is official or own, not $ENGINE" >&2; exit 1 ;; esac
 mkdir -p "$DL" "$OUT"
@@ -41,34 +40,30 @@ BT=$W/bt/android-15; JAR=$W/plat/android-35/android.jar; PY=$W/py-arm
 git -C "$W/3dsrecomp" checkout -q --force --detach $RECOMP
 git -C "$W/3dsrecomp" apply "$ROOT"/patches/3dsrecomp-*.patch
 
-[ -d "$W/picanative" ] || git clone -q https://github.com/zeranemesis/picanative "$W/picanative"
 [ -d "$W/SDL-release-3.4.10" ] || tar xzf "$DL/sdl.tgz" -C "$W" SDL-release-3.4.10/include
 STAGE=$(mktemp -d "$W/stage.XXXXXX"); trap 'rm -rf "${STAGE:?}"' EXIT # what this run assembles
 echo "== native tools"
 L=$STAGE/lib/arm64-v8a; mkdir -p "$L"; cp "$W"/base/lib/arm64-v8a/*.so "$L"
 # the host (libmain.so: the 3DS's kernel and services, the frame rate) built from its published source with our changes,
 # against the official APK's engine. Flags of tools/release/faire_release.py: without a change it is that APK's own
-H=$STAGE/host; mkdir -p "$H/src" "$H/pn" "$H/engine/SDL3"
+H=$STAGE/host; mkdir -p "$H/src" "$H/engine/SDL3"
 git -C "$W/ctrnative" archive HEAD | tar x -C "$H/src"
 for p in class-loader frame-rate device-script touch-controls; do patch -s -d "$H/src" -p1 < "$ROOT/patches/ctrnative-$p.patch"; done
 if [ $ENGINE = own ]; then
-  # linked to the official APK's SDL, which stays: its Java side is in that APK's classes
-  E=$STAGE/engine; mkdir -p "$E/src" "$E/dawn"
-  git -C "$W/picanative" archive $PICANATIVE | tar x -C "$E/src"; tar xzf "$DL/dawn.tgz" -C "$E/dawn"
-  for p in "$ROOT"/patches/picanative-engine-api.patch "$ROOT"/patches/engine-*.patch; do patch -s -d "$E/src" -p1 < "$p"; done
-  cmake -G Ninja -S "$E/src" -B "$E/build" -DCMAKE_BUILD_TYPE=Release -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-29 \
-    -DCMAKE_TOOLCHAIN_FILE="$W/ndk/android-ndk-r29/build/cmake/android.toolchain.cmake" -DPICANATIVE_TOOLS=OFF \
+  # for any 64-bit ARM (the NDK's own calls take the newer atomics where the processor has them), and linked to the
+  # official APK's SDL, which stays: its Java side is in that APK's classes
+  E=$STAGE/engine; mkdir -p "$E/dawn"; tar xzf "$DL/dawn.tgz" -C "$E/dawn"
+  cmake -G Ninja -S "$ROOT/engine" -B "$E/build" -DCMAKE_BUILD_TYPE=Release -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-29 \
+    -DCMAKE_TOOLCHAIN_FILE="$W/ndk/android-ndk-r29/build/cmake/android.toolchain.cmake" \
     -DPICANATIVE_DAWN_ANDROID="$E/dawn" -DPICANATIVE_SDL3_LIBRARY="$L/libSDL3.so" \
-    -DPICANATIVE_SDL3_INCLUDE="$W/SDL-release-3.4.10/include" "-DCMAKE_CXX_FLAGS=-O3 -march=armv8.2-a -mtune=cortex-a710" > /dev/null
+    -DPICANATIVE_SDL3_INCLUDE="$W/SDL-release-3.4.10/include" "-DCMAKE_CXX_FLAGS=-O2 -mtune=cortex-a55" > /dev/null
   ninja -C "$E/build" --quiet picanative_api
   "$NV/bin/llvm-strip" --strip-unneeded "$E/build/libpicanative_engine.so" -o "$L/libpicanative_engine.so"
 fi
-git -C "$W/picanative" archive $PICANATIVE include | tar x -C "$H/pn"
-patch -s -d "$H/pn" -p1 < "$ROOT/patches/picanative-engine-api.patch"
 cp "$L/libpicanative_engine.so" "$H/engine/"; cp "$L/libSDL3.so" "$H/engine/SDL3/"
 cmake -G Ninja -S "$H/src" -B "$H/build" -DCMAKE_BUILD_TYPE=Release -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-29 \
   -DCMAKE_TOOLCHAIN_FILE="$W/ndk/android-ndk-r29/build/cmake/android.toolchain.cmake" -DRECOMP_DIR="$W/3dsrecomp/abi" \
-  -DPICANATIVE_DIR="$H/pn" -DPICANATIVE_ANDROID_BUILD="$H/engine" -DSDL3_INCLUDE="$W/SDL-release-3.4.10/include" \
+  -DPICANATIVE_DIR="$ROOT/engine" -DPICANATIVE_ANDROID_BUILD="$H/engine" -DSDL3_INCLUDE="$W/SDL-release-3.4.10/include" \
   -DCTRN_VERSION=$CTRN_TAG "-DCMAKE_CXX_FLAGS=-O3 -march=armv8.2-a -mtune=cortex-a710" > /dev/null
 ninja -C "$H/build" --quiet
 "$NV/bin/llvm-strip" --strip-unneeded "$H/build/libmain.so" -o "$L/libmain.so"

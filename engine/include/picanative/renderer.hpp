@@ -8,6 +8,7 @@
 
 #include <array>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <map>
 #include <set>
@@ -76,6 +77,13 @@ public:
   void set_scale(uint32_t scale);
   uint32_t scale() const { return scale_; }
   void set_texture_options(int anisotropy, bool mipmaps);
+  // textures with no smaller levels decoded at 1, 2 or 4 times their size (texture::enlarge)
+  void set_texture_upscale(int factor);
+  // the CPU's caches written back over a range: textures decoded from it are looked at again, a picture whose bytes
+  // the CPU changed is no longer the GPU's. Surfaces stay: the host reports the CPU's writes there (before_cpu_write)
+  void cpu_flushed(uint32_t address, uint32_t size);
+  // memory and the registers replaced as a whole (a save state): nothing the GPU holds counts any more
+  void state_replaced();
   gpu::Context& gpu() { return gpu_; }
 
   struct Stats {
@@ -110,8 +118,10 @@ public:
   bool load_translations(const std::string& path, std::string& error);
   // the pipelines a game made in its earlier runs (their recipes in this file), made again now on Dawn's threads
   // (from its disk cache: milliseconds each), and the new ones added to the file: a pipeline is never made in the
-  // middle of the game twice. Returns how many were started.
+  // middle of the game twice. Returns how many there are; warm_some makes them.
   size_t warm_pipelines(const std::string& path);
+  // up to count of them made now, a few at a time (kPipelineThreads); returns how many are left
+  size_t warm_some(size_t count);
 
   // the first WGSL compile errors, for diagnosis
   std::vector<std::string> errors;
@@ -159,8 +169,8 @@ private:
   bool cached_, trusted_;
   bool async_ = false;
   uint32_t scale_ = 1;
+  int upscale_ = 1;
   std::set<std::string> compiling_;
-  std::vector<wgpu::Future> futures_;
   std::unordered_map<std::string, wgpu::Future> warming_; // pipelines on Dawn's threads, by key
   // what makes a pipeline, as kept in the recipes' file: its sources and its fixed-function state
   struct Recipe {
@@ -170,6 +180,11 @@ private:
   struct Described;
   wgpu::RenderPipelineDescriptor* describe(const Recipe& recipe, Described& out);
   void start_pipeline(const Recipe& recipe);
+  // Dawn makes one thread for each pipeline compiling and keeps it: at most this many at once, the others queued
+  static constexpr size_t kPipelineThreads = 4;
+  std::deque<Recipe> queued_; // the next one first
+  bool wait_pipeline(const std::string& id, uint64_t nanoseconds); // whether it is there
+  void pump_pipelines(); // finished ones taken in, queued ones started
   std::string recipes_path_;
   std::set<std::string> recipes_known_;
   pica::CommandProcessor processor_;

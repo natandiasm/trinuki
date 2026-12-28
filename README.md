@@ -79,6 +79,9 @@ More memory makes converting a game faster.
   [picanative](https://github.com/zeranemesis/picanative)'s published source (MIT, by zeranemesis) with
   `patches/picanative-engine-api.patch` and `patches/engine-*.patch`, and [Dawn](https://github.com/encounter/dawn-build).
   The official APK's engine stays the default until ours is proven on phones.
+- Graphics engine: `engine/` is [picanative](https://github.com/zeranemesis/picanative)'s published source (MIT, by
+  zeranemesis) with our changes. `ENGINE=own ./build.sh` puts it in the APK; the official APK's engine stays the default
+  until ours is proven on phones.
 - Package: `io.github.natandiasm.trinuki`; it installs beside the official app instead of replacing it.
 - Games, saves and logs: `Android/data/io.github.natandiasm.trinuki/files` (`host.log`, and `host.log.1` for the previous run).
   Uninstalling the app deletes them.

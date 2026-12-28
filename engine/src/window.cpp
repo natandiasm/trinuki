@@ -5,6 +5,7 @@
 #include "picanative/api.h"
 
 #include "engine.hpp"
+#include "pads.hpp"
 
 #include <SDL3/SDL.h>
 
@@ -15,6 +16,7 @@
 #include <filesystem>
 #include <ctime>
 #include <cstring>
+#include <deque>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -183,6 +185,29 @@ fn scanline(rows: f32) -> f32 {
 }
 )";
 
+// A picture made earlier (the queue's), as it is; then what is drawn over the game: pieces of a sheet, each an instance.
+const char* kLayerWgsl = R"(
+@group(0) @binding(0) var sheet: texture_2d<f32>;
+@group(0) @binding(1) var linear_sampler: sampler;
+struct V { @builtin(position) position: vec4f, @location(0) uv: vec2f, @location(1) alpha: f32, }
+fn corner(i: u32) -> vec2f { return vec2f(f32(i & 1u), f32(i >> 1u)); }
+@vertex fn whole(@builtin(vertex_index) i: u32) -> V {
+  let c = corner(i);
+  return V(vec4f(c.x * 2.0 - 1.0, 1.0 - c.y * 2.0, 0.0, 1.0), c, 1.0);
+}
+// place: x, y, width, height from the target's top left, each 0 to 1; part: u0, v0, u1, v1
+@vertex fn piece(@builtin(vertex_index) i: u32, @location(0) place: vec4f, @location(1) part: vec4f, @location(2) alpha: f32) -> V {
+  let c = corner(i);
+  let p = place.xy + place.zw * c;
+  return V(vec4f(p.x * 2.0 - 1.0, 1.0 - p.y * 2.0, 0.0, 1.0), mix(part.xy, part.zw, c), alpha);
+}
+@fragment fn opaque(v: V) -> @location(0) vec4f { return vec4f(textureSampleLevel(sheet, linear_sampler, v.uv, 0.0).rgb, 1.0); }
+@fragment fn over(v: V) -> @location(0) vec4f {
+  let c = textureSampleLevel(sheet, linear_sampler, v.uv, 0.0);
+  return vec4f(c.rgb, c.a * v.alpha);
+}
+)";
+
 constexpr int kWidth = 400, kHeight = 480; // the top screen over the bottom one
 constexpr int kAudioRate = 32728;          // the DSP's, the CPU clock over 8192
 
@@ -199,7 +224,34 @@ struct pn_window {
   wgpu::Sampler smooth;
   wgpu::Buffer upload[4]; // per screen, and the top's right eye
   uint32_t upload_size[4] = {};
-  SDL_Gamepad* gamepad = nullptr;
+  std::unique_ptr<Pads> pads;
+  // each screen's parameters, a buffer for each slot kept from one picture to the next
+  wgpu::Buffer parameters[4];
+  uint32_t parameters_now[4][4] = {};
+
+  // pictures made ahead, shown by another thread (pn_window_enqueue_frame_tagged), the oldest first
+  struct Made {
+    wgpu::Texture texture;
+    uint64_t tag = 0;
+  };
+  static constexpr size_t kQueued = 8;
+  std::deque<Made> queue;
+  std::vector<wgpu::Texture> spare; // their textures, used again
+  wgpu::Texture shown;              // the last one shown, for pn_window_present_again
+  // pictures over the game (pn_window_set_overlay)
+  pn_overlay_fn overlay = nullptr;
+  void* overlay_user = nullptr;
+  wgpu::Texture sheet;
+  wgpu::BindGroup sheet_group;
+  wgpu::Buffer pieces;
+  static constexpr int kPieces = 512;
+  std::vector<pn_sprite> sprites;
+  wgpu::RenderPipeline layer_pipeline, overlay_pipeline;
+
+  int interp_fps = 0, interp_mode = 0;
+  bool layout_chosen = false;
+  // PN_LAYOUT_CUSTOM's, {x, y, width, height} in the console's pixels
+  float custom_top[4] = {0, 0, 400, 240}, custom_bottom[4] = {40, 240, 320, 240};
   SDL_AudioStream* audio = nullptr;
   bool touching = false;
   float touch_x = 0, touch_y = 0; // window pixels
@@ -236,18 +288,33 @@ struct pn_window {
   void screens(Rect out[2]) const {
     Rect top{0, 0, 400, 240}, bottom{40, 240, 320, 240};
     float cw = 400, ch = 480;
-    // with a second display, the bottom screen is there
-    switch (second_on() ? PN_LAYOUT_TOP_ONLY : layout) {
+    int now = second_on() ? PN_LAYOUT_TOP_ONLY : layout; // with a second display, the bottom screen is there
+    if (now == PN_LAYOUT_AUTO) // the one that shows the screens larger
+      now = std::min(width / 720.0f, height / 240.0f) > std::min(width / 400.0f, height / 480.0f) ? PN_LAYOUT_SIDE_BY_SIDE : PN_LAYOUT_STACKED;
+    float left = 0, upper = 0; // of what the screens cover
+    switch (now) {
     case PN_LAYOUT_SIDE_BY_SIDE: bottom = {400, 0, 320, 240}, cw = 720, ch = 240; break;
     case PN_LAYOUT_LARGE_TOP: bottom = {400, 120, 160, 120}, cw = 560, ch = 240; break; // the bottom at half size
     case PN_LAYOUT_TOP_ONLY: bottom = {0, 0, 0, 0}, cw = 400, ch = 240; break;
+    case PN_LAYOUT_CUSTOM: {
+      const float *t = custom_top, *b = custom_bottom;
+      top = {t[0], t[1], t[2], t[3]}, bottom = {b[0], b[1], b[2], b[3]};
+      const Rect& any = t[2] > 0 ? top : bottom;
+      float right = any.x + any.w, lower = any.y + any.h;
+      left = any.x, upper = any.y;
+      if (t[2] > 0 && b[2] > 0)
+        left = std::min(top.x, bottom.x), upper = std::min(top.y, bottom.y),
+        right = std::max(top.x + top.w, bottom.x + bottom.w), lower = std::max(top.y + top.h, bottom.y + bottom.h);
+      cw = std::max(right - left, 1.0f), ch = std::max(lower - upper, 1.0f);
+      break;
+    }
     default: break;
     }
     const float scale = std::min(width / cw, height / ch);
     const float ox = (width - cw * scale) / 2, oy = (height - ch * scale) / 2;
     for (int i = 0; i < 2; ++i) {
       const Rect& r = i ? bottom : top;
-      out[i] = {ox + r.x * scale, oy + r.y * scale, r.w * scale, r.h * scale};
+      out[i] = {ox + (r.x - left) * scale, oy + (r.y - upper) * scale, r.w * scale, r.h * scale};
     }
   }
   bool fullscreen = false;
@@ -266,6 +333,12 @@ struct pn_window {
     source.window = SDL_GetPointerProperty(properties, SDL_PROP_WINDOW_ANDROID_WINDOW_POINTER, nullptr);
     if (!source.window) return false;
     native = source.window;
+#elif defined(__linux__)
+    // X11 (Wayland through its X server: SDL_VIDEO_DRIVER=x11)
+    wgpu::SurfaceSourceXlibWindow source{};
+    source.display = SDL_GetPointerProperty(properties, SDL_PROP_WINDOW_X11_DISPLAY_POINTER, nullptr);
+    source.window = static_cast<uint64_t>(SDL_GetNumberProperty(properties, SDL_PROP_WINDOW_X11_WINDOW_NUMBER, 0));
+    if (!source.display) return false;
 #else
 #error "picanative's window: no surface for this platform yet"
 #endif
@@ -416,6 +489,35 @@ void make_pipelines(pn_window* w) {
     sd.magFilter = sd.minFilter = wgpu::FilterMode::Linear;
     w->smooth = g.device.CreateSampler(&sd);
   }
+  wgpu::ShaderSourceWGSL layer_wgsl{};
+  layer_wgsl.code = kLayerWgsl;
+  wgpu::ShaderModuleDescriptor lmd{};
+  lmd.nextInChain = &layer_wgsl;
+  const wgpu::ShaderModule layer = g.device.CreateShaderModule(&lmd);
+  pd.primitive.topology = wgpu::PrimitiveTopology::TriangleStrip;
+  pd.vertex.module = fs.module = layer;
+  pd.vertex.entryPoint = "whole";
+  fs.entryPoint = "opaque";
+  w->layer_pipeline = g.device.CreateRenderPipeline(&pd);
+  wgpu::VertexAttribute attributes[3] = {};
+  attributes[0].format = attributes[1].format = wgpu::VertexFormat::Float32x4;
+  attributes[2].format = wgpu::VertexFormat::Float32;
+  for (uint32_t i = 0; i < 3; ++i) attributes[i].offset = i * 16, attributes[i].shaderLocation = i;
+  static_assert(sizeof(pn_sprite) == 36);
+  wgpu::VertexBufferLayout vb{};
+  vb.stepMode = wgpu::VertexStepMode::Instance;
+  vb.arrayStride = sizeof(pn_sprite);
+  vb.attributeCount = 3;
+  vb.attributes = attributes;
+  pd.vertex.entryPoint = "piece";
+  pd.vertex.bufferCount = 1;
+  pd.vertex.buffers = &vb;
+  wgpu::BlendState blend{};
+  blend.color = {wgpu::BlendOperation::Add, wgpu::BlendFactor::SrcAlpha, wgpu::BlendFactor::OneMinusSrcAlpha};
+  blend.alpha = {wgpu::BlendOperation::Add, wgpu::BlendFactor::One, wgpu::BlendFactor::OneMinusSrcAlpha};
+  target.blend = &blend;
+  fs.entryPoint = "over";
+  w->overlay_pipeline = g.device.CreateRenderPipeline(&pd);
 }
 } // namespace
 
@@ -441,7 +543,8 @@ pn_window* pn_window_open(pn_engine* engine, const char* title, uint32_t scale, 
     int x = 0, y = 0;
     if (std::sscanf(at, "%d,%d", &x, &y) == 2) SDL_SetWindowPosition(w->window, x, y);
   }
-  gpu::Context& g = engine->gpu;
+  Hold hold(engine->lock);
+  w->pads = std::make_unique<Pads>();
   if (!w->attach()) {
     SDL_DestroyWindow(w->window);
     delete w;
@@ -459,33 +562,113 @@ pn_window* pn_window_open(pn_engine* engine, const char* title, uint32_t scale, 
 
 void pn_window_close(pn_window* w) {
   if (!w) return;
+  Hold hold(w->engine->lock);
   if (w->audio) SDL_DestroyAudioStream(w->audio);
-  if (w->gamepad) SDL_CloseGamepad(w->gamepad);
+  w->pads = nullptr;
   w->surface = nullptr;
-  SDL_DestroyWindow(w->window);
+  if (w->window) SDL_DestroyWindow(w->window), SDL_Quit();
   delete w;
-  SDL_Quit();
 }
 
-static void compose(pn_window* w, const pn_screen screens[2], const wgpu::Texture* target);
+static void compose(pn_window* w, const pn_screen screens[2], const wgpu::Texture* target, bool over = false);
 int pn_window_shot(pn_window* w, const pn_screen screens[2], const char* path);
 
-void pn_window_present(pn_window* w, const pn_screen screens[2]) {
-  if (!w->surface) return; // in the background (Android): no window to draw into
-  wgpu::SurfaceTexture frame;
+} // extern "C"
+
+namespace {
+// the window's next frame, or false with nothing to draw into
+bool acquire(pn_window* w, wgpu::SurfaceTexture& frame) {
+  if (!w->surface) return false; // in the background (Android): no window to draw into
   w->surface.GetCurrentTexture(&frame);
-  if (frame.status != wgpu::SurfaceGetCurrentTextureStatus::SuccessOptimal &&
-      frame.status != wgpu::SurfaceGetCurrentTextureStatus::SuccessSuboptimal) {
-    // lost: Android took the window away; configuring a lost surface loses
-    // the GPU device, so let it go until the window has the focus again
-    if (frame.status == wgpu::SurfaceGetCurrentTextureStatus::Lost) {
-      w->detach();
-      return;
-    }
-    w->configure(); // resized: the next frame shows
+  if (frame.status == wgpu::SurfaceGetCurrentTextureStatus::SuccessOptimal ||
+      frame.status == wgpu::SurfaceGetCurrentTextureStatus::SuccessSuboptimal)
+    return true;
+  // lost: Android took the window away; configuring a lost surface loses
+  // the GPU device, so let it go until the window has the focus again
+  if (frame.status == wgpu::SurfaceGetCurrentTextureStatus::Lost) w->detach();
+  else w->configure(); // resized: the next frame shows
+  return false;
+}
+
+wgpu::BindGroup layer_group(pn_window* w, const wgpu::RenderPipeline& pipeline, const wgpu::Texture& texture) {
+  wgpu::BindGroupEntry e[2] = {};
+  e[0].binding = 0, e[0].textureView = texture.CreateView();
+  e[1].binding = 1, e[1].sampler = w->smooth;
+  wgpu::BindGroupDescriptor bd{};
+  bd.layout = pipeline.GetBindGroupLayout(0);
+  bd.entryCount = 2;
+  bd.entries = e;
+  return w->engine->gpu.device.CreateBindGroup(&bd);
+}
+
+// what the host draws over the game, in a pass over the whole window
+void draw_overlay(pn_window* w, const wgpu::RenderPassEncoder& pass) {
+  if (!w->overlay) return;
+  pn_window::Rect places[2];
+  w->screens(places);
+  float at[2][4];
+  for (int i = 0; i < 2; ++i) at[i][0] = places[i].x, at[i][1] = places[i].y, at[i][2] = places[i].w, at[i][3] = places[i].h;
+  w->sprites.resize(pn_window::kPieces);
+  const int count = w->overlay(w->overlay_user, w->width, w->height, at[0], at[1], w->sprites.data(), pn_window::kPieces);
+  if (count < 0) {
+    w->overlay = nullptr, w->overlay_user = nullptr;
+    w->sheet = nullptr, w->sheet_group = nullptr;
     return;
   }
-  compose(w, screens, &frame.texture);
+  if (count == 0 || !w->sheet_group || w->width <= 0 || w->height <= 0) return;
+  gpu::Context& g = w->engine->gpu;
+  const auto n = static_cast<uint32_t>(std::min(count, pn_window::kPieces));
+  for (uint32_t i = 0; i < n; ++i) {
+    pn_sprite& s = w->sprites[i];
+    const auto wide = static_cast<float>(w->width), high = static_cast<float>(w->height);
+    s.x /= wide, s.width /= wide, s.y /= high, s.height /= high;
+  }
+  if (!w->pieces) {
+    wgpu::BufferDescriptor bd{};
+    bd.size = sizeof(pn_sprite) * pn_window::kPieces;
+    bd.usage = wgpu::BufferUsage::Vertex | wgpu::BufferUsage::CopyDst;
+    w->pieces = g.device.CreateBuffer(&bd);
+  }
+  g.queue.WriteBuffer(w->pieces, 0, w->sprites.data(), n * sizeof(pn_sprite));
+  pass.SetViewport(0, 0, static_cast<float>(w->width), static_cast<float>(w->height), 0, 1);
+  pass.SetPipeline(w->overlay_pipeline);
+  pass.SetBindGroup(0, w->sheet_group);
+  pass.SetVertexBuffer(0, w->pieces);
+  pass.Draw(4, n);
+}
+
+// a picture made earlier into the window
+void show(pn_window* w, const wgpu::Texture& texture) {
+  wgpu::SurfaceTexture frame;
+  if (!acquire(w, frame)) return;
+  gpu::Context& g = w->engine->gpu;
+  const wgpu::CommandEncoder encoder = g.device.CreateCommandEncoder();
+  wgpu::RenderPassColorAttachment ca{};
+  ca.view = frame.texture.CreateView();
+  ca.loadOp = wgpu::LoadOp::Clear; // wholly covered: nothing to load
+  ca.storeOp = wgpu::StoreOp::Store;
+  wgpu::RenderPassDescriptor rp{};
+  rp.colorAttachmentCount = 1;
+  rp.colorAttachments = &ca;
+  const wgpu::RenderPassEncoder pass = encoder.BeginRenderPass(&rp);
+  pass.SetPipeline(w->layer_pipeline);
+  pass.SetBindGroup(0, layer_group(w, w->layer_pipeline, texture));
+  pass.Draw(4);
+  draw_overlay(w, pass);
+  pass.End();
+  const wgpu::CommandBuffer commands = encoder.Finish();
+  g.queue.Submit(1, &commands);
+  w->surface.Present();
+}
+} // namespace
+
+extern "C" {
+
+void pn_window_present(pn_window* w, const pn_screen screens[2]) {
+  Hold hold(w->engine->lock);
+  wgpu::SurfaceTexture frame;
+  if (!acquire(w, frame)) return;
+  compose(w, screens, &frame.texture, true);
   w->surface.Present();
   // F12: what the window shows, at its size, into PN_SCREENSHOT_DIR (or Pictures/ctrnative), a BMP by the time
   if (w->shot_asked) {
@@ -504,9 +687,25 @@ void pn_window_present(pn_window* w, const pn_screen screens[2]) {
 }
 
 // the screens drawn into the window's frame, or into a picture (an offscreen window: no second display)
-static void compose(pn_window* w, const pn_screen screens[2], const wgpu::Texture* target) {
+static void compose(pn_window* w, const pn_screen screens[2], const wgpu::Texture* target, bool over) {
   gpu::Context& g = w->engine->gpu;
   Renderer& renderer = *w->engine->renderer;
+  // a slot's parameters, sent when they change
+  auto uniform_for = [&](int slot, const uint32_t (&now)[4]) {
+    wgpu::Buffer& buffer = w->parameters[slot];
+    const bool made = !buffer;
+    if (made) {
+      wgpu::BufferDescriptor ud{};
+      ud.size = sizeof now;
+      ud.usage = wgpu::BufferUsage::Uniform | wgpu::BufferUsage::CopyDst;
+      buffer = g.device.CreateBuffer(&ud);
+    }
+    if (made || std::memcmp(now, w->parameters_now[slot], sizeof now) != 0) {
+      std::memcpy(w->parameters_now[slot], now, sizeof now);
+      g.queue.WriteBuffer(buffer, 0, now, sizeof now);
+    }
+    return buffer;
+  };
   // one screen into a pass, at a place in its target
   // mask: 0 all colors, 1 red alone, 2 green and blue (an anaglyph's eyes); right: the right eye's picture
   auto draw = [&](const wgpu::RenderPassEncoder& pass, int i, const pn_window::Rect& place, int mask = 0,
@@ -525,11 +724,7 @@ static void compose(pn_window* w, const pn_screen screens[2], const wgpu::Textur
     bool flipped = false;
     if (const wgpu::TextureView picture = renderer.picture_view(s.address, flipped)) {
       const uint32_t parameters[4] = {flipped ? 1u : 0u, w->filter, w->effects, 0};
-      wgpu::BufferDescriptor ud{};
-      ud.size = sizeof parameters;
-      ud.usage = wgpu::BufferUsage::Uniform | wgpu::BufferUsage::CopyDst;
-      const wgpu::Buffer uniform = g.device.CreateBuffer(&ud);
-      g.queue.WriteBuffer(uniform, 0, parameters, sizeof parameters);
+      const wgpu::Buffer uniform = uniform_for(slot, parameters);
       wgpu::BindGroupEntry e[3] = {};
       e[0].binding = 0, e[0].textureView = picture;
       e[1].binding = 1, e[1].sampler = w->smooth;
@@ -565,11 +760,7 @@ static void compose(pn_window* w, const pn_screen screens[2], const wgpu::Textur
       source = w->upload[slot];
     }
     const uint32_t parameters[4] = {lcd_width, stride, format, w->effects};
-    wgpu::BufferDescriptor ud{};
-    ud.size = sizeof parameters;
-    ud.usage = wgpu::BufferUsage::Uniform | wgpu::BufferUsage::CopyDst;
-    const wgpu::Buffer uniform = g.device.CreateBuffer(&ud);
-    g.queue.WriteBuffer(uniform, 0, parameters, sizeof parameters);
+    const wgpu::Buffer uniform = uniform_for(slot, parameters);
     wgpu::BindGroupEntry e[2] = {};
     e[0].binding = 0, e[0].buffer = source, e[0].size = (bytes + 3) & ~3u;
     e[1].binding = 1, e[1].buffer = uniform, e[1].size = sizeof parameters;
@@ -638,10 +829,81 @@ static void compose(pn_window* w, const pn_screen screens[2], const wgpu::Textur
       }
       draw(pass, i, places[i]);
     }
+    if (over) draw_overlay(w, pass);
   });
 }
 
+int pn_window_enqueue_frame_tagged(pn_window* w, const pn_screen screens[2], uint64_t tag) {
+  Hold hold(w->engine->lock);
+  const auto wide = static_cast<uint32_t>(std::max(w->width, 1)), high = static_cast<uint32_t>(std::max(w->height, 1));
+  while (w->queue.size() >= pn_window::kQueued) w->spare.push_back(w->queue.front().texture), w->queue.pop_front();
+  std::erase_if(w->spare, [&](const wgpu::Texture& t) { return t.GetWidth() != wide || t.GetHeight() != high; });
+  pn_window::Made made;
+  made.tag = tag;
+  if (!w->spare.empty()) {
+    made.texture = w->spare.back();
+    w->spare.pop_back();
+  } else {
+    wgpu::TextureDescriptor td{};
+    td.size = {wide, high, 1};
+    td.format = w->format;
+    td.usage = wgpu::TextureUsage::RenderAttachment | wgpu::TextureUsage::TextureBinding;
+    made.texture = w->engine->gpu.device.CreateTexture(&td);
+  }
+  compose(w, screens, &made.texture);
+  w->queue.push_back(std::move(made));
+  return static_cast<int>(w->queue.size());
+}
+
+int pn_window_present_queued_tagged(pn_window* w, uint64_t* tag) {
+  Hold hold(w->engine->lock);
+  if (w->queue.empty()) return -1;
+  const pn_window::Made made = std::move(w->queue.front());
+  w->queue.pop_front();
+  if (tag) *tag = made.tag;
+  show(w, made.texture);
+  if (w->shown) w->spare.push_back(w->shown);
+  w->shown = made.texture;
+  return static_cast<int>(w->queue.size());
+}
+
+void pn_window_present_again(pn_window* w) {
+  Hold hold(w->engine->lock);
+  if (w->shown) show(w, w->shown);
+}
+
+int pn_window_queue_keep(pn_window* w, int count) {
+  Hold hold(w->engine->lock);
+  int given_up = 0;
+  for (; w->queue.size() > static_cast<size_t>(std::max(count, 0)); ++given_up)
+    w->spare.push_back(w->queue.front().texture), w->queue.pop_front();
+  return given_up;
+}
+
+void pn_window_clear_queue(pn_window* w) { pn_window_queue_keep(w, 0); }
+
+void pn_window_set_overlay(pn_window* w, const uint8_t* pixels, uint32_t width, uint32_t height, pn_overlay_fn draw, void* user) {
+  Hold hold(w->engine->lock);
+  w->sheet = nullptr, w->sheet_group = nullptr;
+  w->overlay = pixels ? draw : nullptr, w->overlay_user = user;
+  if (!pixels || !width || !height) return;
+  gpu::Context& g = w->engine->gpu;
+  wgpu::TextureDescriptor td{};
+  td.size = {width, height, 1};
+  td.format = wgpu::TextureFormat::RGBA8Unorm;
+  td.usage = wgpu::TextureUsage::TextureBinding | wgpu::TextureUsage::CopyDst;
+  w->sheet = g.device.CreateTexture(&td);
+  wgpu::TexelCopyTextureInfo to{};
+  to.texture = w->sheet;
+  wgpu::TexelCopyBufferLayout layout{};
+  layout.bytesPerRow = width * 4;
+  layout.rowsPerImage = height;
+  g.queue.WriteTexture(&to, pixels, size_t{width} * height * 4, &layout, &td.size);
+  w->sheet_group = layer_group(w, w->overlay_pipeline, w->sheet);
+}
+
 pn_window* pn_offscreen_open(pn_engine* engine, uint32_t scale) {
+  Hold hold(engine->lock);
   auto w = new pn_window;
   w->engine = engine;
   w->format = wgpu::TextureFormat::RGBA8Unorm;
@@ -651,6 +913,7 @@ pn_window* pn_offscreen_open(pn_engine* engine, uint32_t scale) {
 }
 
 int pn_window_shot(pn_window* w, const pn_screen screens[2], const char* path) {
+  Hold hold(w->engine->lock);
   gpu::Context& g = w->engine->gpu;
   wgpu::TextureDescriptor td{};
   td.size = {static_cast<uint32_t>(w->width), static_cast<uint32_t>(w->height), 1};
@@ -720,13 +983,14 @@ int pn_window_poll(pn_window* w, pn_input* input) {
   bool open = true;
   SDL_Event event;
   while (SDL_PollEvent(&event)) {
+    w->pads->event(event);
     switch (event.type) {
     case SDL_EVENT_QUIT:
     case SDL_EVENT_WINDOW_CLOSE_REQUESTED: open = false; break;
     case SDL_EVENT_KEY_DOWN:
       if (event.key.key == SDLK_ESCAPE) open = false;
       // F10: the next layout; F11 or Alt+Enter: full screen; F12: a screenshot of the window
-      if (event.key.key == SDLK_F10 && !event.key.repeat) w->layout = (w->layout + 1) % 4;
+      if (event.key.key == SDLK_F10 && !event.key.repeat) w->layout = (w->layout + 1) % 4, w->layout_chosen = true;
       if (event.key.key == SDLK_F12 && !event.key.repeat) w->shot_asked = true;
       if ((event.key.key == SDLK_F11 || (event.key.key == SDLK_RETURN && (event.key.mod & SDL_KMOD_ALT))) &&
           !event.key.repeat) {
@@ -734,22 +998,21 @@ int pn_window_poll(pn_window* w, pn_input* input) {
         SDL_SetWindowFullscreen(w->window, w->fullscreen);
       }
       break;
-    case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED: w->configure(); break;
+    case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED: {
+      Hold hold(w->engine->lock);
+      w->configure();
+      break;
+    }
 #if defined(__ANDROID__)
     // Android destroys the native window in the background (present lets the
     // lost surface go) and makes another before the focus comes back: a
     // surface on that one. Its app events do not reach this loop.
-    case SDL_EVENT_WINDOW_FOCUS_GAINED: w->reattach(); break;
+    case SDL_EVENT_WINDOW_FOCUS_GAINED: {
+      Hold hold(w->engine->lock);
+      w->reattach();
+      break;
+    }
 #endif
-    case SDL_EVENT_GAMEPAD_ADDED:
-      if (!w->gamepad) w->gamepad = SDL_OpenGamepad(event.gdevice.which);
-      break;
-    case SDL_EVENT_GAMEPAD_REMOVED:
-      if (w->gamepad && SDL_GetGamepadID(w->gamepad) == event.gdevice.which) {
-        SDL_CloseGamepad(w->gamepad);
-        w->gamepad = nullptr;
-      }
-      break;
     // the touch screen: the mouse, or a finger on a device's own screen
     case SDL_EVENT_MOUSE_BUTTON_DOWN:
     case SDL_EVENT_MOUSE_BUTTON_UP:
@@ -796,32 +1059,7 @@ int pn_window_poll(pn_window* w, pn_input* input) {
   if (down(SDL_SCANCODE_RETURN)) in.buttons |= PN_START;
   if (down(SDL_SCANCODE_BACKSPACE)) in.buttons |= PN_SELECT;
 
-  // a gamepad, by position: the 3DS has A on the right, B at the bottom
-  if (SDL_Gamepad* p = w->gamepad) {
-    auto button = [&](SDL_GamepadButton b, uint32_t bit) {
-      if (SDL_GetGamepadButton(p, b)) in.buttons |= bit;
-    };
-    button(SDL_GAMEPAD_BUTTON_EAST, PN_A);
-    button(SDL_GAMEPAD_BUTTON_SOUTH, PN_B);
-    button(SDL_GAMEPAD_BUTTON_NORTH, PN_X);
-    button(SDL_GAMEPAD_BUTTON_WEST, PN_Y);
-    button(SDL_GAMEPAD_BUTTON_LEFT_SHOULDER, PN_L);
-    button(SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER, PN_R);
-    button(SDL_GAMEPAD_BUTTON_START, PN_START);
-    button(SDL_GAMEPAD_BUTTON_BACK, PN_SELECT);
-    button(SDL_GAMEPAD_BUTTON_DPAD_UP, PN_UP);
-    button(SDL_GAMEPAD_BUTTON_DPAD_DOWN, PN_DOWN);
-    button(SDL_GAMEPAD_BUTTON_DPAD_LEFT, PN_LEFT);
-    button(SDL_GAMEPAD_BUTTON_DPAD_RIGHT, PN_RIGHT);
-    if (SDL_GetGamepadAxis(p, SDL_GAMEPAD_AXIS_LEFT_TRIGGER) > 16384) in.buttons |= PN_ZL;
-    if (SDL_GetGamepadAxis(p, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER) > 16384) in.buttons |= PN_ZR;
-    auto axis = [&](SDL_GamepadAxis a) {
-      const float v = SDL_GetGamepadAxis(p, a) / 32767.0f;
-      return std::abs(v) < 0.15f ? 0.0f : std::clamp(v, -1.0f, 1.0f); // a dead zone
-    };
-    cx += axis(SDL_GAMEPAD_AXIS_LEFTX), cy -= axis(SDL_GAMEPAD_AXIS_LEFTY);
-    in.c_stick_x = axis(SDL_GAMEPAD_AXIS_RIGHTX), in.c_stick_y = -axis(SDL_GAMEPAD_AXIS_RIGHTY);
-  }
+  w->pads->read(in, cx, cy);
   in.circle_x = std::clamp(cx, -1.0f, 1.0f), in.circle_y = std::clamp(cy, -1.0f, 1.0f);
 
   if (w->touching) {
@@ -889,9 +1127,57 @@ void pn_window_set_filter(pn_window* w, uint32_t filter, uint32_t effects) {
   w->effects = effects & 15u;
 }
 
+int pn_window_layout_chosen(pn_window* w, int* layout, float top[4], float bottom[4]) {
+  if (!w->layout_chosen) return 0;
+  w->layout_chosen = false;
+  *layout = w->layout;
+  std::copy(w->custom_top, w->custom_top + 4, top), std::copy(w->custom_bottom, w->custom_bottom + 4, bottom);
+  return 1;
+}
+
+void pn_window_set_custom_layout(pn_window* w, const float top[4], const float bottom[4]) {
+  Hold hold(w->engine->lock);
+  std::copy(top, top + 4, w->custom_top), std::copy(bottom, bottom + 4, w->custom_bottom);
+  w->layout = PN_LAYOUT_CUSTOM;
+}
+
+void pn_window_size(pn_window* w, int* width, int* height, float top[4]) {
+  Hold hold(w->engine->lock);
+  pn_window::Rect places[2];
+  w->screens(places);
+  *width = w->width, *height = w->height;
+  top[0] = places[0].x, top[1] = places[0].y, top[2] = places[0].w, top[3] = places[0].h;
+}
+
+double pn_window_display_hz(pn_window* w) {
+  const SDL_DisplayMode* mode = w->window ? SDL_GetCurrentDisplayMode(SDL_GetDisplayForWindow(w->window)) : nullptr;
+  return mode ? mode->refresh_rate : 0.0;
+}
+
+// shortcut: no pictures between the game's yet: pn_window_present_hz says so (0) and the host shows the game's own
+void pn_window_set_interp_fps(pn_window* w, int fps) { w->interp_fps = fps; }
+double pn_window_present_hz(pn_window*) { return 0.0; }
+void pn_window_set_interp_mode(pn_window* w, int mode) { w->interp_mode = std::clamp(mode, 0, 2); }
+int pn_window_interp_mode(pn_window* w) { return w->interp_mode; }
+void pn_window_picture_time(pn_window*, double) {}
+void pn_window_present_time(pn_window*, double) {}
+
+void pn_window_pad_learn(pn_window* w, int button) { if (w->pads) w->pads->learn(button); }
+int pn_window_pad_learned(pn_window* w) { return w->pads ? w->pads->learned() : -1; }
+int pn_window_pad_mapping(pn_window* w, int action) { return w->pads ? w->pads->mapping(action) : 0; }
+int pn_window_motion(pn_window* w, int action) { return w->pads ? w->pads->motion(action) : -1; }
+
+void pn_window_set_size_scale(pn_window* w, uint32_t scale) {
+  if (!w->window || w->fullscreen) return;
+  static const int sizes[6][2] = {{400, 480}, {720, 240}, {560, 240}, {400, 240}, {720, 480}, {400, 480}};
+  const int n = static_cast<int>(std::clamp(scale, 1u, 8u));
+  SDL_SetWindowSize(w->window, sizes[w->layout][0] * n, sizes[w->layout][1] * n); // (a full-screen app keeps its own)
+}
+
 void pn_window_set_layout(pn_window* w, int layout) {
-  w->layout = std::clamp(layout, 0, 3);
-  if (w->fullscreen) return;
+  Hold hold(w->engine->lock);
+  w->layout = std::clamp(layout, 0, 5);
+  if (w->fullscreen || !w->window || w->layout > PN_LAYOUT_TOP_ONLY) return;
   // the window takes the layout's shape, at the scale it was opened with
   static const int sizes[4][2] = {{400, 480}, {720, 240}, {560, 240}, {400, 240}};
   int width = 0, height = 0;
@@ -901,6 +1187,7 @@ void pn_window_set_layout(pn_window* w, int layout) {
 }
 
 void pn_window_set_vsync(pn_window* w, int on) {
+  Hold hold(w->engine->lock);
   w->mode = wgpu::PresentMode::Fifo;
   wgpu::SurfaceCapabilities capabilities;
   if (!on && w->surface && w->surface.GetCapabilities(w->engine->gpu.adapter, &capabilities)) {

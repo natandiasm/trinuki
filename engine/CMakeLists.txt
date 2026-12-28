@@ -9,6 +9,7 @@ endif ()
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
+set(CMAKE_POSITION_INDEPENDENT_CODE ON) # the static parts go into the shared library
 
 # Engine core: pure modules, no graphics API.
 add_library(picanative STATIC
@@ -21,6 +22,11 @@ add_library(picanative STATIC
   src/vertex.cpp
 )
 target_include_directories(picanative PUBLIC include)
+# what translations made ahead are checked against: the translator's own source, the same from one build to the next
+file(SHA256 "${CMAKE_CURRENT_SOURCE_DIR}/src/shadergen_vertex.cpp" PICANATIVE_TRANSLATOR)
+string(SUBSTRING "${PICANATIVE_TRANSLATOR}" 0 16 PICANATIVE_TRANSLATOR)
+set_source_files_properties(src/shadergen_vertex.cpp PROPERTIES COMPILE_DEFINITIONS "PICANATIVE_TRANSLATOR=\"own-${PICANATIVE_TRANSLATOR}\"")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS src/shadergen_vertex.cpp)
 if (MSVC)
   target_compile_options(picanative PRIVATE /W4 /permissive-)
 else ()
@@ -39,6 +45,7 @@ if (ANDROID)
     INTERFACE_INCLUDE_DIRECTORIES "${PICANATIVE_DAWN_ANDROID}/include"
     INTERFACE_LINK_LIBRARIES "log;android;dl")
 else ()
+  find_package(Threads REQUIRED) # what its targets name
   find_package(Dawn CONFIG REQUIRED)
 endif ()
 add_library(picanative_gpu STATIC src/gpu.cpp src/draw.cpp src/renderer.cpp)
@@ -46,15 +53,28 @@ target_include_directories(picanative_gpu PUBLIC include)
 target_link_libraries(picanative_gpu PUBLIC picanative dawn::webgpu_dawn)
 
 # the engine as a shared library with a C interface (include/picanative/api.h)
-add_library(picanative_api SHARED src/api.cpp)
+add_library(picanative_api SHARED src/api.cpp src/display.cpp)
 target_link_libraries(picanative_api PRIVATE picanative_gpu)
 target_include_directories(picanative_api PUBLIC include)
 set_target_properties(picanative_api PROPERTIES OUTPUT_NAME picanative_engine)
+if (UNIX AND NOT APPLE)
+  # the C interface and the translator (for a tool beside it): the rest of Dawn's and the C++ library's names stay inside
+  target_link_options(picanative_api PRIVATE "-Wl,--version-script=${CMAKE_CURRENT_SOURCE_DIR}/src/engine.map" -Wl,--gc-sections)
+  set_property(TARGET picanative_api APPEND PROPERTY LINK_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/engine.map")
+endif ()
 
 # the window (src/window.cpp), with SDL3 as Aurora ships it: through
 # CMAKE_PREFIX_PATH or SDL3_DIR
 set(PICANATIVE_SDL3_SOURCE "" CACHE PATH "SDL3's sources, to build it with the engine (Android)")
-if (PICANATIVE_SDL3_SOURCE)
+set(PICANATIVE_SDL3_LIBRARY "" CACHE FILEPATH "or an SDL3 already built (libSDL3.so), with its headers' folder:")
+set(PICANATIVE_SDL3_INCLUDE "" CACHE PATH "SDL3's headers, beside PICANATIVE_SDL3_LIBRARY")
+if (PICANATIVE_SDL3_LIBRARY)
+  add_library(SDL3::SDL3 SHARED IMPORTED)
+  set_target_properties(SDL3::SDL3 PROPERTIES
+    IMPORTED_LOCATION "${PICANATIVE_SDL3_LIBRARY}"
+    INTERFACE_INCLUDE_DIRECTORIES "${PICANATIVE_SDL3_INCLUDE}")
+  set(SDL3_FOUND TRUE)
+elseif (PICANATIVE_SDL3_SOURCE)
   set(SDL_SHARED ON CACHE BOOL "" FORCE)
   set(SDL_STATIC OFF CACHE BOOL "" FORCE)
   set(SDL_TEST_LIBRARY OFF CACHE BOOL "" FORCE)
@@ -64,6 +84,6 @@ else ()
   find_package(SDL3 CONFIG)
 endif ()
 if (SDL3_FOUND)
-  target_sources(picanative_api PRIVATE src/window.cpp)
+  target_sources(picanative_api PRIVATE src/window.cpp src/pads.cpp)
   target_link_libraries(picanative_api PRIVATE SDL3::SDL3)
 endif ()

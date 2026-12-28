@@ -6,6 +6,7 @@
 
 #include <bit>
 #include <cstring>
+#include <type_traits>
 #include <vector>
 
 namespace picanative::pica {
@@ -280,6 +281,38 @@ uint64_t fingerprint(const State& state) {
     add(unit->entry_point);
   }
   return hash;
+}
+
+namespace {
+constexpr uint32_t kSavedMagic = 0x31534E50; // "PNS1"
+}
+
+size_t CommandProcessor::saved_size() { return 8 + sizeof(State) + sizeof(Cursors); }
+
+void CommandProcessor::save(uint8_t* out) const {
+  static_assert(std::is_trivially_copyable_v<State> && std::is_trivially_copyable_v<Cursors>);
+  const uint32_t head[2] = {kSavedMagic, static_cast<uint32_t>(saved_size())};
+  Cursors c{};
+  std::memcpy(c.fixed_staging, fixed_staging_, sizeof c.fixed_staging);
+  c.fixed_words = fixed_words_, c.immediate_next = immediate_next_, c.attributes = attributes_;
+  std::memcpy(out, head, 8);
+  std::memcpy(out + 8, &state_, sizeof state_);
+  std::memcpy(out + 8 + sizeof state_, &c, sizeof c);
+}
+
+bool CommandProcessor::load(const uint8_t* in, size_t size) {
+  uint32_t head[2] = {};
+  if (size != saved_size()) return false;
+  std::memcpy(head, in, 8);
+  if (head[0] != kSavedMagic || head[1] != size) return false;
+  Cursors c;
+  std::memcpy(&state_, in + 8, sizeof state_);
+  std::memcpy(&c, in + 8 + sizeof state_, sizeof c);
+  std::memcpy(fixed_staging_, c.fixed_staging, sizeof fixed_staging_);
+  fixed_words_ = c.fixed_words, immediate_next_ = c.immediate_next, attributes_ = c.attributes;
+  immediate_.clear();
+  state_.vs.key_stale = state_.gs.key_stale = true;
+  return true;
 }
 
 } // namespace picanative::pica

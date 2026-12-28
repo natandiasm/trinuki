@@ -108,7 +108,17 @@ public:
   // a native operation's program, in one call (pn_run_program's steps)
   void run_program(const uint32_t* words, size_t count);
 
+  // the registers, shaders and tables with the upload cursors, for a save state; load refuses another build's
+  static size_t saved_size();
+  void save(uint8_t* out) const;
+  bool load(const uint8_t* in, size_t size);
+
 private:
+  // what a command list leaves half done
+  struct Cursors {
+    uint32_t fixed_staging[3], fixed_words, immediate_next;
+    Vertex attributes;
+  };
   void flush_immediate();
   void configure(ShaderUnit& unit, uint32_t offset, uint32_t value);
   void upload_uniform(ShaderUnit& unit, uint32_t word);

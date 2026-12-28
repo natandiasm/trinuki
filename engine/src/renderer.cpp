@@ -371,13 +371,7 @@ Renderer::Renderer(gpu::Context& gpu, Memory& memory, bool cache_surfaces, bool 
 Renderer::~Renderer() { deliver(); }
 
 void Renderer::command_list(uint32_t address, uint32_t size) {
-  // pipelines finished compiling since
-  if (async_) {
-    // pipelines that finished compiling since, without waiting for the others
-    for (auto it = futures_.begin(); it != futures_.end();)
-      if (gpu_.instance.WaitAny(*it, 0) == wgpu::WaitStatus::Success) it = futures_.erase(it);
-      else ++it;
-  }
+  if (async_) pump_pipelines(); // those that finished compiling since, without waiting for the others
   // the CPU may have changed textures since the last list unless the host
   // reports its writes; within a list it cannot. VRAM is the exception: what
   // writes it (DMA, fills, transfers, copies, the GPU) goes through the engine,
@@ -838,7 +832,8 @@ wgpu::TextureView Renderer::texture(const pica::State& state, int unit, uint32_t
   const auto place = std::tuple{address, format, width | height << 16, levels};
   constexpr uint32_t kPartial = 0x40000;
   const uint32_t row_bytes = texture::size(format, width, 8), rows = height / 8;
-  if (bytes >= kPartial && levels == 1 && rows && row_bytes * rows == bytes) {
+  const uint32_t larger = upscale_ > 1 && levels == 1 && !made && (config >> 1 & 1) && std::max(width, height) <= 1024 ? upscale_ : 1;
+  if (bytes >= kPartial && levels == 1 && larger == 1 && rows && row_bytes * rows == bytes) {
     const auto before = previous_.find(place);
     if (before != previous_.end()) {
       const auto old = textures_.find(before->second.key);
@@ -891,7 +886,7 @@ wgpu::TextureView Renderer::texture(const pica::State& state, int unit, uint32_t
                    height, static_cast<unsigned long long>(n), surface ? " (a surface the GPU draws)" : "");
   }
   wgpu::TextureDescriptor td{};
-  td.size = {width, height, 1};
+  td.size = {width * larger, height * larger, 1};
   td.mipLevelCount = made ? made : levels;
   td.format = wgpu::TextureFormat::RGBA8Unorm;
   td.usage = wgpu::TextureUsage::TextureBinding | wgpu::TextureUsage::CopyDst;
@@ -899,11 +894,12 @@ wgpu::TextureView Renderer::texture(const pica::State& state, int unit, uint32_t
   std::vector<uint8_t> rgba;
   uint32_t at = 0;
   for (uint32_t l = 0; l < td.mipLevelCount; ++l) {
-    const uint32_t w = std::max(width >> l, 1u), h = std::max(height >> l, 1u);
+    uint32_t w = std::max(width >> l, 1u), h = std::max(height >> l, 1u);
     if (l < levels) {
       const uint32_t level_bytes = texture::size(format, w, h);
       texture::decode(format, data + at, level_bytes, w, h, rgba);
       at += level_bytes;
+      if (larger > 1) rgba = texture::enlarge(rgba, w, h, larger), w *= larger, h *= larger;
     } else { // a made level: each texel the average of the four above it
       std::vector<uint8_t> half(size_t{w} * h * 4);
       const uint32_t pw = w * 2;
@@ -993,24 +989,55 @@ wgpu::RenderPipelineDescriptor* Renderer::describe(const Recipe& r, Described& d
 
 // on Dawn's threads; the draws that need it wait for it (pipeline())
 void Renderer::start_pipeline(const Recipe& recipe) {
-  if (pipelines_.count(recipe.id) || compiling_.count(recipe.id)) return;
+  if (warming_.count(recipe.id)) return;
   Described d;
   wgpu::RenderPipelineDescriptor* pd = describe(recipe, d);
-  compiling_.insert(recipe.id);
   const std::string id = recipe.id, source = recipe.vertex + recipe.fragment;
-  wgpu::Future f = gpu_.device.CreateRenderPipelineAsync(
+  warming_[id] = gpu_.device.CreateRenderPipelineAsync(
       pd, wgpu::CallbackMode::WaitAnyOnly,
       [this, id, source](wgpu::CreatePipelineAsyncStatus status, wgpu::RenderPipeline ready, wgpu::StringView message) {
         compiling_.erase(id);
-        warming_.erase(id);
         if (status != wgpu::CreatePipelineAsyncStatus::Success) {
           ++stats_.shader_errors;
           if (errors.size() < 3) errors.push_back(std::string(message.data, message.length) + "\n--- WGSL ---\n" + source);
         }
         pipelines_[id] = std::move(ready);
       });
-  futures_.push_back(f);
-  warming_[id] = f;
+}
+
+void Renderer::pump_pipelines() {
+  for (auto it = warming_.begin(); it != warming_.end();)
+    if (gpu_.instance.WaitAny(it->second, 0) == wgpu::WaitStatus::Success) it = warming_.erase(it);
+    else ++it;
+  while (!queued_.empty() && warming_.size() < kPipelineThreads) {
+    const Recipe next = std::move(queued_.front());
+    queued_.pop_front();
+    start_pipeline(next);
+  }
+}
+
+bool Renderer::wait_pipeline(const std::string& id, uint64_t nanoseconds) {
+  const auto until = std::chrono::steady_clock::now() + std::chrono::nanoseconds(std::min<uint64_t>(nanoseconds, 3'600'000'000'000));
+  for (;;) {
+    pump_pipelines();
+    if (pipelines_.count(id)) return true;
+    // this one next, if others keep it waiting
+    if (!warming_.count(id))
+      for (auto it = queued_.begin(); it != queued_.end(); ++it)
+        if (it->id == id) {
+          if (it != queued_.begin()) {
+            Recipe wanted = std::move(*it);
+            queued_.erase(it);
+            queued_.push_front(std::move(wanted));
+          }
+          break;
+        }
+    const auto now = std::chrono::steady_clock::now();
+    if (now >= until || warming_.empty()) return false;
+    const auto own = warming_.find(id);
+    const wgpu::Future f = own != warming_.end() ? own->second : warming_.begin()->second;
+    gpu_.instance.WaitAny(f, static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(until - now).count()));
+  }
 }
 
 namespace {
@@ -1039,12 +1066,20 @@ size_t Renderer::warm_pipelines(const std::string& path) {
       break;
     r.state.resize(n);
     if (!in.read(reinterpret_cast<char*>(r.state.data()), n * 4)) break;
-    if (!recipes_known_.insert(r.id).second) continue;
-    start_pipeline(r);
+    if (!recipes_known_.insert(r.id).second || pipelines_.count(r.id) || !compiling_.insert(r.id).second) continue;
+    queued_.push_back(r);
     ++started;
   }
-  stats_.pipelines_warmed += started;
   return started;
+}
+
+size_t Renderer::warm_some(size_t count) {
+  for (size_t made = 0; made < count && !(queued_.empty() && warming_.empty()); ++made) {
+    const std::string id = queued_.empty() ? warming_.begin()->first : queued_.front().id;
+    wait_pipeline(id, UINT64_MAX);
+    ++stats_.pipelines_warmed;
+  }
+  return queued_.size();
 }
 
 wgpu::RenderPipeline Renderer::pipeline(const draw::Config& c, const pica::ShaderUnit& vs) {
@@ -1053,11 +1088,7 @@ wgpu::RenderPipeline Renderer::pipeline(const draw::Config& c, const pica::Shade
   auto found = pipelines_.find(id);
   if (found != pipelines_.end()) return found->second;
   if (compiling_.count(id)) {
-    if (auto p = warming_.find(id); p != warming_.end()) {
-      const wgpu::Future f = p->second;
-      gpu_.instance.WaitAny(f, async_ ? 20'000'000 : UINT64_MAX);
-      if (const auto done = pipelines_.find(id); done != pipelines_.end()) return done->second;
-    }
+    if (wait_pipeline(id, async_ ? 20'000'000 : UINT64_MAX)) return pipelines_[id];
     ++stats_.waiting;
     return nullptr;
   }
@@ -1143,13 +1174,12 @@ wgpu::RenderPipeline Renderer::pipeline(const draw::Config& c, const pica::Shade
     }
     // compiled on Dawn's threads: the draws that need it wait (are skipped)
     // until it is ready, and the game goes on meanwhile
-    start_pipeline(recipe);
+    compiling_.insert(id);
+    queued_.push_front(recipe);
   });
   if (async_ && error.empty()) {
     // one the disk cache holds is ready in a few milliseconds (about 8 measured): waiting that long spares its draws
-    gpu_.instance.WaitAny(futures_.back(), 20'000'000);
-    const auto done = pipelines_.find(id);
-    if (done != pipelines_.end()) return done->second;
+    if (wait_pipeline(id, 20'000'000)) return pipelines_[id];
     ++stats_.waiting;
     return nullptr;
   }
@@ -1282,6 +1312,29 @@ void Renderer::record(const pica::State& state, bool indexed, const std::vector<
     const uint32_t at = lookup_tables(state);
     du.lut[0] = at;
     du.lut[1] = at + 24 * 256;
+  }
+  if (config.proctex) {
+    const auto& tables = state.proctex_tables;
+    std::vector<uint32_t> content;
+    for (int t = 2; t < 6; ++t) content.insert(content.end(), tables[t].begin(), tables[t].end());
+    uint64_t hash = 0x9E3779B97F4A7C15ull;
+    for (uint32_t w : content) hash = (hash ^ w) * 0x100000001B3ull;
+    if (const auto seen = luts_known_.find(hash); seen != luts_known_.end() && seen->second.first == content) {
+      du.lut[2] = seen->second.second;
+    } else {
+      du.lut[2] = static_cast<uint32_t>(luts_.size() / 2);
+      for (int t = 2; t < 4; ++t)
+        for (int i = 0; i < 128; ++i) {
+          luts_.push_back(static_cast<float>(tables[t][i] & 0xFFF) / 4095.0f);
+          luts_.push_back(static_cast<float>(static_cast<int32_t>(tables[t][i] << 8) >> 20) / 4095.0f);
+        }
+      for (int i = 0; i < 256; ++i)
+        for (int k = 0; k < 4; ++k) {
+          luts_.push_back(static_cast<float>(tables[4][i] >> (8 * k) & 0xFF) / 255.0f);
+          luts_.push_back(static_cast<float>(static_cast<int8_t>(tables[5][i] >> (8 * k))) / 255.0f * 2.0f);
+        }
+      luts_known_[hash] = {std::move(content), du.lut[2]};
+    }
   }
   if (config.lighting) {
     light_color(r[0x1C0], du.global_ambient);
@@ -1612,6 +1665,41 @@ void Renderer::set_texture_options(int anisotropy, bool mipmaps) {
   if (anisotropy == draw::texture_anisotropy && mipmaps == draw::texture_mipmaps) return;
   draw::texture_anisotropy = anisotropy, draw::texture_mipmaps = mipmaps;
   samplers_.clear(), texture_groups_.clear(), known_.clear(), previous_.clear(), textures_.clear();
+}
+
+void Renderer::set_texture_upscale(int factor) {
+  factor = factor >= 4 ? 4 : factor >= 2 ? 2 : 1;
+  if (factor == upscale_) return;
+  upscale_ = factor;
+  texture_groups_.clear(), known_.clear(), previous_.clear(), textures_.clear();
+}
+
+void Renderer::cpu_flushed(uint32_t address, uint32_t size) {
+  std::erase_if(known_, [&](const auto& k) {
+    return address < k.second.address + k.second.bytes && k.second.address < address + size;
+  });
+  std::erase_if(pictures_, [&](const Picture& p) {
+    if (address >= p.address + p.size || p.address >= address + size) return false;
+    for (const Delivery& d : deliveries_)
+      if (d.address == p.address && d.size == p.size && d.before.size() == d.size)
+        if (const uint8_t* now = memory_.map(d.address, d.size); now && std::memcmp(now, d.before.data(), d.size) == 0) return false;
+    return true; // in memory already, or changed there: shown from memory
+  });
+}
+
+void Renderer::state_replaced() {
+  submit({}); // the draws recorded, into surfaces nothing reads any more
+  for (Delivery& d : deliveries_) {
+    gpu_.instance.WaitAny(d.mapped, UINT64_MAX);
+    d.buffer.Unmap();
+    if (on_pending) on_pending(d.address, d.size, false);
+  }
+  deliveries_.clear(), pictures_.clear(), known_.clear(), previous_.clear();
+  for (auto& [key, s] : surfaces_) {
+    s->loaded = s->drawn = false;
+    s->before.clear();
+    if (s->pending && on_pending) s->pending = false, on_pending(s->address, s->bytes(), false);
+  }
 }
 
 void Renderer::forget_textures(uint32_t address, uint32_t size) {

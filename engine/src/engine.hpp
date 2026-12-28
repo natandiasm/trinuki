@@ -6,6 +6,8 @@
 #include "picanative/renderer.hpp"
 
 #include <memory>
+#include <mutex>
+#include <vector>
 
 namespace picanative {
 
@@ -25,5 +27,17 @@ struct pn_engine {
   picanative::HostMemory memory;
   picanative::gpu::Context gpu;
   std::unique_ptr<picanative::Renderer> renderer;
+  // Taken by every call: the host's GPU thread, its main loop and the thread that presents all come here. Recursive: a
+  // native operation or the pending hook may call back from inside a command list.
+  std::recursive_mutex lock;
   pn_engine(pn_map_fn map, void* user) : memory(map, user) {}
 };
+
+// a register program (pn_run_program's words) kept by the engine
+struct pn_operation {
+  std::vector<uint32_t> words;
+};
+
+namespace picanative {
+using Hold = std::lock_guard<std::recursive_mutex>;
+}

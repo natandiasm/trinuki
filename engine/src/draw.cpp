@@ -370,6 +370,58 @@ std::string texture_functions(int unit, bool anisotropic) {
   return w.str();
 }
 
+// the procedural texture: its coordinates wrapped, combined into one value, which a map then a table of colors turn
+// into a color. lut_data at dr.lut.z: 128 of the color map, 128 of the alpha map, then 256 colors of 4 (value, slope)
+std::string proctex_function(const Config& c) {
+  const uint32_t m = c.proctex_mode;
+  auto wrap = [](const std::string& v, uint32_t mode) -> std::string {
+    switch (mode) {
+    case 0: return "select(" + v + ", 0.0, " + v + " > 1.0)";
+    case 1: return "min(" + v + ", 1.0)";
+    case 2: return "fract(" + v + ")";
+    case 3: return "select(fract(" + v + "), 1.0 - fract(" + v + "), (i32(" + v + ") & 1) == 1)";
+    default: return "select(0.0, 1.0, " + v + " > 0.5)";
+    }
+  };
+  auto shift = [](const std::string& other, uint32_t mode, uint32_t clamp) -> std::string {
+    const std::string offset = clamp == 3 ? "1.0" : "0.5";
+    if (mode == 1) return offset + " * f32((i32(" + other + ") / 2) % 2)";
+    if (mode == 2) return offset + " * f32(((i32(" + other + ") + 1) / 2) % 2)";
+    return "0.0";
+  };
+  auto mix = [](uint32_t op) -> std::string {
+    switch (op) {
+    case 0: return "u";
+    case 1: return "u * u";
+    case 2: return "v";
+    case 3: return "v * v";
+    case 4: return "(u + v) * 0.5";
+    case 5: return "(u * u + v * v) * 0.5";
+    case 6: return "min(sqrt(u * u + v * v), 1.0)";
+    case 7: return "min(u, v)";
+    case 8: return "max(u, v)";
+    default: return "min(((u + v) * 0.5 + sqrt(u * u + v * v)) * 0.5, 1.0)";
+    }
+  };
+  const uint32_t cu = m & 7, cv = m >> 3 & 7;
+  std::ostringstream w;
+  w << "fn pt_map(at: u32, x: f32) -> f32 {\n  let p = x * 128.0;\n  let i = min(floor(p), 127.0);\n"
+       "  let e = lut_data[dr.lut.z + at + u32(i)];\n  return clamp(e.x + e.y * (p - i), 0.0, 1.0);\n}\n";
+  w << "fn pt_color(x: f32) -> vec4f {\n  let p = x * " << f(static_cast<float>(std::max(c.proctex_lut >> 11 & 0xFF, 1u) - 1))
+    << ";\n";
+  const bool linear = c.proctex_lut & 1;
+  w << "  let i = " << (linear ? "floor(p)" : "round(p)") << ";\n  let at = dr.lut.z + 256u + 4u * min(u32(i) + "
+    << u(c.proctex_offset & 0xFF) << ", 255u);\n  var o: vec4f;\n"
+    << "  for (var k = 0u; k < 4u; k++) { let e = lut_data[at + k]; o[k] = e.x" << (linear ? " + e.y * (p - i)" : "")
+    << "; }\n  return clamp(o, vec4f(0.0), vec4f(1.0));\n}\n";
+  w << "fn proctex(coords: vec2f) -> vec4f {\n  let a = abs(coords);\n  let su = a.x + " << shift("a.y", m >> 16 & 3, cu)
+    << ";\n  let sv = a.y + " << shift("a.x", m >> 18 & 3, cv) << ";\n  let u = " << wrap("su", cu) << ";\n  let v = "
+    << wrap("sv", cv) << ";\n  var o = pt_color(pt_map(0u, " << mix(m >> 6 & 0xF) << "));\n";
+  if (m >> 14 & 1) w << "  o.a = pt_map(128u, " << mix(m >> 10 & 0xF) << ");\n";
+  w << "  return o;\n}\n";
+  return w.str();
+}
+
 } // namespace
 
 std::vector<uint32_t> Config::key() const {
@@ -385,7 +437,8 @@ std::vector<uint32_t> Config::key() const {
                      light_config1});
   k.insert(k.end(), light_flags, light_flags + 8);
   k.insert(k.end(), {lut_absolute, lut_input, lut_scale, logic_mode, blend, color_mask, depth_test, depth_write,
-                     stencil, stencil_test, stencil_op, cull});
+                     stencil, stencil_test, stencil_op, cull, proctex, proctex_coord, proctex_mode, proctex_lut,
+                     proctex_offset});
   return k;
 }
 
@@ -410,6 +463,10 @@ Config configure(const pica::State& state, const vertex::Layout& layout, bool in
   c.anisotropy = texture_anisotropy > 1 ? static_cast<uint32_t>(std::min(texture_anisotropy, 16)) : 0u;
   c.texture0_projected = (r[0x083] >> 28 & 7) == 3;
   c.texture2_coord1 = r[0x080] >> 13 & 1;
+  if (r[0x080] >> 10 & 1) {
+    c.proctex = 1, c.proctex_coord = r[0x080] >> 8 & 3;
+    c.proctex_mode = r[0x0A8] & 0xFFFFF, c.proctex_lut = r[0x0AC] & 0x7F807, c.proctex_offset = r[0x0AD] & 0xFF;
+  }
   static const uint32_t stages[6] = {0x0C0, 0x0C8, 0x0D0, 0x0D8, 0x0F0, 0x0F8};
   for (int s = 0; s < 6; ++s) {
     c.tev[s][0] = r[stages[s]] & 0x0FFF0FFF;
@@ -586,10 +643,12 @@ std::string fragment_wgsl(const Config& c) {
   for (int unit = 0; unit < 3; ++unit)
     if (c.textures >> unit & 1) w << texture_functions(unit, c.anisotropy != 0);
   if (c.lighting) w << lighting_function(c);
+  if (c.proctex) w << proctex_function(c);
   w << "struct FOut {\n  @location(0) color: vec4f,\n  @builtin(frag_depth) depth: f32,\n}\n";
   w << "@fragment fn fs(inp: VOut) -> FOut {\n";
   w << "  let color = clamp(inp.color, vec4f(0.0), vec4f(1.0));\n";
-  w << "  var t0 = vec4f(0.0, 0.0, 0.0, 1.0);\n  var t1 = t0;\n  var t2 = t0;\n  let t3 = t0;\n";
+  w << "  var t0 = vec4f(0.0, 0.0, 0.0, 1.0);\n  var t1 = t0;\n  var t2 = t0;\n  let t3 = "
+    << (c.proctex == 0 ? "t0" : c.proctex_coord == 0 ? "proctex(inp.uv01.xy)" : c.proctex_coord == 1 ? "proctex(inp.uv01.zw)" : "proctex(inp.uv2)") << ";\n";
   // the coordinates and their rates of change first, while control flow is uniform
   for (int unit = 0; unit < 3; ++unit) {
     if (!(c.textures >> unit & 1)) continue;

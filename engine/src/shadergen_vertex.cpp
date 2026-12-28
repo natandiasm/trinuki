@@ -422,7 +422,7 @@ uint64_t program_key(const pica::ShaderUnit& unit) {
   return hash;
 }
 
-const char* const kVersion = __DATE__ " " __TIME__;
+const char* const kVersion = PICANATIVE_TRANSLATOR;
 
 std::string vertex_function(const pica::ShaderUnit& given, const std::string& uniforms, bool whole) {
   const pica::ShaderUnit unit = whole ? given : reachable(given);

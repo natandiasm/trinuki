@@ -3,6 +3,8 @@
 #include "picanative/color.hpp"
 
 #include <algorithm>
+#include <cstddef>
+#include <algorithm>
 #include <cstring>
 
 namespace picanative::texture {
@@ -132,6 +134,51 @@ void decode(uint32_t format, const uint8_t* data, size_t length, uint32_t width,
         else if (format == 11) o[3] = e4(nibble); // alpha alone reads black
       }
     }
+}
+
+std::vector<uint8_t> enlarge(const std::vector<uint8_t>& rgba, uint32_t width, uint32_t height, uint32_t factor) {
+  // across then down, each pass from floats; the edges repeat (most textures tile: a wrap would show the other side)
+  const size_t out_w = size_t{width} * factor, out_h = size_t{height} * factor;
+  std::vector<float> weights(factor * 4);
+  for (uint32_t k = 0; k < factor; ++k) {
+    const float t = (static_cast<float>(k) + 0.5f) / static_cast<float>(factor) - 0.5f, u = t < 0 ? t + 1 : t;
+    weights[k * 4] = ((-0.5f * u + 1.0f) * u - 0.5f) * u;
+    weights[k * 4 + 1] = (1.5f * u - 2.5f) * u * u + 1.0f;
+    weights[k * 4 + 2] = ((-1.5f * u + 2.0f) * u + 0.5f) * u;
+    weights[k * 4 + 3] = (0.5f * u - 0.5f) * u * u;
+  }
+  auto pass = [&](const std::vector<float>& in, size_t count, size_t step, size_t lines, size_t line_step,
+                  std::vector<float>& out, size_t out_step, size_t out_line) {
+    for (size_t line = 0; line < lines; ++line)
+      for (size_t i = 0; i < count * factor; ++i) {
+        const size_t k = i % factor;
+        const auto at = static_cast<std::ptrdiff_t>(i / factor) - (k * 2 + 1 < factor ? 1 : 0);
+        const float* w = &weights[k * 4];
+        const float* p[4];
+        for (int n = 0; n < 4; ++n)
+          p[n] = &in[line * line_step +
+                     static_cast<size_t>(std::clamp<std::ptrdiff_t>(at + n - 1, 0, static_cast<std::ptrdiff_t>(count) - 1)) * step];
+        float* o = &out[line * out_line + i * out_step];
+        for (int c = 0; c < 4; ++c)
+          o[c] = std::clamp(p[0][c] * w[0] + p[1][c] * w[1] + p[2][c] * w[2] + p[3][c] * w[3],
+                            std::min(p[1][c], p[2][c]), std::max(p[1][c], p[2][c]));
+      }
+  };
+  std::vector<float> in(rgba.size()), wide(out_w * height * 4), whole(out_w * out_h * 4);
+  for (size_t i = 0; i < rgba.size(); i += 4) {
+    in[i + 3] = rgba[i + 3];
+    const float weight = std::max(in[i + 3], 0.01f) / 255.0f; // colors under a clear texel stay as they are
+    for (int c = 0; c < 3; ++c) in[i + c] = rgba[i + c] * weight;
+  }
+  pass(in, width, 4, height, size_t{width} * 4, wide, 4, out_w * 4);
+  pass(wide, height, out_w * 4, out_w, 4, whole, out_w * 4, 4);
+  std::vector<uint8_t> out(whole.size());
+  for (size_t i = 0; i < whole.size(); i += 4) {
+    const float weight = std::max(whole[i + 3], 0.01f) / 255.0f;
+    for (int c = 0; c < 3; ++c) out[i + c] = static_cast<uint8_t>(std::clamp(whole[i + c] / weight + 0.5f, 0.0f, 255.0f));
+    out[i + 3] = static_cast<uint8_t>(whole[i + 3] + 0.5f);
+  }
+  return out;
 }
 
 } // namespace picanative::texture

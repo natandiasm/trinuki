@@ -1,0 +1,8 @@
+{
+  global:
+    pn_*;
+    extern "C++" {
+      picanative::shadergen::*;
+    };
+  local: *;
+};
