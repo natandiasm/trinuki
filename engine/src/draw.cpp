@@ -432,6 +432,7 @@ namespace {
 
 // how many of its three inputs a combiner reads
 constexpr uint32_t kCopy = 1 + 3; // Config::logic_mode of the operation that writes the color as it is
+constexpr uint32_t kInvertedCopy = 1 + 5, kInvert = 1 + 7; // its complement, the buffer's
 
 int inputs_read(uint32_t op) { return op == 0 ? 1 : (op == 4 || op == 8 || op == 9) ? 3 : 2; }
 
@@ -549,7 +550,8 @@ void forget_unread(Config& c) {
     const uint32_t color = c.blend & 7, alpha = c.blend >> 8 & 7;
     c.blend &= 0xFFFF0707;
     if (color == 0 && alpha == 0 && c.blend >> 16 == 0x0101) c.logic_mode = kCopy;
-  } else if (c.logic_mode != 1 && c.logic_mode != 5 && c.logic_mode != 7) {
+  } else if (c.logic_mode != 1 && c.logic_mode != 5 && c.logic_mode != 7 && c.logic_mode != kInvertedCopy &&
+             c.logic_mode != kInvert) {
     c.logic_mode = kCopy;
   }
   if (c.color_mask == 0 && c.logic_mode != 7) c.logic_mode = kCopy;
@@ -680,6 +682,7 @@ Config configure(const pica::State& state, const vertex::Layout& layout) {
   }
   c.cull = r[0x040] & 3;
   c.clip_plane = r[0x047] & 1;
+  c.flat = r[0x058] & 1;
   if ((r[0x100] & 3) == 3) {
     // a shadow map: the fragment's depth and green go in the color buffer by a rule of their own, the output stage's
     // settings are not looked at
@@ -754,6 +757,7 @@ std::string draw_struct(const Config& c) {
 std::string vout_struct(const Config& c) {
   std::string text = kVOut;
   if (c.clip_plane) text.insert(text.find("}\n"), "  @location(6) clip: f32,\n");
+  if (c.flat) text.insert(text.find("color:"), "@interpolate(flat, first) ");
   return text;
 }
 
@@ -1202,11 +1206,12 @@ Config Config::as_general() const {
   std::copy(loader_fields, loader_fields + 12, g.loader_fields);
   g.fields = fields, g.aligned = aligned, g.topology = topology, g.plain_depth = plain_depth;
   g.upside_down = upside_down, g.anisotropy = anisotropy;
-  g.logic_mode = logic_mode == 0 || logic_mode == 7 ? logic_mode : 1; // what the fixed functions make of it
+  // what the fixed functions make of it
+  g.logic_mode = logic_mode == 0 || logic_mode == 7 || logic_mode == kInvertedCopy || logic_mode == kInvert ? logic_mode : 1;
   g.blend = blend, g.color_mask = color_mask, g.depth_test = depth_test, g.depth_write = depth_write;
   g.stencil = stencil, g.stencil_test = stencil_test, g.stencil_op = stencil_op, g.cull = cull;
   g.clip_plane = clip_plane, g.texture0_type = texture0_type, g.shadow_map = shadow_map;
-  g.premultiplied = premultiplied;
+  g.premultiplied = premultiplied, g.flat = flat;
   g.general = true;
   return g;
 }
@@ -1234,6 +1239,8 @@ namespace {
 // what is done to the color, px (0 to 255), on its way out
 std::string last_steps(const Config& c) {
   std::string out;
+  if (c.logic_mode == kInvertedCopy) out += "  px = 255.0 - px;\n";
+  if (c.logic_mode == kInvert) out += "  px = vec4f(255.0);\n"; // times one minus the buffer's (Renderer::pipeline)
   if (c.premultiplied) out += "  px = vec4f(px.rgb * dr.blend_source.rgb, px.a);\n";
   if (c.shadow_map) out += "  cast_shadow(vec2u(inp.position.xy), u32(d * 16777215.0), u32(px.g));\n";
   return out;

@@ -63,12 +63,13 @@ struct Config {
   uint32_t texture0_type = 0;              // 0: 2D or projected; 1 cube, 2 shadow, 4 shadow cube
   bool shadow_map = false;                 // 0x100: the color buffer is a shadow map (depth and strength)
   bool premultiplied = false;              // the source's blend factor is a constant other than the destination's
+  bool flat = false;                       // 0x058: a triangle has its last vertex's color
   // the fragment stage read from the draw's uniforms (DrawUniforms::general) rather than written out for it: one
   // shader for all, slower to run, there while the draw's own compiles or where a driver cannot compile that one
   bool general = false;
 
   uint32_t features() const {
-    return (clip_plane ? 1u : 0u) | texture0_type << 1 | (shadow_map ? 16u : 0u) | (premultiplied ? 32u : 0u);
+    return (clip_plane ? 1u : 0u) | texture0_type << 1 | (shadow_map ? 16u : 0u) | (premultiplied ? 32u : 0u) | (flat ? 64u : 0u);
   }
   bool layered() const { return texture0_type == 1 || texture0_type == 4; } // unit 0's texture has the cube's six faces
   bool can_be_general() const { return proctex == 0; }

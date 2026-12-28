@@ -1544,6 +1544,10 @@ wgpu::RenderPipeline Renderer::pipeline(const draw::Config& c, const pica::Shade
       s[6] = static_cast<uint32_t>(blend.color.dstFactor), s[7] = static_cast<uint32_t>(blend.alpha.operation);
       s[8] = static_cast<uint32_t>(blend.alpha.srcFactor), s[9] = static_cast<uint32_t>(blend.alpha.dstFactor);
     }
+    if (c.logic_mode == 8) { // the buffer's color inverted: white times one minus it
+      s[3] = 1, s[4] = s[7] = static_cast<uint32_t>(wgpu::BlendOperation::Add);
+      s[5] = s[8] = static_cast<uint32_t>(wgpu::BlendFactor::OneMinusDst), s[6] = s[9] = static_cast<uint32_t>(wgpu::BlendFactor::Zero);
+    }
     s[10] = c.depth_write ? 1 : 0;
     s[11] = static_cast<uint32_t>(c.depth_test ? compare(c.depth_test - 1) : wgpu::CompareFunction::Always);
     if (c.stencil) {
@@ -1750,13 +1754,15 @@ void Renderer::record(const pica::State& state, bool indexed, const std::vector<
     du.loaders[l][2] = loader.size;
   }
   // the vertices of each triangle, counted from the first one copied: a list in order needs none
-  if (const bool strip = config.topology == 1, fan = config.topology == 2; strip || fan || (indexed && !immediate)) {
+  // flat shading takes the last vertex's color, WebGPU the first's: the last one put first
+  if (const bool strip = config.topology == 1, fan = config.topology == 2; strip || fan || config.flat || (indexed && !immediate)) {
     const auto name = [&](uint32_t i) { return immediate ? i : i < names.size() ? names[i] - low : 0; };
     d.wide = (immediate ? count : high - low) > 0xFFFF;
     d.first_index = static_cast<uint32_t>(arena_.size() / 4);
     arena_.resize(arena_.size() + align_up(corners * (d.wide ? 4 : 2), 4), 0);
     uint8_t* to = arena_.data() + size_t{d.first_index} * 4;
     const auto put = [&](uint32_t corner, uint32_t i) {
+      if (config.flat) corner = corner % 3 == 2 ? corner - 2 : corner + 1;
       if (const uint32_t n = name(i); d.wide) std::memcpy(to + size_t{corner} * 4, &n, 4);
       else if (const uint16_t s = static_cast<uint16_t>(n); true) std::memcpy(to + size_t{corner} * 2, &s, 2);
     };
