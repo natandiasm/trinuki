@@ -209,6 +209,7 @@ private:
   wgpu::BindGroupLayout layered_layout_, shadow_layout_;
   void open_shadow(const wgpu::CommandEncoder& encoder, Surface& s);
   void close_shadow(const wgpu::CommandEncoder& encoder, Surface& s);
+  uint32_t linear_fog(const pica::State& state);
   wgpu::Sampler sampler(uint32_t config);
   wgpu::BindGroup texture_group(const wgpu::TextureView views[3], const wgpu::Sampler samplers[3], bool layered = false);
   wgpu::RenderPipeline pipeline_for(const draw::Config& config, const pica::ShaderUnit& vs, draw::DrawUniforms& uniforms);

@@ -628,7 +628,7 @@ Config configure(const pica::State& state, const vertex::Layout& layout) {
   }
   c.buffer_update = r[0x0E0] & 0xFF00;
   c.alpha_test = r[0x104] & 1 ? (r[0x104] >> 4 & 7) + 1 : 0;
-  c.fog = (r[0x0E0] & 7) == 5;
+  c.fog = (r[0x0E0] & 7) == 5 || (r[0x0E0] & 7) == 1; // 1: linear, a table of its own (Renderer::record)
   c.fog_flip = c.fog && (r[0x0E0] >> 16 & 1);
   c.lighting = (r[0x08F] & 1) && !(r[0x1C6] & 1) && reads_lighting(c);
   if (c.lighting) {
@@ -687,6 +687,15 @@ Config configure(const pica::State& state, const vertex::Layout& layout) {
     c.alpha_test = 0, c.logic_mode = kCopy, c.blend = 0, c.color_mask = 0xF;
     c.depth_test = 0, c.depth_write = false, c.stencil = false, c.stencil_test = c.stencil_op = 0;
     c.plain_depth = true; // no depth buffer
+  }
+  if ((r[0x0E0] & 7) == 7) {
+    // shortcut: gas is not drawn (its shading is not documented): a transparent pixel in its place, which is stage 0
+    // handing on its constant, zero (Renderer::record)
+    for (int s = 0; s < 6; ++s) c.tev[s][0] = 0x000F000F, c.tev[s][1] = c.tev[s][2] = c.tev_scale[s] = 0;
+    c.tev[0][0] = 0x000E000E;
+    c.buffer_update = 0, c.alpha_test = 0, c.lighting = false;
+    c.light_count = c.light_slots = c.light_config0 = c.light_config1 = c.lut_absolute = c.lut_input = c.lut_scale = 0;
+    for (uint32_t& flags : c.light_flags) flags = 0;
   }
   forget_unread(c);
   return c;

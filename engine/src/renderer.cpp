@@ -678,6 +678,20 @@ void Renderer::close_shadow(const wgpu::CommandEncoder& encoder, Surface& s) {
   encoder.CopyBufferToTexture(&from, &to, &extent);
 }
 
+// Linear fog (0x0E2 a slope, 0x0E3 an offset, 11 bits of each after the point) as a table like the usual one's: its
+// 128 pieces are of one line, which the shader clamps after interpolating
+uint32_t Renderer::linear_fog(const pica::State& state) {
+  std::vector<uint32_t> content = {state.regs[0x0E2] & 0xFFFF, state.regs[0x0E3] & 0xFFFF};
+  const uint64_t hash = fnv(reinterpret_cast<const uint8_t*>(content.data()), content.size() * 4);
+  if (const auto seen = luts_known_.find(hash); seen != luts_known_.end() && seen->second.first == content) return seen->second.second;
+  const float slope = static_cast<float>(static_cast<int16_t>(content[0])) / 2048.0f;
+  const float offset = static_cast<float>(static_cast<int16_t>(content[1])) / 2048.0f;
+  const uint32_t at = static_cast<uint32_t>(luts_.size() / 2);
+  for (int i = 0; i < 128; ++i) luts_.push_back(slope * static_cast<float>(i) / 128.0f + offset), luts_.push_back(slope / 128.0f);
+  luts_known_[hash] = {std::move(content), at};
+  return at;
+}
+
 // The sampler a texture unit's configuration register describes: its wraps
 // (the border is the shader's), its filters.
 wgpu::Sampler Renderer::sampler(uint32_t config) {
@@ -1613,7 +1627,7 @@ void Renderer::record(const pica::State& state, bool indexed, const std::vector<
   // the lookup tables' buffer could not take one more set: the draws so far sent with it, then it starts over
   // (checked here, before this draw puts anything in the submit: Koopa Cape added more sets in one submit than
   // the buffer holds, the write overflowed and the GPU device was lost)
-  if (luts_.size() + 2 * (24 * 256 + 128) > kLutCapacity) {
+  if (luts_.size() + 2 * (24 * 256 + 2 * 128 + 5 * 256) > kLutCapacity) {
     if (!pending_.empty()) flush(false);
     restart_luts();
   }
@@ -1622,10 +1636,12 @@ void Renderer::record(const pica::State& state, bool indexed, const std::vector<
   const uint32_t dims = r[0x11E], width = dims & 0x7FF, height = (dims >> 12 & 0x3FF) + 1;
   const uint32_t color_address = (r[0x11D] & 0x0FFFFFFF) << 3, depth_address = (r[0x11C] & 0x0FFFFFFF) << 3;
   const uint32_t depth_format = r[0x116] & 3;
-  // what the fragments are for (0x100): 3 a shadow map, whose buffer has 32-bit words
-  const bool shadow_map = (r[0x100] & 3) == 3;
+  // what the fragments are for (0x100): a color, 1 gas, 3 a shadow map, whose buffer has 32-bit words
+  // shortcut: gas is not drawn, its density would only be read by the shading left out in draw::configure
+  const uint32_t operation = r[0x100] & 3;
+  const bool shadow_map = operation == 3;
   const auto color_format = color_buffer_format(r[0x117] >> 16 & 7);
-  if (width == 0 || color_address == 0 || (depth_format == 1 && !shadow_map) || // 1: no such depth format
+  if (width == 0 || color_address == 0 || (depth_format == 1 && !shadow_map) || operation == 1 || // depth 1: no such format
       (shadow_map && color_format != ColorFormat::RGBA8)) {
     ++stats_.skipped;
     return;
@@ -1765,13 +1781,14 @@ void Renderer::record(const pica::State& state, bool indexed, const std::vector<
   du.depth[2] = (r[0x06D] & 1) == 0 ? 1.0f : 0.0f;
   static const uint32_t stages[6] = {0x0C0, 0x0C8, 0x0D0, 0x0D8, 0x0F0, 0x0F8};
   for (int s = 0; s < 6; ++s) unpack(r[stages[s] + 3], du.tev_constant[s]);
+  if ((r[0x0E0] & 7) == 7) for (float& k : du.tev_constant[0]) k = 0; // gas: draw::configure
   unpack(r[0x0FD], du.buffer_color);
   for (int c = 0; c < 3; ++c) du.fog_color[c] = static_cast<float>(r[0x0E1] >> (8 * c) & 0xFF);
   du.alpha_reference[0] = r[0x104] >> 8 & 0xFF;
   if (config.lighting || config.fog) {
     const uint32_t at = lookup_tables(state);
     du.lut[0] = at;
-    du.lut[1] = at + 24 * 256;
+    du.lut[1] = (r[0x0E0] & 7) == 1 ? linear_fog(state) : at + 24 * 256;
   }
   if (config.features()) {
     for (int k = 0; k < 4; ++k) du.clip_plane[k] = f24(r[0x048 + k]);
@@ -2166,7 +2183,7 @@ void Renderer::submit(const std::vector<Surface*>& back) {
   arena_.clear();
   // the tables are kept (and their place, last_luts_at_) unless they grew large
   // full: start over (the tables are added again as draws need them)
-  if (luts_.size() + 2 * (24 * 256 + 128) > kLutCapacity)
+  if (luts_.size() + 2 * (24 * 256 + 2 * 128 + 5 * 256) > kLutCapacity)
     restart_luts();
   uniforms_.clear();
   last_vs_offset_ = last_draw_offset_ = UINT32_MAX;
