@@ -9,6 +9,7 @@
 #include <array>
 #include <cstdint>
 #include <deque>
+#include <filesystem>
 #include <functional>
 #include <map>
 #include <set>
@@ -88,7 +89,7 @@ public:
 
   struct Stats {
     uint64_t draws = 0, skipped = 0, passes = 0, pipelines = 0, textures_decoded = 0, flushes = 0;
-    uint64_t shader_errors = 0, vertex_modules = 0, waiting = 0, gpu_transfers = 0, pictures_fetched = 0, textures_dropped = 0; // waiting: draws skipped while their pipeline compiles
+    uint64_t shader_errors = 0, vertex_modules = 0, waiting = 0, gpu_transfers = 0, pictures_fetched = 0, textures_dropped = 0, general = 0; // general: draws done with the general pipeline // waiting: draws skipped while their pipeline compiles
     // vertex programs: translations loaded (load_translations), programs translated while running
     uint64_t programs_ahead = 0, programs_translated = 0;
     double translating = 0; // seconds, part of pipelines_time
@@ -111,7 +112,7 @@ public:
   // Pipelines compile on other threads, and draws needing one that is not
   // ready yet are skipped (for a game: no stall; tools comparing pictures
   // keep the default, compiling as it goes).
-  void set_async_pipelines(bool on) { async_ = on; }
+  void set_async_pipelines(bool on);
 
   // Vertex programs translated ahead of time (shadergen::save_translations):
   // those are not translated again; any other the game runs is, and logged.
@@ -167,7 +168,8 @@ private:
   wgpu::TextureView texture(const pica::State& state, int unit, uint32_t uniforms[4], float border[4], float lod[4]);
   wgpu::Sampler sampler(uint32_t config);
   wgpu::BindGroup texture_group(const wgpu::TextureView views[3], const wgpu::Sampler samplers[3]);
-  wgpu::RenderPipeline pipeline(const draw::Config& config, const pica::ShaderUnit& vs);
+  wgpu::RenderPipeline pipeline_for(const draw::Config& config, const pica::ShaderUnit& vs, draw::DrawUniforms& uniforms);
+  wgpu::RenderPipeline pipeline(const draw::Config& config, const pica::ShaderUnit& vs, uint64_t milliseconds);
   uint32_t arena_copy(uint32_t address, uint32_t size);
   uint32_t lookup_tables(const pica::State& state);
 
@@ -190,7 +192,9 @@ private:
   // Dawn makes one thread for each pipeline compiling and keeps it: at most this many at once, the others queued
   static constexpr size_t kPipelineThreads = 4;
   std::deque<Recipe> queued_; // the next one first
-  bool wait_pipeline(const std::string& id, uint64_t nanoseconds); // whether it is there
+  bool wait_pipeline(const std::string& id, uint64_t nanoseconds, const std::string* other = nullptr); // whether it (or the other) is there
+  std::filesystem::path making_file(const Recipe& recipe) const;
+  std::set<std::string> refused_;
   void pump_pipelines(); // finished ones taken in, queued ones started
   std::string recipes_path_;
   std::set<std::string> recipes_known_;

@@ -3,6 +3,7 @@
 #include <webgpu/webgpu_cpp.h>
 
 #include <cstdint>
+#include <filesystem>
 #include <string>
 #include <vector>
 
@@ -22,6 +23,9 @@ struct Context {
 // A device without a window, for tools and tests. backend Undefined lets
 // Dawn choose.
 bool create(Context& context, std::string& error, wgpu::BackendType backend = wgpu::BackendType::Undefined);
+
+// Where the compiled shaders are kept between runs.
+std::filesystem::path cache_dir();
 
 // Waits for a future of the instance (map, request, work done).
 bool wait(Context& context, wgpu::Future future);

@@ -9,7 +9,6 @@
 #include <string>
 
 namespace picanative::gpu {
-namespace {
 
 // Dawn's cache of compiled shaders and pipelines, one file per key, kept
 // between runs: a pipeline compiles once per machine. PICANATIVE_CACHE_DIR, or
@@ -19,6 +18,8 @@ std::filesystem::path cache_dir() {
   if (const char* local = std::getenv("LOCALAPPDATA")) return std::filesystem::path(local) / "picanative" / "cache";
   return "picanative-cache";
 }
+
+namespace {
 
 std::filesystem::path cache_file(const void* key, size_t size) {
   // two FNV-1a hashes of the key, for a name of 128 bits

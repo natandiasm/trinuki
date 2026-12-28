@@ -114,6 +114,11 @@ void pn_times(pn_engine* e, double out[7]) {
 void pn_print_stats(pn_engine* e) {
   Hold hold(e->lock);
   const auto& s = e->renderer->stats();
+  std::printf("[picanative] draws with the general pipeline %llu, left out %llu; pictures fetched for the CPU %llu "
+              "of %llu; textures dropped %llu\n",
+              static_cast<unsigned long long>(s.general), static_cast<unsigned long long>(s.skipped),
+              static_cast<unsigned long long>(s.pictures_fetched), static_cast<unsigned long long>(s.gpu_transfers),
+              static_cast<unsigned long long>(s.textures_dropped));
   std::printf("[picanative] pipelines made ahead %llu; textures read from color buffers on the GPU %llu (seen by format "
               "RGBA8 %llu, RGB8 %llu, RGB5A1 %llu, RGB565 %llu, RGBA4 %llu); write-backs merged %llu\n",
               (unsigned long long)s.pipelines_warmed, (unsigned long long)s.textures_from_buffers,

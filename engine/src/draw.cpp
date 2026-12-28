@@ -442,7 +442,7 @@ std::vector<uint32_t> Config::key() const {
   k.insert(k.end(), light_flags, light_flags + 8);
   k.insert(k.end(), {lut_absolute, lut_input, lut_scale, logic_mode, blend, color_mask, depth_test, depth_write,
                      stencil, stencil_test, stencil_op, cull, proctex, proctex_coord, proctex_mode, proctex_lut,
-                     proctex_offset});
+                     proctex_offset, general});
   return k;
 }
 
@@ -540,6 +540,11 @@ const char* kDrawStruct = R"(struct Draw {
   texture_lod: array<vec4f, 3>,
   lut: vec4u,
   global_ambient: vec4f,
+  general_tev: array<vec4u, 6>,
+  general: vec4u,
+  general_light: vec4u,
+  general_lut: vec4u,
+  general_flags: array<vec4u, 2>,
   lights: array<array<vec4f, 9>, 8>,
 }
 @group(0) @binding(1) var<uniform> dr: Draw;
@@ -628,6 +633,289 @@ std::string vertex_wgsl(const Config& c, const std::string& program) {
   return w.str();
 }
 
+
+// the fragment stage for any configuration but the procedural texture's, from the uniforms: the same arithmetic as
+// fragment_wgsl and lighting_function write out for one
+const char* kGeneralWgsl = R"(
+var<private> s_color: vec4f;
+var<private> s_primary: vec4f;
+var<private> s_secondary: vec4f;
+var<private> s_t0: vec4f;
+var<private> s_t1: vec4f;
+var<private> s_t2: vec4f;
+var<private> s_buffer: vec4f;
+var<private> s_prev: vec4f;
+fn source(id: u32, stage: u32) -> vec4f {
+  switch id & 15u {
+    case 0u: { return s_color; }
+    case 1u: { return s_primary; }
+    case 2u: { return s_secondary; }
+    case 3u, 6u: { return s_t0; }
+    case 4u: { return s_t1; }
+    case 5u: { return s_t2; }
+    case 13u: { return s_buffer; }
+    case 14u: { return dr.tev_constant[stage]; }
+    default: { return s_prev; }
+  }
+}
+fn color_operand(s: vec4f, operand: u32) -> vec3f {
+  var v = s.rgb;
+  switch operand & 14u {
+    case 2u: { v = s.aaa; }
+    case 4u: { v = s.rrr; }
+    case 8u: { v = s.ggg; }
+    case 12u: { v = s.bbb; }
+    default: { if (operand > 1u) { return s.rgb; } }
+  }
+  if ((operand & 1u) != 0u) { return vec3f(1.0) - v; }
+  return v;
+}
+fn alpha_operand(s: vec4f, operand: u32) -> f32 {
+  var v = s.a;
+  switch operand & 6u {
+    case 2u: { v = s.r; }
+    case 4u: { v = s.g; }
+    case 6u: { v = s.b; }
+    default: {}
+  }
+  if ((operand & 1u) != 0u) { return 1.0 - v; }
+  return v;
+}
+fn combine(op: u32, a: vec3f, b: vec3f, c: vec3f) -> vec3f {
+  let one = vec3f(1.0);
+  switch op {
+    case 1u: { return a * b; }
+    case 2u: { return min(a + b, one); }
+    case 3u: { return clamp(a + b - one * 0.5, vec3f(0.0), one); }
+    case 4u: { return a * c + b * (one - c); }
+    case 5u: { return max(a - b, vec3f(0.0)); }
+    case 8u: { return min(a * b + c, one); }
+    case 9u: { return min(a + b, one) * c; }
+    default: { return a; }
+  }
+}
+fn scale_of(raw: u32) -> f32 { return select(select(1.0, 4.0, (raw & 3u) == 2u), 2.0, (raw & 3u) == 1u); }
+fn combiners(color: vec4f) {
+  s_prev = color;
+  s_buffer = vec4f(0.0);
+  var next_buffer = dr.buffer_color;
+  let updates = dr.general.y;
+  for (var stage = 0u; stage < 6u; stage++) {
+    let g = dr.general_tev[stage];
+    if ((g.w & 0x80000000u) == 0u) {
+      let color_op = g.z & 15u;
+      let alpha_op = (g.z >> 16u) & 15u;
+      let r0 = color_operand(source(g.x, stage), g.y & 15u);
+      let r1 = color_operand(source(g.x >> 4u, stage), (g.y >> 4u) & 15u);
+      let r2 = color_operand(source(g.x >> 8u, stage), (g.y >> 8u) & 15u);
+      var rgb: vec3f;
+      if (color_op == 6u || color_op == 7u) { rgb = vec3f(clamp(dot(r0 * 2.0 - 1.0, r1 * 2.0 - 1.0), 0.0, 1.0)); }
+      else { rgb = combine(color_op, r0, r1, r2); }
+      var alpha = rgb.r;
+      if (color_op != 7u) {
+        let a0 = alpha_operand(source(g.x >> 16u, stage), (g.y >> 12u) & 7u);
+        let a1 = alpha_operand(source(g.x >> 20u, stage), (g.y >> 16u) & 7u);
+        let a2 = alpha_operand(source(g.x >> 24u, stage), (g.y >> 20u) & 7u);
+        alpha = combine(alpha_op, vec3f(a0), vec3f(a1), vec3f(a2)).x;
+      }
+      s_prev = clamp(vec4f(rgb * scale_of(g.w), alpha * scale_of(g.w >> 16u)), vec4f(0.0), vec4f(1.0));
+    }
+    s_buffer = next_buffer;
+    if (stage < 4u) {
+      if (((updates >> (8u + stage)) & 1u) != 0u) { next_buffer = vec4f(s_prev.rgb, next_buffer.a); }
+      if (((updates >> (12u + stage)) & 1u) != 0u) { next_buffer.a = s_prev.a; }
+    }
+  }
+}
+fn lut(table: u32, entry: u32, delta: f32) -> f32 {
+  let e = lut_data[dr.lut.x + table * 256u + entry];
+  return e.x + e.y * delta;
+}
+fn rotate(q: vec4f, v: vec3f) -> vec3f { let inner = cross(q.xyz, v); return v + 2.0 * cross(q.xyz, inner + v * q.w); }
+fn unit_color(unit: u32) -> vec4f {
+  switch unit { case 1u: { return s_t1; } case 2u: { return s_t2; } default: { return s_t0; } }
+}
+fn shade(quaternion_in: vec4f, view: vec3f) {
+  let config0 = dr.general_light.x;
+  let count = dr.general_light.z;
+  let tables = dr.general_light.w;
+  let config = (config0 >> 4u) & 15u;
+  let ql = length(quaternion_in);
+  let q = select(vec4f(0.0, 0.0, 0.0, 1.0), quaternion_in / ql, ql > 0.0);
+  let shadow_on = (config0 & 1u) != 0u;
+  var shadow = vec4f(1.0);
+  if (shadow_on) {
+    shadow = unit_color((config0 >> 24u) & 3u);
+    if (((config0 >> 18u) & 1u) != 0u) { shadow = vec4f(1.0) - shadow; }
+  }
+  var surface_normal = vec3f(0.0, 0.0, 1.0);
+  var tangent = vec3f(1.0, 0.0, 0.0);
+  let bump = (config0 >> 28u) & 3u;
+  if (bump == 1u) {
+    surface_normal = unit_color((config0 >> 22u) & 3u).xyz * 2.0 - 1.0;
+    if (((config0 >> 30u) & 1u) == 0u) {
+      surface_normal.z = sqrt(max(1.0 - dot(surface_normal.xy, surface_normal.xy), 0.0));
+    }
+  } else if (bump == 2u) {
+    tangent = unit_color((config0 >> 22u) & 3u).xyz * 2.0 - 1.0;
+  }
+  let normal = rotate(q, surface_normal);
+  if (config == 8u) { tangent = rotate(q, tangent); }
+  let norm_view = normalize(view);
+  var diffuse_sum = vec4f(0.0, 0.0, 0.0, 1.0);
+  var specular_sum = vec4f(0.0, 0.0, 0.0, 1.0);
+  for (var slot = 0u; slot < count; slot++) {
+    let flags = dr.general_flags[slot >> 2u][slot & 3u];
+    let two_sided = (flags & 2u) != 0u;
+    let number = u32(dr.lights[slot][8].x);
+    var light_vector = dr.lights[slot][5].xyz;
+    if ((flags & 1u) == 0u) { light_vector = normalize(dr.lights[slot][4].xyz + view); }
+    let half_v = norm_view + light_vector;
+    let half_unit = normalize(half_v);
+    var attenuation = 1.0;
+    if ((flags & 16u) != 0u) {
+      let offset = -view - dr.lights[slot][4].xyz;
+      let place = clamp(dr.lights[slot][7].y * length(offset) + dr.lights[slot][7].x, 0.0, 1.0);
+      let dentry = clamp(floor(place * 256.0), 0.0, 255.0);
+      attenuation = lut(16u + number, u32(dentry), place * 256.0 - dentry);
+    }
+    // what the tables are read by, for the inputs in use
+    var inputs = array<f32, 8>(dot(normal, half_unit), dot(norm_view, half_unit), dot(normal, norm_view),
+                               dot(light_vector, normal), dot(light_vector, dr.lights[slot][6].xyz), 0.0, 0.0, 0.0);
+    if (config == 8u) { inputs[5] = dot(half_unit - normal * dot(normal, half_unit), tangent); }
+    var spot = 1.0;
+    if ((flags & 32u) != 0u) { spot = table_value(&inputs, 2u, 8u + number, two_sided); }
+    var d0 = 1.0;
+    if ((tables & 1u) != 0u) { d0 = table_value(&inputs, 0u, 0u, two_sided); }
+    var refl = vec3f(1.0);
+    if ((tables & 8u) != 0u) { refl = vec3f(table_value(&inputs, 6u, 6u, two_sided)); }
+    if ((tables & 16u) != 0u) { refl.y = table_value(&inputs, 5u, 5u, two_sided); }
+    if ((tables & 32u) != 0u) { refl.z = table_value(&inputs, 4u, 4u, two_sided); }
+    var d1 = 1.0;
+    if ((tables & 2u) != 0u) { d1 = table_value(&inputs, 1u, 1u, two_sided); }
+    var specular0 = dr.lights[slot][0].xyz * d0;
+    var specular1 = d1 * refl * dr.lights[slot][1].xyz;
+    if (slot == count - 1u && (tables & 4u) != 0u) {
+      let fresnel = table_value(&inputs, 3u, 3u, two_sided);
+      if (((config0 >> 2u) & 1u) != 0u) { diffuse_sum.w = fresnel; }
+      if (((config0 >> 3u) & 1u) != 0u) { specular_sum.w = fresnel; }
+    }
+    let toward = dot(light_vector, normal);
+    let facing = select(max(toward, 0.0), abs(toward), two_sided);
+    let highlights = select(1.0, 0.0, facing == 0.0 && ((config0 >> 27u) & 1u) != 0u);
+    if ((flags & 12u) != 0u) {
+      let hl = dot(half_v, half_v);
+      let gfactor = select(min(facing / hl, 1.0), 0.0, hl == 0.0);
+      if ((flags & 4u) != 0u) { specular0 = specular0 * gfactor; }
+      if ((flags & 8u) != 0u) { specular1 = specular1 * gfactor; }
+    }
+    var diffuse = (dr.lights[slot][2].xyz * facing + dr.lights[slot][3].xyz) * attenuation * spot;
+    var specular = (specular0 + specular1) * highlights * attenuation * spot;
+    if (shadow_on && (flags & 64u) != 0u) {
+      if (((config0 >> 16u) & 1u) != 0u) { diffuse = diffuse * shadow.xyz; }
+      if (((config0 >> 17u) & 1u) != 0u) { specular = specular * shadow.xyz; }
+    }
+    diffuse_sum = vec4f(diffuse_sum.xyz + diffuse, diffuse_sum.w);
+    specular_sum = vec4f(specular_sum.xyz + specular, specular_sum.w);
+  }
+  if (shadow_on && ((config0 >> 19u) & 1u) != 0u) {
+    if (((config0 >> 2u) & 1u) != 0u) { diffuse_sum.w = diffuse_sum.w * shadow.w; }
+    if (((config0 >> 3u) & 1u) != 0u) { specular_sum.w = specular_sum.w * shadow.w; }
+  }
+  diffuse_sum = vec4f(diffuse_sum.xyz + dr.global_ambient.xyz, diffuse_sum.w);
+  s_primary = floor(clamp(diffuse_sum, vec4f(0.0), vec4f(1.0)) * 255.0) / 255.0;
+  s_secondary = floor(clamp(specular_sum, vec4f(0.0), vec4f(1.0)) * 255.0) / 255.0;
+}
+fn table_value(inputs: ptr<function, array<f32, 8>>, field: u32, table: u32, two_sided: bool) -> f32 {
+  let x = (*inputs)[(dr.general_lut.y >> (field * 4u)) & 7u];
+  let scales = array<f32, 8>(1.0, 2.0, 4.0, 8.0, 0.0, 0.0, 0.25, 0.5);
+  let scale = scales[(dr.general_lut.z >> (field * 4u)) & 7u];
+  if (((dr.general_lut.x >> (field * 4u + 1u)) & 1u) == 0u) {
+    let r = select(max(x, 0.0), abs(x), two_sided);
+    let e = clamp(floor(r * 256.0), 0.0, 255.0);
+    return scale * lut(table, u32(e), r * 256.0 - e);
+  }
+  let e = clamp(floor(x * 128.0), -128.0, 127.0);
+  return scale * lut(table, u32(i32(e) & 0xFF), x * 128.0 - e);
+}
+@fragment fn fs(inp: VOut) -> FOut {
+  let units = dr.general.x;
+  s_color = clamp(inp.color, vec4f(0.0), vec4f(1.0));
+  s_primary = s_color;
+  s_secondary = vec4f(0.0, 0.0, 0.0, 1.0);
+  s_t0 = s_secondary;
+  s_t1 = s_t0;
+  s_t2 = s_t0;
+  if ((units & 1u) != 0u) {
+    var uv = inp.uv01.xy;
+    if ((units & 16u) != 0u) { uv = uv / inp.uv0w; }
+    s_t0 = sample0(uv, rate(uv, dr.texture_size[0]), vec2f(1.0, -1.0) * dpdx(uv), vec2f(1.0, -1.0) * dpdy(uv));
+  }
+  if ((units & 2u) != 0u) {
+    let uv = inp.uv01.zw;
+    s_t1 = sample1(uv, rate(uv, dr.texture_size[1]), vec2f(1.0, -1.0) * dpdx(uv), vec2f(1.0, -1.0) * dpdy(uv));
+  }
+  if ((units & 4u) != 0u) {
+    var uv = inp.uv2;
+    if ((units & 32u) != 0u) { uv = inp.uv01.zw; }
+    s_t2 = sample2(uv, rate(uv, dr.texture_size[2]), vec2f(1.0, -1.0) * dpdx(uv), vec2f(1.0, -1.0) * dpdy(uv));
+  }
+  if ((units & 64u) != 0u) { shade(inp.quaternion, inp.view); }
+  combiners(s_color);
+  var px = floor(s_prev * 255.0);
+  let alpha_test = dr.general.z;
+  if (alpha_test != 0u) {
+    if (!compare(alpha_test - 1u, px.a, f32(dr.alpha_reference.x))) { discard; }
+  }
+  var d = dr.depth.y - inp.position.z * dr.depth.x;
+  if (dr.depth.z != 0.0) { d = d / inp.position.w; }
+  d = clamp(d, 0.0, 1.0);
+  if ((units & 128u) != 0u) {
+    let fog_index = select(d, 1.0 - d, (units & 256u) != 0u) * 128.0;
+    let fog_entry = clamp(floor(fog_index), 0.0, 127.0);
+    let fog_e = lut_data[dr.lut.y + u32(fog_entry)];
+    let fog = clamp(fog_e.x + fog_e.y * (fog_index - fog_entry), 0.0, 1.0);
+    px = vec4f(floor(fog * px.rgb + (1.0 - fog) * dr.fog_color.rgb), px.a);
+  }
+  if (dr.general.w == 1u) { px = vec4f(0.0); }
+  if (dr.general.w == 5u) { px = vec4f(255.0); }
+  var fout: FOut;
+  fout.color = px / 255.0;
+)";
+
+Config Config::as_general() const {
+  Config g;
+  g.program = program, g.entry = entry, g.output_mask = output_mask, g.output_total = output_total;
+  std::copy(output_map, output_map + 7, g.output_map);
+  g.loader_count = loader_count;
+  std::copy(loader_fields, loader_fields + 12, g.loader_fields);
+  g.fields = fields, g.aligned = aligned, g.topology = topology, g.plain_depth = plain_depth;
+  g.upside_down = upside_down, g.anisotropy = anisotropy;
+  g.logic_mode = logic_mode == 0 || logic_mode == 7 ? logic_mode : 1; // what the fixed functions make of it
+  g.blend = blend, g.color_mask = color_mask, g.depth_test = depth_test, g.depth_write = depth_write;
+  g.stencil = stencil, g.stencil_test = stencil_test, g.stencil_op = stencil_op, g.cull = cull;
+  g.general = true;
+  return g;
+}
+
+void fill_general(const Config& c, DrawUniforms& du) {
+  for (int s = 0; s < 6; ++s) {
+    for (int k = 0; k < 3; ++k) du.general_tev[s][k] = c.tev[s][k];
+    du.general_tev[s][3] = c.tev_scale[s] | (passthrough(c, s) ? 0x80000000u : 0u);
+  }
+  du.general[0] = c.textures | (c.texture0_projected ? 16u : 0u) | (c.texture2_coord1 ? 32u : 0u) |
+                  (c.lighting ? 64u : 0u) | (c.fog ? 128u : 0u) | (c.fog_flip ? 256u : 0u);
+  du.general[1] = c.buffer_update, du.general[2] = c.alpha_test, du.general[3] = c.logic_mode;
+  if (!c.lighting) return;
+  const uint32_t config = c.light_config0 >> 4 & 0xF;
+  const auto on = [&](int table, int disabled) { return (c.light_config1 >> disabled & 1) == 0 && supported(config, table) ? 1u : 0u; };
+  du.general_light[0] = c.light_config0, du.general_light[1] = c.light_config1, du.general_light[2] = c.light_count;
+  du.general_light[3] = on(kDistribution0, 16) | on(kDistribution1, 17) << 1 | on(kFresnel, 19) << 2 |
+                        on(kReflectRed, 20) << 3 | on(kReflectGreen, 21) << 4 | on(kReflectBlue, 22) << 5;
+  du.general_lut[0] = c.lut_absolute, du.general_lut[1] = c.lut_input, du.general_lut[2] = c.lut_scale;
+  for (int i = 0; i < 8; ++i) du.general_flags[i / 4][i % 4] = c.light_flags[i];
+}
+
 std::string fragment_wgsl(const Config& c) {
   std::ostringstream w;
   w << kDrawStruct;
@@ -646,7 +934,16 @@ std::string fragment_wgsl(const Config& c) {
        "    case 2u: { return a == b; }\n    case 3u: { return a != b; }\n    case 4u: { return a < b; }\n"
        "    case 5u: { return a <= b; }\n    case 6u: { return a > b; }\n    default: { return a >= b; }\n  }\n}\n";
   for (int unit = 0; unit < 3; ++unit)
-    if (c.textures >> unit & 1) w << texture_functions(unit, c.anisotropy != 0);
+    if (c.general || c.textures >> unit & 1) w << texture_functions(unit, c.anisotropy != 0);
+  if (c.general) {
+    w << "struct FOut {\n  @location(0) color: vec4f,\n" << (c.plain_depth ? "" : "  @builtin(frag_depth) depth: f32,\n")
+      << "}\n"
+         "fn rate(uv: vec2f, size: vec4u) -> f32 {\n  let scaled = uv * vec2f(f32(size.x), f32(size.y));\n"
+         "  let dx = dpdx(scaled);\n  let dy = dpdy(scaled);\n"
+         "  return 0.5 * log2(max(dot(dx, dx), dot(dy, dy)));\n}\n"
+      << kGeneralWgsl << (c.plain_depth ? "" : "  fout.depth = floor(d * 16777215.0) / 16777215.0;\n") << "  return fout;\n}\n";
+    return w.str();
+  }
   if (c.lighting) w << lighting_function(c);
   if (c.proctex) w << proctex_function(c);
   w << "struct FOut {\n  @location(0) color: vec4f,\n" << (c.plain_depth ? "" : "  @builtin(frag_depth) depth: f32,\n") << "}\n";

@@ -1013,16 +1013,53 @@ wgpu::RenderPipelineDescriptor* Renderer::describe(const Recipe& r, Described& d
   return &d.pd;
 }
 
+// A driver may crash on a shader it cannot compile (Adreno ones on some lighting). Each pipeline the general one can
+// stand in for has an empty file in the cache's folder while it compiles: one left there by a run that ended in the
+// middle is not compiled again on this device, and its draws are the general one's. Empty: not such a pipeline
+std::filesystem::path Renderer::making_file(const Recipe& recipe) const {
+  // the end of its key: the procedural texture (5 words), then whether it is a general one (Config::key)
+  uint32_t end[6] = {};
+  if (!async_ || recipe.id.size() < sizeof end) return {};
+  std::memcpy(end, recipe.id.data() + recipe.id.size() - sizeof end, sizeof end);
+  if (end[0] || end[5]) return {};
+  char name[32];
+  std::snprintf(name, sizeof name, "making-%016llx",
+                static_cast<unsigned long long>(fnv(reinterpret_cast<const uint8_t*>(recipe.id.data()), recipe.id.size())));
+  return gpu::cache_dir() / name;
+}
+
+void Renderer::set_async_pipelines(bool on) {
+  async_ = on;
+  if (!on) return;
+  std::error_code error;
+  std::filesystem::create_directories(gpu::cache_dir(), error);
+  for (const auto& entry : std::filesystem::directory_iterator(gpu::cache_dir(), error))
+    if (const std::string name = entry.path().filename().string(); name.starts_with("making-")) refused_.insert(name);
+  if (!refused_.empty())
+    std::fprintf(stderr, "[picanative] %zu pipelines that an earlier run did not finish compiling are left to the general one\n", refused_.size());
+}
+
 // on Dawn's threads; the draws that need it wait for it (pipeline())
 void Renderer::start_pipeline(const Recipe& recipe) {
   if (warming_.count(recipe.id)) return;
+  const std::filesystem::path making = making_file(recipe);
+  if (!making.empty()) {
+    if (refused_.count(making.filename().string())) {
+      compiling_.erase(recipe.id);
+      pipelines_[recipe.id] = nullptr; // the general one does its draws
+      return;
+    }
+    std::ofstream{making};
+  }
   Described d;
   wgpu::RenderPipelineDescriptor* pd = describe(recipe, d);
   const std::string id = recipe.id, source = recipe.vertex + recipe.fragment;
   warming_[id] = gpu_.device.CreateRenderPipelineAsync(
       pd, wgpu::CallbackMode::WaitAnyOnly,
-      [this, id, source](wgpu::CreatePipelineAsyncStatus status, wgpu::RenderPipeline ready, wgpu::StringView message) {
+      [this, id, source, making](wgpu::CreatePipelineAsyncStatus status, wgpu::RenderPipeline ready, wgpu::StringView message) {
         compiling_.erase(id);
+        std::error_code ignored;
+        if (!making.empty()) std::filesystem::remove(making, ignored);
         if (status != wgpu::CreatePipelineAsyncStatus::Success) {
           ++stats_.shader_errors;
           if (errors.size() < 3) errors.push_back(std::string(message.data, message.length) + "\n--- WGSL ---\n" + source);
@@ -1042,11 +1079,11 @@ void Renderer::pump_pipelines() {
   }
 }
 
-bool Renderer::wait_pipeline(const std::string& id, uint64_t nanoseconds) {
+bool Renderer::wait_pipeline(const std::string& id, uint64_t nanoseconds, const std::string* other) {
   const auto until = std::chrono::steady_clock::now() + std::chrono::nanoseconds(std::min<uint64_t>(nanoseconds, 3'600'000'000'000));
   for (;;) {
     pump_pipelines();
-    if (pipelines_.count(id)) return true;
+    if (pipelines_.count(id) || (other && pipelines_.count(*other))) return true;
     // this one next, if others keep it waiting
     if (!warming_.count(id))
       for (auto it = queued_.begin(); it != queued_.end(); ++it)
@@ -1060,9 +1097,11 @@ bool Renderer::wait_pipeline(const std::string& id, uint64_t nanoseconds) {
         }
     const auto now = std::chrono::steady_clock::now();
     if (now >= until || warming_.empty()) return false;
-    const auto own = warming_.find(id);
-    const wgpu::Future f = own != warming_.end() ? own->second : warming_.begin()->second;
-    gpu_.instance.WaitAny(f, static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(until - now).count()));
+    // any that finishes makes room for the next
+    std::vector<wgpu::FutureWaitInfo> futures;
+    for (const auto& [name, future] : warming_) futures.push_back({future, false});
+    gpu_.instance.WaitAny(futures.size(), futures.data(),
+                          static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(until - now).count()));
   }
 }
 
@@ -1081,8 +1120,16 @@ bool get_string(std::ifstream& in, std::string& s) {
 } // namespace
 
 size_t Renderer::warm_pipelines(const std::string& path) {
-  recipes_path_ = path;
-  std::ifstream in(path, std::ios::binary);
+  // beside the official engine's, whose records are its own; from another version of this one: started over
+  recipes_path_ = path + ".own";
+  std::ifstream in(recipes_path_, std::ios::binary);
+  std::string version;
+  if (!get_string(in, version) || version != PICANATIVE_RECIPES) {
+    in.close();
+    std::ofstream out(recipes_path_, std::ios::binary | std::ios::trunc);
+    put_string(out, PICANATIVE_RECIPES);
+    return 0;
+  }
   size_t started = 0;
   // records: id, vertex, fragment, state count, state words; a torn last one (a run that crashed) is dropped
   for (Recipe r; in;) {
@@ -1108,13 +1155,47 @@ size_t Renderer::warm_some(size_t count) {
   return queued_.size();
 }
 
-wgpu::RenderPipeline Renderer::pipeline(const draw::Config& c, const pica::ShaderUnit& vs) {
+// the draw's own pipeline, or the general one while it compiles (its state then goes in the uniforms)
+wgpu::RenderPipeline Renderer::pipeline_for(const draw::Config& c, const pica::ShaderUnit& vs, draw::DrawUniforms& uniforms) {
+  // PN_GENERIC_ONLY=1: the general one only, for a driver that cannot compile the others; PN_NO_GENERIC=1: never
+  static const auto set = [](const char* name) { const char* v = std::getenv(name); return v && *v && *v != '0'; };
+  static const bool only = set("PN_GENERIC_ONLY"), never = set("PN_NO_GENERIC");
+  if (never || !c.can_be_general() || (!only && !async_)) return pipeline(c, vs, 20);
+  const draw::Config g = c.as_general();
+  if (!only) {
+    // the general one asked for first: it serves many draws
+    const auto id = [](const draw::Config& config) {
+      const std::vector<uint32_t> key = config.key();
+      return std::string(reinterpret_cast<const char*>(key.data()), key.size() * 4);
+    };
+    const std::string own_id = id(c);
+    const auto found = pipelines_.find(own_id);
+    if (found != pipelines_.end() && found->second) return found->second;
+    if (found == pipelines_.end()) {
+      const std::string general_id = id(g);
+      const bool started = compiling_.count(own_id) != 0;
+      if (!pipelines_.count(general_id)) pipeline(g, vs, 0);
+      if (const wgpu::RenderPipeline own = pipeline(c, vs, 0)) return own;
+      // whichever comes first: a short halt the first time rather than an object missing
+      const bool general = pipelines_.count(general_id) != 0;
+      if (!general || !started) wait_pipeline(own_id, (general ? 5 : 50) * 1'000'000, general ? nullptr : &general_id);
+      if (const auto own = pipelines_.find(own_id); own != pipelines_.end() && own->second) return own->second;
+    }
+  }
+  draw::fill_general(c, uniforms);
+  const wgpu::RenderPipeline general = pipeline(g, vs, only ? 50 : 0);
+  if (general) ++stats_.general;
+  return general;
+}
+
+// milliseconds: how long to wait for one that is compiling
+wgpu::RenderPipeline Renderer::pipeline(const draw::Config& c, const pica::ShaderUnit& vs, uint64_t milliseconds) {
   const std::vector<uint32_t> key = c.key();
   std::string id(reinterpret_cast<const char*>(key.data()), key.size() * 4);
   auto found = pipelines_.find(id);
   if (found != pipelines_.end()) return found->second;
   if (compiling_.count(id)) {
-    if (wait_pipeline(id, async_ ? 20'000'000 : UINT64_MAX)) return pipelines_[id];
+    if (wait_pipeline(id, async_ ? milliseconds * 1'000'000 : UINT64_MAX)) return pipelines_[id];
     ++stats_.waiting;
     return nullptr;
   }
@@ -1205,7 +1286,7 @@ wgpu::RenderPipeline Renderer::pipeline(const draw::Config& c, const pica::Shade
   });
   if (async_ && error.empty()) {
     // one the disk cache holds is ready in a few milliseconds (about 8 measured): waiting that long spares its draws
-    if (wait_pipeline(id, 20'000'000)) return pipelines_[id];
+    if (wait_pipeline(id, milliseconds * 1'000'000)) return pipelines_[id];
     ++stats_.waiting;
     return nullptr;
   }
@@ -1397,7 +1478,12 @@ void Renderer::record(const pica::State& state, bool indexed, const std::vector<
     }
   }
 
-  // the uniform blocks
+  d.pipeline = pipeline_for(config, state.vs, du);
+  if (!d.pipeline) {
+    ++stats_.skipped;
+    return;
+  }
+
   // the uniform blocks; one the same as the last draw's is that one again (consecutive draws often share
   // all their constants): less to copy and to send
   {
@@ -1422,11 +1508,6 @@ void Renderer::record(const pica::State& state, bool indexed, const std::vector<
     std::memcpy(uniforms_.data() + d.draw_offset, &du, sizeof du);
   }
 
-  d.pipeline = pipeline(config, state.vs);
-  if (!d.pipeline) {
-    ++stats_.skipped;
-    return;
-  }
   // the color buffer's format: blending reads it at 8 bits a channel, as stored
   // only when written back (shortcut: the console blends what the format kept)
   Surface& color = surface(color_address, width, height, false,

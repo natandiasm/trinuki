@@ -57,7 +57,12 @@ struct Config {
   bool stencil = false;
   uint32_t stencil_test = 0, stencil_op = 0; // function and masks (reference is per draw), ops
   uint32_t cull = 0;
+  // the fragment stage read from the draw's uniforms (DrawUniforms::general) rather than written out for it: one
+  // shader for all, slower to run, there while the draw's own compiles or where a driver cannot compile that one
+  bool general = false;
 
+  bool can_be_general() const { return proctex == 0; }
+  Config as_general() const; // the draws the same general pipeline can do have the same one
   std::vector<uint32_t> key() const;
 };
 
@@ -88,11 +93,20 @@ struct alignas(16) DrawUniforms {
   float texture_lod[3][4];     // x: bias, y: min, z: max, w: mip config (bit 0 linear, bit 1 between)
   uint32_t lut[4];             // x: lighting tables at (in vec2 units) in the LUT buffer, y: fog table
   float global_ambient[4];
+  // for the general fragment stage: what the others have in their text
+  uint32_t general_tev[6][4];  // sources, operands, combiner, scales (bit 31: the stage changes nothing)
+  uint32_t general[4];         // units on (bit 4: unit 0 projected, bit 5: unit 2 has unit 1's coordinates, bit 6:
+                               // lit, bit 7: fog, bit 8: its index flipped), buffer updates, alpha test, logic mode
+  uint32_t general_light[4];   // configurations 0 and 1, lights, tables in use (bits 0-5: d0, d1, fresnel, r, g, b)
+  uint32_t general_lut[4];     // absolute, input, scale
+  uint32_t general_flags[2][4];
   float lights[8][9][4];       // specular0, specular1, diffuse, ambient, position, direction, spot, distance(bias, scale), number
 };
 
 // the texture improvements (off by default), from PN_ANISOTROPY and PN_MIPMAPS; Renderer::set_texture_options
 // changes them during a game
+void fill_general(const Config& config, DrawUniforms& uniforms);
+
 extern int texture_anisotropy;
 extern bool texture_mipmaps;
 
