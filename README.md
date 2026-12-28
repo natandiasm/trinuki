@@ -50,12 +50,12 @@ process to the phone, with a menu, touch controls and controller support.
 | | |
 |---|---|
 | Android | 10 or later |
-| Processor | 64-bit ARM, ARMv8.2-A or later for now. Support for older cores (Cortex-A53, A72, A73) is planned |
-| Graphics | Vulkan |
+| Processor | 64-bit ARM. With the official engine, ARMv8.2-A or later; built with `ENGINE=own`, ARMv8.0 cores too (Cortex-A53, A72, A73): [what was tested](#older-processors) |
+| Graphics | Vulkan 1.1 |
 | Storage | about 1 GB, plus the game |
 | Game | a **decrypted** `.3ds` or `.cci`, dumped from a cartridge you own |
 
-More memory makes converting a game faster.
+More memory makes converting a game faster. A phone short of it compiles one file at a time.
 
 ## Installing
 
@@ -90,6 +90,19 @@ More memory makes converting a game faster.
 - A game stopped? On its page, **More > Save problem report** makes a zip to attach to an issue: logs and phone details, no
   ROM or saves.
   Uninstalling the app deletes them.
+
+### Older processors
+
+What keeps phones without ARMv8.2 out is the official APK's engine. An `ENGINE=own` build has no instruction past ARMv8.0
+without a check of the processor first. On an emulated Cortex-A53 (`qemu-aarch64`, no graphics), the whole conversion of
+a game ran, then the host and the converted game, the engine being a stand-in; the real one started there, up to the
+search for a graphics driver. Drawing, and the speed, are not tested on such a phone yet.
+
+### New Nintendo 3DS games
+
+Games made only for the New 3DS get its memory, C-stick, ZL and ZR (`patches/ctrnative-new-3ds.patch`), on the touch
+controls too. Tested with a small program of our own, not with a commercial game. Games for both consoles run as on the
+old one.
 
 ## Building
 
