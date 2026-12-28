@@ -1,6 +1,6 @@
 --- a/tools/build_module.py
 +++ b/tools/build_module.py
-@@ -2,7 +2,7 @@
+@@ -2,10 +2,14 @@
  usage: python tools/build_module.py <recomp dir> <module.dll|.so> [--compiler clang] [--jobs n]
  Objects are kept next to the module and rebuilt only when their C file, the headers holding code it includes or the
  flags change."""
@@ -9,7 +9,14 @@
  from pathlib import Path
  
  FLAGS = ["-O2", "-ffp-contract=off", "-fno-math-errno", "-w"]  # the game's float results, bit for bit
-@@ -39,12 +39,42 @@
++if os.name != "nt":
++    # a function of the game calls the next one straight, not through the linker's table: the host finds them all by
++    # recomp_entries, which stays visible
++    FLAGS.append("-fvisibility=hidden")
+ LIBC = Path(__file__).resolve().parent / "libc"
+ OVTEXT = Path(__file__).resolve().parent / "ovtext.h"
+ 
+@@ -39,12 +43,42 @@
      return h.hexdigest()
  
  
@@ -53,7 +60,7 @@
      parser.add_argument("--flags", default="", help="more compiler flags, e.g. \"-O3 -mcpu=cortex-a710\" for a target")
      args = parser.parse_args()
      recomp, module = args.recomp.resolve(), args.module.resolve()
-@@ -60,7 +90,7 @@
+@@ -60,7 +94,7 @@
      if alone:
          print("Visual Studio's C library not found: the game is built with tools/libc and Windows' ucrtbase.dll", flush=True)
          flags += ["-nostdlibinc", "-isystem", str(LIBC)]
@@ -62,7 +69,7 @@
      cache_path = objects / "cache.json"
      cache = json.loads(cache_path.read_text()) if cache_path.exists() else {}
      known = cache.get("files", {}) if cache.get("key") == key else {}
-@@ -76,8 +106,24 @@
+@@ -76,8 +110,24 @@
          else:
              todo.append((source, obj, h))
      print(f"{len(files)} objects kept, {len(todo)} to compile", flush=True)
@@ -87,7 +94,7 @@
          source, obj, h = item
          log = obj.with_suffix(".log")
          with log.open("w", encoding="utf-8") as out:
-@@ -88,7 +134,7 @@
+@@ -88,7 +138,7 @@
                             stdout=out, stderr=subprocess.STDOUT, check=True)
          return source.name, h
  
@@ -96,7 +103,7 @@
      with concurrent.futures.ThreadPoolExecutor(args.jobs) as pool:
          for job in concurrent.futures.as_completed([pool.submit(compile_one, t) for t in todo]):
              try:
-@@ -96,7 +142,17 @@
+@@ -96,7 +146,17 @@
                  files[name] = h
                  print("compiled", name, flush=True)
              except subprocess.CalledProcessError as error:
