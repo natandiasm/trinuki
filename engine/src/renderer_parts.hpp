@@ -60,6 +60,7 @@ struct Renderer::PendingDraw {
   uint32_t scissor[4];
   uint32_t stencil_reference;
   float blend_constant[4];
+  bool layered = false;       // unit 0's texture has the six faces of a cube
   bool depth_used = true;     // its depth or stencil tested or written
   const Reads* reads = nullptr; // while frames are kept: the vectors its vertex program reads (between.cpp)
   uint32_t upload_offset = 0; // depth upload: where its D24 words start in the arena

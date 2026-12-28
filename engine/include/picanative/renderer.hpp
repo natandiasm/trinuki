@@ -198,8 +198,16 @@ private:
   void store(Surface& surface, const std::vector<uint8_t>& data);
   void remember(Surface& surface); // memory under a surface as drawing into it begins
   wgpu::TextureView texture(const pica::State& state, int unit, uint32_t uniforms[4], float border[4], float lod[4]);
+  wgpu::TextureView cube_texture(const pica::State& state, uint32_t uniforms[4], float border[4], float lod[4]);
+  wgpu::TextureView empty_cube_;
+  // what a pipeline's layout has beside the usual one's: unit 0's texture in layers
+  enum : uint32_t { kLayered = 1 };
+  const wgpu::PipelineLayout& pipeline_layout(uint32_t kind);
+  const wgpu::BindGroupLayout& texture_layout(bool layered);
+  wgpu::PipelineLayout pipeline_layouts_[2];
+  wgpu::BindGroupLayout layered_layout_;
   wgpu::Sampler sampler(uint32_t config);
-  wgpu::BindGroup texture_group(const wgpu::TextureView views[3], const wgpu::Sampler samplers[3]);
+  wgpu::BindGroup texture_group(const wgpu::TextureView views[3], const wgpu::Sampler samplers[3], bool layered = false);
   wgpu::RenderPipeline pipeline_for(const draw::Config& config, const pica::ShaderUnit& vs, draw::DrawUniforms& uniforms);
   wgpu::RenderPipeline pipeline(const draw::Config& config, const pica::ShaderUnit& vs, uint64_t milliseconds);
   uint32_t arena_copy(uint32_t address, uint32_t size);

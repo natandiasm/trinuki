@@ -566,7 +566,7 @@ uint32_t Renderer::lookup_tables(const pica::State& state) {
 
 // The textures' group of a draw, made once for each set of textures and
 // samplers. It holds them, so their handles stay unique while it is cached.
-wgpu::BindGroup Renderer::texture_group(const wgpu::TextureView views[3], const wgpu::Sampler samplers[3]) {
+wgpu::BindGroup Renderer::texture_group(const wgpu::TextureView views[3], const wgpu::Sampler samplers[3], bool layered) {
   std::array<void*, 6> key;
   for (int u = 0; u < 3; ++u) key[u] = views[u].Get(), key[3 + u] = samplers[u].Get();
   auto& slot = texture_groups_[key];
@@ -574,7 +574,7 @@ wgpu::BindGroup Renderer::texture_group(const wgpu::TextureView views[3], const 
   // shortcut: a game cycling through more sets than this rebuilds them; an LRU if one does
   if (texture_groups_.size() > 8192) {
     texture_groups_.clear();
-    return texture_group(views, samplers);
+    return texture_group(views, samplers, layered);
   }
   wgpu::BindGroupEntry e[6] = {};
   for (int u = 0; u < 3; ++u) {
@@ -582,11 +582,44 @@ wgpu::BindGroup Renderer::texture_group(const wgpu::TextureView views[3], const 
     e[3 + u].binding = 3 + u, e[3 + u].sampler = samplers[u];
   }
   wgpu::BindGroupDescriptor bd{};
-  bd.layout = texture_layout_;
+  bd.layout = texture_layout(layered);
   bd.entryCount = 6;
   bd.entries = e;
   slot = gpu_.device.CreateBindGroup(&bd);
   return slot;
+}
+
+const wgpu::BindGroupLayout& Renderer::texture_layout(bool layered) {
+  if (!layered) return texture_layout_;
+  if (!layered_layout_) {
+    wgpu::BindGroupLayoutEntry te[6] = {};
+    for (int i = 0; i < 3; ++i) {
+      te[i].binding = i;
+      te[i].visibility = wgpu::ShaderStage::Fragment;
+      te[i].texture.sampleType = wgpu::TextureSampleType::Float;
+      te[i].texture.viewDimension = i ? wgpu::TextureViewDimension::e2D : wgpu::TextureViewDimension::e2DArray;
+      te[3 + i].binding = 3 + i;
+      te[3 + i].visibility = wgpu::ShaderStage::Fragment;
+      te[3 + i].sampler.type = wgpu::SamplerBindingType::Filtering;
+    }
+    wgpu::BindGroupLayoutDescriptor ld{};
+    ld.entryCount = 6;
+    ld.entries = te;
+    layered_layout_ = gpu_.device.CreateBindGroupLayout(&ld);
+  }
+  return layered_layout_;
+}
+
+const wgpu::PipelineLayout& Renderer::pipeline_layout(uint32_t kind) {
+  if (kind == 0 || kind > 1) return pipeline_layout_;
+  if (!pipeline_layouts_[kind]) {
+    const wgpu::BindGroupLayout layouts[2] = {layout_, texture_layout((kind & kLayered) != 0)};
+    wgpu::PipelineLayoutDescriptor pld{};
+    pld.bindGroupLayoutCount = 2;
+    pld.bindGroupLayouts = layouts;
+    pipeline_layouts_[kind] = gpu_.device.CreatePipelineLayout(&pld);
+  }
+  return pipeline_layouts_[kind];
 }
 
 // The sampler a texture unit's configuration register describes: its wraps
@@ -903,6 +936,100 @@ wgpu::TextureView Renderer::texture(const pica::State& state, int unit, uint32_t
   return slot->view;
 }
 
+// Texture unit 0 as a cube: six faces, each a texture like the others, in the layers of one
+wgpu::TextureView Renderer::cube_texture(const pica::State& state, uint32_t size[4], float border[4], float lod[4]) {
+  Timed timed{stats_.textures};
+  const auto& r = state.regs;
+  const uint32_t height = r[0x082] & 0x7FF, width = r[0x082] >> 16 & 0x7FF, config = r[0x083], lod_reg = r[0x084];
+  const uint32_t format = r[0x08E] & 0xF, first = r[0x085] & 0x0FFFFFFF;
+  unpack(r[0x081], border);
+  if (width == 0 || height == 0 || first == 0 || format > 13) {
+    size[0] = size[1] = size[2] = 1, size[3] = 0;
+    lod[0] = lod[1] = lod[2] = lod[3] = 0;
+    if (!empty_cube_) {
+      wgpu::TextureDescriptor td{};
+      td.size = {1, 1, 6};
+      td.format = wgpu::TextureFormat::RGBA8Unorm;
+      td.usage = wgpu::TextureUsage::TextureBinding; // zero, as WebGPU makes them
+      wgpu::TextureViewDescriptor vd{};
+      vd.dimension = wgpu::TextureViewDimension::e2DArray;
+      empty_cube_ = gpu_.device.CreateTexture(&td).CreateView(&vd);
+    }
+    return empty_cube_;
+  }
+  const uint32_t tz = std::min<uint32_t>(std::countr_zero(width), std::countr_zero(height));
+  const uint32_t levels = 1 + std::min(lod_reg >> 16 & 0xF, tz >= 3 ? tz - 3 : 0);
+  size[0] = width, size[1] = height, size[2] = levels, size[3] = config;
+  lod[0] = static_cast<float>(static_cast<int32_t>(lod_reg << 19) >> 19) / 256.0f;
+  lod[1] = static_cast<float>(std::min(lod_reg >> 24 & 0xF, levels - 1));
+  lod[2] = static_cast<float>(levels - 1);
+  lod[3] = static_cast<float>((config >> 2 & 1) | (config >> 24 & 1) << 1);
+
+  ++stats_.tex_calls;
+  uint32_t bytes = 0;
+  for (uint32_t l = 0; l < levels; ++l) bytes += texture::size(format, std::max(width >> l, 1u), std::max(height >> l, 1u));
+  // the first address whole, the others' 6 high bits taken from it. Each face is known on its own (its place in the
+  // key past the levels), with the texture they all are in: memory changed under one, the others are not enough
+  uint32_t addresses[6];
+  const auto place = [&](uint32_t face) { return std::tuple{addresses[face], format, width | height << 16, levels | (face + 1) << 8}; };
+  for (uint32_t f = 0; f < 6; ++f) addresses[f] = (f ? (first & ~0x3FFFFFu) | (r[0x085 + f] & 0x3FFFFF) : first) << 3;
+  // shortcut: faces the GPU drew go through memory (a texture read from color buffers has no layers)
+  for (uint32_t f = 0; f < 6; ++f) write_back(addresses[f], bytes, false);
+  Texture* known = nullptr;
+  for (uint32_t f = 0; f < 6; ++f) {
+    const auto found = known_.find(place(f));
+    if (found == known_.end() || (f && found->second.texture != known)) {
+      known = nullptr;
+      break;
+    }
+    known = found->second.texture;
+  }
+  if (known) return known->used = tick_, known->view;
+  std::vector<uint8_t> data(size_t{bytes} * 6, 0);
+  uint64_t key = fnv(reinterpret_cast<const uint8_t*>(addresses), sizeof addresses);
+  for (uint32_t f = 0; f < 6; ++f)
+    if (const uint8_t* from = memory_.map(addresses[f], bytes)) std::memcpy(data.data() + size_t{f} * bytes, from, bytes);
+  const uint32_t id[3] = {format, width | height << 16, levels};
+  key = fnv(data.data(), data.size(), fnv(reinterpret_cast<const uint8_t*>(id), sizeof id, key));
+  auto& slot = textures_[key];
+  if (!slot) {
+    slot = std::make_unique<Texture>();
+    ++stats_.textures_decoded;
+    wgpu::TextureDescriptor td{};
+    td.size = {width, height, 6};
+    td.mipLevelCount = levels;
+    td.format = wgpu::TextureFormat::RGBA8Unorm;
+    td.usage = wgpu::TextureUsage::TextureBinding | wgpu::TextureUsage::CopyDst;
+    slot->texture = gpu_.device.CreateTexture(&td);
+    slot->bytes = uint64_t{width} * height * 4 * 6;
+    if (levels > 1) slot->bytes += slot->bytes / 3;
+    std::vector<uint8_t> rgba;
+    for (uint32_t f = 0; f < 6; ++f) {
+      const uint8_t* from = data.data() + size_t{f} * bytes;
+      for (uint32_t l = 0; l < levels; ++l) {
+        const uint32_t w = std::max(width >> l, 1u), h = std::max(height >> l, 1u), level_bytes = texture::size(format, w, h);
+        texture::decode(format, from, level_bytes, w, h, rgba);
+        from += level_bytes;
+        wgpu::TexelCopyTextureInfo dst{};
+        dst.texture = slot->texture;
+        dst.mipLevel = l;
+        dst.origin = {0, 0, f};
+        wgpu::TexelCopyBufferLayout layout{};
+        layout.bytesPerRow = w * 4;
+        layout.rowsPerImage = h;
+        wgpu::Extent3D extent{w, h, 1};
+        gpu_.queue.WriteTexture(&dst, rgba.data(), rgba.size(), &layout, &extent);
+      }
+    }
+    wgpu::TextureViewDescriptor vd{};
+    vd.dimension = wgpu::TextureViewDimension::e2DArray;
+    slot->view = slot->texture.CreateView(&vd);
+  }
+  slot->used = tick_;
+  for (uint32_t f = 0; f < 6; ++f) known_[place(f)] = {addresses[f], bytes, slot.get()};
+  return slot->view;
+}
+
 bool Renderer::load_translations(const std::string& path, std::string& error) {
   shadergen::Translations loaded;
   if (!shadergen::load_translations(path, loaded, error)) return false;
@@ -926,11 +1053,12 @@ wgpu::RenderPipelineDescriptor* Renderer::describe(const Recipe& r, Described& d
     return slot;
   };
   const auto& s = r.state;
-  d.pd.layout = pipeline_layout_;
+  const uint32_t kind = s[0] >> 8;
+  d.pd.layout = pipeline_layout(kind);
   d.pd.vertex.module = shared(r.vertex);
   d.pd.vertex.entryPoint = "vs";
   d.pd.primitive.topology = wgpu::PrimitiveTopology::TriangleList;
-  d.pd.primitive.cullMode = static_cast<wgpu::CullMode>(s[0]);
+  d.pd.primitive.cullMode = static_cast<wgpu::CullMode>(s[0] & 0xFF);
   d.pd.primitive.frontFace = static_cast<wgpu::FrontFace>(s[1]);
   d.target.format = wgpu::TextureFormat::RGBA8Unorm;
   d.target.writeMask = static_cast<wgpu::ColorWriteMask>(s[2]);
@@ -1322,6 +1450,7 @@ wgpu::RenderPipeline Renderer::pipeline(const draw::Config& c, const pica::Shade
     if (c.cull == 1) cull = c.upside_down ? wgpu::CullMode::Back : wgpu::CullMode::Front;
     else if (c.cull == 2) cull = c.upside_down ? wgpu::CullMode::Front : wgpu::CullMode::Back;
     s[0] = static_cast<uint32_t>(cull), s[1] = static_cast<uint32_t>(wgpu::FrontFace::CCW);
+    s[0] |= (c.layered() ? kLayered : 0u) << 8; // the layout it takes (describe)
     wgpu::ColorWriteMask mask = wgpu::ColorWriteMask::None;
     if (c.color_mask & 1) mask |= wgpu::ColorWriteMask::Red;
     if (c.color_mask & 2) mask |= wgpu::ColorWriteMask::Green;
@@ -1496,8 +1625,10 @@ void Renderer::record(const pica::State& state, bool indexed, const std::vector<
   draw::DrawUniforms du{};
   // textures first: one drawn into in this command list writes the pending
   // draws back to memory, which starts the arenas over
+  d.layered = config.layered();
   for (int unit = 0; unit < 3; ++unit)
-    d.views[unit] = config.textures >> unit & 1
+    if (unit == 0 && d.layered) d.views[0] = cube_texture(state, du.texture_size[0], du.texture_border[0], du.texture_lod[0]);
+    else d.views[unit] = config.textures >> unit & 1
                         ? texture(state, unit, du.texture_size[unit], du.texture_border[unit], du.texture_lod[unit])
                         : empty_texture_;
   for (int unit = 0; unit < 3; ++unit) d.samplers[unit] = sampler(du.texture_size[unit][3]);
@@ -1572,6 +1703,8 @@ void Renderer::record(const pica::State& state, bool indexed, const std::vector<
   }
   if (config.features()) {
     for (int k = 0; k < 4; ++k) du.clip_plane[k] = f24(r[0x048 + k]);
+    du.shadow[0] = r[0x08B] & 0xFFFFFE;
+    du.shadow[1] = r[0x08B] & 1;
   }
   if (config.proctex) {
     const auto& tables = state.proctex_tables;
@@ -1800,7 +1933,7 @@ void Renderer::encode_draws(const wgpu::CommandEncoder& encoder, const std::vect
     bool same_textures = last != nullptr;
     for (int u = 0; u < 3 && same_textures; ++u)
       same_textures = last->views[u].Get() == d.views[u].Get() && last->samplers[u].Get() == d.samplers[u].Get();
-    if (!same_textures) pass.SetBindGroup(1, texture_group(d.views, d.samplers));
+    if (!same_textures) pass.SetBindGroup(1, texture_group(d.views, d.samplers, d.layered));
     if (!last || std::memcmp(last->scissor, d.scissor, sizeof d.scissor))
       pass.SetScissorRect(d.scissor[0], d.scissor[1], d.scissor[2], d.scissor[3]);
     if (!last || last->stencil_reference != d.stencil_reference) pass.SetStencilReference(d.stencil_reference);
