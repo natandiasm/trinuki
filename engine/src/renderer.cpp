@@ -991,8 +991,8 @@ size_t Renderer::pipeline_threads(bool ahead) {
     return size_t{6};
 #endif
   }();
-  // during the game, two cores are its own
-  return std::min({ahead ? cores - 1 : std::max<size_t>(cores - 2, 1), memory, size_t{6}});
+  // during the game half of the cores: with more, each takes so much longer that fewer are ready (measured on a phone)
+  return std::min({ahead ? cores - 1 : cores / 2, memory, size_t{6}});
 }
 
 // A driver may crash on a shader it cannot compile (Adreno ones on some lighting), or take all the memory. Each
@@ -1088,6 +1088,11 @@ void Renderer::pump_pipelines() {
       if (ahead_ || first_needed(it->id)) { chosen = it; break; }
     }
     const bool suspect = chosen == queued_.end();
+    // the others wait for the general ones that compile, and leave a thread for the next one of these
+    if (!ahead_ && !suspect && !first_needed(chosen->id) && !warming_.empty() &&
+        (warming_.size() + 1 >= pipeline_threads(ahead_) ||
+         std::any_of(warming_.begin(), warming_.end(), [](const auto& w) { return first_needed(w.first); })))
+      return;
     if (suspect) {
       if (!warming_.empty()) return;
       chosen = queued_.begin();
@@ -1206,9 +1211,9 @@ wgpu::RenderPipeline Renderer::pipeline_for(const draw::Config& c, const pica::S
       // whichever comes first: a short halt the first time rather than an object missing
       const auto made = pipelines_.find(general_id);
       const bool general = made != pipelines_.end() && made->second;
-      // (a fifth of the time at most, whatever the number of draws: a new scene has a hundred, and the game would stop)
+      // (a third of the time at most, whatever the number of draws: a new scene has a hundred, and the game would stop)
       const auto now = std::chrono::steady_clock::now();
-      patience_ = std::min(50.0, patience_ + 0.2 * std::chrono::duration<double, std::milli>(now - patience_at_).count());
+      patience_ = std::min(50.0, patience_ + 0.33 * std::chrono::duration<double, std::milli>(now - patience_at_).count());
       patience_at_ = now;
       if (const double most = std::min(patience_, general ? 5.0 : 50.0); (!general || !started) && most >= 1.0) {
         wait_pipeline(own_id, static_cast<uint64_t>(most * 1e6), general ? nullptr : &general_id);

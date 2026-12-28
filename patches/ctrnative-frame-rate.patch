@@ -168,7 +168,7 @@
    cmdlist_mode_ = false;
 --- /dev/null
 +++ b/src/host/fps_governor.hpp
-@@ -0,0 +1,120 @@
+@@ -0,0 +1,122 @@
 +#pragma once
 +
 +// The rate the pictures are shown at: the highest that holds, for any game. The game's own speed is never touched: what
@@ -212,7 +212,9 @@
 +    if (steps_hz < 12.0) return pause(); // a loading, a pause of the game: tells nothing
 +    recent_[at_++ % recent_.size()] = steps_hz;
 +    const double peak = *std::max_element(recent_.begin(), recent_.end());
-+    nominal_ = 60.0 / std::max(1.0, std::round(60.0 / peak)); // 60, 30, 20, 15
++    const double found = 60.0 / std::max(1.0, std::round(60.0 / peak)); // 60, 30, 20, 15
++    // with pictures added, a slower game is the phone's doing: its own rate is the highest seen
++    nominal_ = now_ > 0 ? std::max(nominal_, found) : found;
 +    if (always_) {
 +      now_ = allowed(60) ? 60 : 0; // 0: the game makes its 60 itself
 +      const bool bad = settling_ == 0 && now_ > 0 && (steps_hz < 0.85 * nominal_ || shown_hz < 0.85 * now_);
@@ -281,7 +283,7 @@
 +
 +  int limit_ = 0, now_ = 0;
 +  int good_ = 0, bad_ = 0, settling_ = 0, since_climb_ = kLong, wait_ = kFirst;
-+  double display_ = 0, nominal_ = 30, before_ = 0;
++  double display_ = 0, nominal_ = 0, before_ = 0;
 +  std::array<double, 20> recent_{};
 +  bool always_ = false;
 +  std::array<bool, 15> failed_{};

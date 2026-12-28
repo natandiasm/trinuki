@@ -82,10 +82,6 @@ More memory makes converting a game faster.
 | `libpn_shaders.so` | shader translator that calls the one already inside the engine |
 | `libpreparation.so` | a tar.gz: ctrnative's scripts, Python's library, NDK r29 headers, a system font |
 
-- Graphics engine: `ENGINE=own ./build.sh` builds `libpicanative_engine.so` from
-  [picanative](https://github.com/zeranemesis/picanative)'s published source (MIT, by zeranemesis) with
-  `patches/picanative-engine-api.patch` and `patches/engine-*.patch`, and [Dawn](https://github.com/encounter/dawn-build).
-  The official APK's engine stays the default until ours is proven on phones.
 - Graphics engine: `engine/` is [picanative](https://github.com/zeranemesis/picanative)'s published source (MIT, by
   zeranemesis) with our changes. `ENGINE=own ./build.sh` puts it in the APK; the official APK's engine stays the default
   until ours is proven on phones.
