@@ -16,15 +16,21 @@ process to the phone, with a menu, touch controls and controller support.
 
 ## Screenshots
 
-![The menu of Trinuki: Mars3DS selected in a grid of tiles, with a button to add a game](docs/menu.png)
+![The menu of Trinuki: a grid of tiles for your games, with a button to add one](docs/menu.png)
 
-![The page of a game, with Start, Saves and Settings](docs/game-page.png)
+<details>
+<summary>More screenshots</summary>
 
-| Title screen | Gameplay |
-|---|---|
-| ![Title screen of Mars3DS: the word MARS on an orange background](docs/mars3ds-title.png) | ![Mars3DS gameplay: an astronaut and green aliens among orange platforms](docs/mars3ds-play.png) |
+<p>
+  <img src="docs/game-page.png" width="32%" alt="The page of a game, with Start, Saves and Settings">
+  <img src="docs/mars3ds-title.png" width="32%" alt="Title screen of the example game">
+  <img src="docs/mars3ds-play.png" width="32%" alt="The example game being played">
+</p>
 
-[Mars3DS](https://github.com/BotRandomness/Mars3DS), an open source homebrew game by BotRandomness (MIT).
+</details>
+
+<sub>Trinuki is made for the games you own. The one pictured,
+[Mars3DS](https://github.com/BotRandomness/Mars3DS), is only an example, chosen because it is open source.</sub>
 
 ## Features
 
