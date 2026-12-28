@@ -95,6 +95,7 @@ void Renderer::keep_frame(uint32_t address, uint32_t bytes, Surface& from, const
         td.size = {s->width * scale_, s->height * scale_, 1};
         td.format = s->texture.GetFormat();
         td.usage = wgpu::TextureUsage::RenderAttachment | wgpu::TextureUsage::TextureBinding | wgpu::TextureUsage::CopySrc;
+        if (!s->depth) td.usage |= wgpu::TextureUsage::CopyDst; // a shadow map (close_shadow)
         slot->texture = gpu_.device.CreateTexture(&td);
         slot->view = slot->texture.CreateView();
       }

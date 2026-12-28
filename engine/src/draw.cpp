@@ -671,6 +671,14 @@ Config configure(const pica::State& state, const vertex::Layout& layout) {
   }
   c.cull = r[0x040] & 3;
   c.clip_plane = r[0x047] & 1;
+  if ((r[0x100] & 3) == 3) {
+    // a shadow map: the fragment's depth and green go in the color buffer by a rule of their own, the output stage's
+    // settings are not looked at
+    c.shadow_map = true;
+    c.alpha_test = 0, c.logic_mode = kCopy, c.blend = 0, c.color_mask = 0xF;
+    c.depth_test = 0, c.depth_write = false, c.stencil = false, c.stencil_test = c.stencil_op = 0;
+    c.plain_depth = true; // no depth buffer
+  }
   forget_unread(c);
   return c;
 }
@@ -715,6 +723,7 @@ const char* kVOut = R"(struct VOut {
 // what features() add to both
 const char* kDrawExtra = R"(  clip_plane: vec4f,
   shadow: vec4u,
+  shadow_fade: vec4f,
 )";
 
 std::string draw_struct(const Config& c) {
@@ -836,6 +845,30 @@ std::string unit0_functions(uint32_t type) {
   fill("LAYER", type == 4 ? "layer," : "");
   return out + texel + (type == 4 ? kShadowCubeUnit : kShadowUnit);
 }
+
+// a fragment into a shadow map, its words (depth << 8 | strength) in a buffer: where it is nearer than what is there,
+// one with no green puts its depth there, any other darkens (its green, more of it near what casts the shadow) and
+// leaves the depth
+const char* kShadowMap = R"(@group(2) @binding(0) var<storage, read_write> shadow_map: array<atomic<u32>>;
+fn cast_shadow(place: vec2u, d: u32, green: u32) {
+  let at = place.y * dr.shadow.z + place.x;
+  var known = atomicLoad(&shadow_map[at]);
+  loop {
+    let there = known >> 8u;
+    if (d >= there) { break; }
+    var word = (d << 8u) | (known & 0xFFu);
+    if (green != 0u) {
+      let fade = dr.shadow_fade.x + dr.shadow_fade.y * (f32(d) / f32(there));
+      let strength = select(255u, u32(clamp(f32(green) / fade, 0.0, 255.0)), fade != 0.0);
+      if (strength >= (known & 0xFFu)) { break; }
+      word = (known & 0xFFFFFF00u) | strength;
+    }
+    let put = atomicCompareExchangeWeak(&shadow_map[at], known, word);
+    if (put.exchanged) { break; }
+    known = put.old_value;
+  }
+}
+)";
 
 } // namespace
 
@@ -1153,7 +1186,7 @@ Config Config::as_general() const {
   g.logic_mode = logic_mode == 0 || logic_mode == 7 ? logic_mode : 1; // what the fixed functions make of it
   g.blend = blend, g.color_mask = color_mask, g.depth_test = depth_test, g.depth_write = depth_write;
   g.stencil = stencil, g.stencil_test = stencil_test, g.stencil_op = stencil_op, g.cull = cull;
-  g.clip_plane = clip_plane, g.texture0_type = texture0_type;
+  g.clip_plane = clip_plane, g.texture0_type = texture0_type, g.shadow_map = shadow_map;
   g.general = true;
   return g;
 }
@@ -1178,6 +1211,13 @@ void fill_general(const Config& c, DrawUniforms& du) {
 
 namespace {
 
+// what is done to the color, px (0 to 255), on its way out
+std::string last_steps(const Config& c) {
+  std::string out;
+  if (c.shadow_map) out += "  cast_shadow(vec2u(inp.position.xy), u32(d * 16777215.0), u32(px.g));\n";
+  return out;
+}
+
 // the general fragment stage of a draw with features(): the same text, with them in it
 std::string general_wgsl(const Config& c) {
   std::string text = kGeneralWgsl;
@@ -1185,6 +1225,7 @@ std::string general_wgsl(const Config& c) {
     const size_t from = text.find("  if ((units & 1u) != 0u) {"), to = text.find("  if ((units & 2u) != 0u) {");
     text.replace(from, to - from, "  if ((units & 1u) != 0u) { s_t0 = unit0(vec3f(inp.uv01.xy, inp.uv0w)); }\n");
   }
+  text.insert(text.rfind("  var fout: FOut;"), last_steps(c));
   const std::string start = "@fragment fn fs(inp: VOut) -> FOut {\n";
   if (c.clip_plane) text.insert(text.find(start) + start.size(), "  if (inp.clip < 0.0) { discard; }\n");
   return text;
@@ -1212,6 +1253,7 @@ std::string fragment_wgsl(const Config& c) {
   for (int unit = 0; unit < 3; ++unit)
     if ((c.general || c.textures >> unit & 1) && !(unit == 0 && c.texture0_type)) w << texture_functions(unit, c.anisotropy != 0);
   if (c.texture0_type) w << unit0_functions(c.texture0_type);
+  if (c.shadow_map) w << kShadowMap;
   if (c.general) {
     w << "struct FOut {\n  @location(0) color: vec4f,\n" << (c.plain_depth ? "" : "  @builtin(frag_depth) depth: f32,\n")
       << "}\n"
@@ -1285,7 +1327,7 @@ std::string fragment_wgsl(const Config& c) {
   // what the combiners hand on is 8-bit
   w << "  var px = floor(prev * 255.0);\n";
   if (c.alpha_test) w << "  if (!compare(" << u(c.alpha_test - 1) << ", px.a, f32(dr.alpha_reference.x))) { discard; }\n";
-  if (!c.plain_depth || c.fog) {
+  if (!c.plain_depth || c.fog || c.shadow_map) {
     w << "  var d = dr.depth.y - inp.position.z * dr.depth.x;\n  if (dr.depth.z != 0.0) { d = d / inp.position.w; }\n";
     w << "  d = clamp(d, 0.0, 1.0);\n";
   }
@@ -1301,6 +1343,7 @@ std::string fragment_wgsl(const Config& c) {
   case 5: w << "  px = vec4f(255.0);\n"; break; // set
   default: break;
   }
+  w << last_steps(c);
   w << "  var fout: FOut;\n  fout.color = px / 255.0;\n";
   if (!c.plain_depth) w << "  fout.depth = floor(d * 16777215.0) / 16777215.0;\n";
   w << "  return fout;\n}\n";

@@ -610,16 +610,72 @@ const wgpu::BindGroupLayout& Renderer::texture_layout(bool layered) {
   return layered_layout_;
 }
 
+const wgpu::BindGroupLayout& Renderer::shadow_layout() {
+  if (!shadow_layout_) {
+    wgpu::BindGroupLayoutEntry e{};
+    e.visibility = wgpu::ShaderStage::Fragment;
+    e.buffer.type = wgpu::BufferBindingType::Storage;
+    wgpu::BindGroupLayoutDescriptor ld{};
+    ld.entryCount = 1;
+    ld.entries = &e;
+    shadow_layout_ = gpu_.device.CreateBindGroupLayout(&ld);
+  }
+  return shadow_layout_;
+}
+
 const wgpu::PipelineLayout& Renderer::pipeline_layout(uint32_t kind) {
-  if (kind == 0 || kind > 1) return pipeline_layout_;
+  if (kind == 0 || kind > 3) return pipeline_layout_;
   if (!pipeline_layouts_[kind]) {
-    const wgpu::BindGroupLayout layouts[2] = {layout_, texture_layout((kind & kLayered) != 0)};
+    wgpu::BindGroupLayout layouts[3] = {layout_, texture_layout((kind & kLayered) != 0)};
+    if (kind & kShadowMap) layouts[2] = shadow_layout();
     wgpu::PipelineLayoutDescriptor pld{};
-    pld.bindGroupLayoutCount = 2;
+    pld.bindGroupLayoutCount = kind & kShadowMap ? 3 : 2;
     pld.bindGroupLayouts = layouts;
     pipeline_layouts_[kind] = gpu_.device.CreatePipelineLayout(&pld);
   }
   return pipeline_layouts_[kind];
+}
+
+// A shadow map's fragments read what they write, which no blending does: its words go to a buffer the draws change,
+// then back. RGBA8 as a word is the strength, then the depth's 24 bits, lowest first
+void Renderer::open_shadow(const wgpu::CommandEncoder& encoder, Surface& s) {
+  const uint32_t w = s.width * scale_, h = s.height * scale_, row = align_up(w * 4, 256);
+  if (!s.shadow_words) {
+    wgpu::BufferDescriptor bd{};
+    bd.size = uint64_t{row} * h;
+    bd.usage = wgpu::BufferUsage::Storage | wgpu::BufferUsage::CopySrc | wgpu::BufferUsage::CopyDst;
+    s.shadow_words = gpu_.device.CreateBuffer(&bd);
+    wgpu::BindGroupEntry e{};
+    e.buffer = s.shadow_words, e.size = bd.size;
+    wgpu::BindGroupDescriptor gd{};
+    gd.layout = shadow_layout();
+    gd.entryCount = 1;
+    gd.entries = &e;
+    s.shadow_group = gpu_.device.CreateBindGroup(&gd);
+    wgpu::TextureDescriptor td{};
+    td.size = {w, h, 1};
+    td.format = wgpu::TextureFormat::R8Unorm;
+    td.usage = wgpu::TextureUsage::RenderAttachment;
+    s.shadow_target = gpu_.device.CreateTexture(&td).CreateView();
+  }
+  wgpu::TexelCopyTextureInfo from{};
+  from.texture = s.texture;
+  wgpu::TexelCopyBufferInfo to{};
+  to.buffer = s.shadow_words;
+  to.layout.bytesPerRow = row, to.layout.rowsPerImage = h;
+  wgpu::Extent3D extent{w, h, 1};
+  encoder.CopyTextureToBuffer(&from, &to, &extent);
+}
+
+void Renderer::close_shadow(const wgpu::CommandEncoder& encoder, Surface& s) {
+  const uint32_t w = s.width * scale_, h = s.height * scale_;
+  wgpu::TexelCopyBufferInfo from{};
+  from.buffer = s.shadow_words;
+  from.layout.bytesPerRow = align_up(w * 4, 256), from.layout.rowsPerImage = h;
+  wgpu::TexelCopyTextureInfo to{};
+  to.texture = s.texture;
+  wgpu::Extent3D extent{w, h, 1};
+  encoder.CopyBufferToTexture(&from, &to, &extent);
 }
 
 // The sampler a texture unit's configuration register describes: its wraps
@@ -1060,7 +1116,8 @@ wgpu::RenderPipelineDescriptor* Renderer::describe(const Recipe& r, Described& d
   d.pd.primitive.topology = wgpu::PrimitiveTopology::TriangleList;
   d.pd.primitive.cullMode = static_cast<wgpu::CullMode>(s[0] & 0xFF);
   d.pd.primitive.frontFace = static_cast<wgpu::FrontFace>(s[1]);
-  d.target.format = wgpu::TextureFormat::RGBA8Unorm;
+  // a shadow map's draws write a buffer, on a target of their own that keeps nothing
+  d.target.format = kind & kShadowMap ? wgpu::TextureFormat::R8Unorm : wgpu::TextureFormat::RGBA8Unorm;
   d.target.writeMask = static_cast<wgpu::ColorWriteMask>(s[2]);
   if (s[3]) {
     d.blend.color = {static_cast<wgpu::BlendOperation>(s[4]), static_cast<wgpu::BlendFactor>(s[5]),
@@ -1074,6 +1131,7 @@ wgpu::RenderPipelineDescriptor* Renderer::describe(const Recipe& r, Described& d
   d.fs.targetCount = 1;
   d.fs.targets = &d.target;
   d.pd.fragment = &d.fs;
+  if (kind & kShadowMap) return &d.pd;
   d.ds.format = wgpu::TextureFormat::Depth32FloatStencil8;
   d.ds.depthWriteEnabled = s[10] ? wgpu::OptionalBool::True : wgpu::OptionalBool::False;
   d.ds.depthCompare = static_cast<wgpu::CompareFunction>(s[11]);
@@ -1450,13 +1508,13 @@ wgpu::RenderPipeline Renderer::pipeline(const draw::Config& c, const pica::Shade
     if (c.cull == 1) cull = c.upside_down ? wgpu::CullMode::Back : wgpu::CullMode::Front;
     else if (c.cull == 2) cull = c.upside_down ? wgpu::CullMode::Front : wgpu::CullMode::Back;
     s[0] = static_cast<uint32_t>(cull), s[1] = static_cast<uint32_t>(wgpu::FrontFace::CCW);
-    s[0] |= (c.layered() ? kLayered : 0u) << 8; // the layout it takes (describe)
+    s[0] |= ((c.layered() ? kLayered : 0u) | (c.shadow_map ? kShadowMap : 0u)) << 8; // the layout it takes (describe)
     wgpu::ColorWriteMask mask = wgpu::ColorWriteMask::None;
     if (c.color_mask & 1) mask |= wgpu::ColorWriteMask::Red;
     if (c.color_mask & 2) mask |= wgpu::ColorWriteMask::Green;
     if (c.color_mask & 4) mask |= wgpu::ColorWriteMask::Blue;
     if (c.color_mask & 8) mask |= wgpu::ColorWriteMask::Alpha;
-    if (c.logic_mode == 7) mask = wgpu::ColorWriteMask::None; // no-op: the buffer keeps its color
+    if (c.logic_mode == 7 || c.shadow_map) mask = wgpu::ColorWriteMask::None; // no-op: the buffer keeps its color
     s[2] = static_cast<uint32_t>(mask);
     wgpu::BlendState blend{};
     if (c.logic_mode == 0) {
@@ -1564,7 +1622,11 @@ void Renderer::record(const pica::State& state, bool indexed, const std::vector<
   const uint32_t dims = r[0x11E], width = dims & 0x7FF, height = (dims >> 12 & 0x3FF) + 1;
   const uint32_t color_address = (r[0x11D] & 0x0FFFFFFF) << 3, depth_address = (r[0x11C] & 0x0FFFFFFF) << 3;
   const uint32_t depth_format = r[0x116] & 3;
-  if (width == 0 || color_address == 0 || depth_format == 1) { // 1: no such depth format
+  // what the fragments are for (0x100): 3 a shadow map, whose buffer has 32-bit words
+  const bool shadow_map = (r[0x100] & 3) == 3;
+  const auto color_format = color_buffer_format(r[0x117] >> 16 & 7);
+  if (width == 0 || color_address == 0 || (depth_format == 1 && !shadow_map) || // 1: no such depth format
+      (shadow_map && color_format != ColorFormat::RGBA8)) {
     ++stats_.skipped;
     return;
   }
@@ -1705,6 +1767,9 @@ void Renderer::record(const pica::State& state, bool indexed, const std::vector<
     for (int k = 0; k < 4; ++k) du.clip_plane[k] = f24(r[0x048 + k]);
     du.shadow[0] = r[0x08B] & 0xFFFFFE;
     du.shadow[1] = r[0x08B] & 1;
+    du.shadow[2] = align_up(width * scale_ * 4, 256) / 4;
+    du.shadow_fade[0] = pica_float(r[0x130] & 0xFFFF, 10, 5);
+    du.shadow_fade[1] = pica_float(r[0x130] >> 16, 10, 5);
   }
   if (config.proctex) {
     const auto& tables = state.proctex_tables;
@@ -1748,6 +1813,7 @@ void Renderer::record(const pica::State& state, bool indexed, const std::vector<
   }
 
   d.depth_used = config.depth_test != 0 || config.depth_write || config.stencil;
+  d.shadow_map = shadow_map;
   d.pipeline = pipeline_for(config, vs, du);
   if (!d.pipeline) {
     ++stats_.skipped;
@@ -1781,17 +1847,20 @@ void Renderer::record(const pica::State& state, bool indexed, const std::vector<
 
   // the color buffer's format: blending reads it at 8 bits a channel, as stored
   // only when written back (shortcut: the console blends what the format kept)
-  Surface& color = surface(color_address, width, height, false,
-                           static_cast<uint32_t>(color_buffer_format(r[0x117] >> 16 & 7)));
-  Surface& depth = surface(depth_address, width, height, true, depth_format);
+  Surface& color = surface(color_address, width, height, false, static_cast<uint32_t>(color_format));
   load(color);
-  load(depth);
   if (!color.drawn) forget_textures(color.address, color.bytes()), remember(color);
-  if (!depth.drawn) forget_textures(depth.address, depth.bytes()), remember(depth);
-  color.drawn = depth.drawn = true;
-  ++color.version, ++depth.version;
+  color.drawn = true;
+  ++color.version;
   d.color = &color;
-  d.depth = &depth;
+  if (!shadow_map) { // which has no depth buffer beside it
+    Surface& depth = surface(depth_address, width, height, true, depth_format);
+    load(depth);
+    if (!depth.drawn) forget_textures(depth.address, depth.bytes()), remember(depth);
+    depth.drawn = true;
+    ++depth.version;
+    d.depth = &depth;
+  }
   if (scissor != 1) {
     pending_.push_back(d);
     return;
@@ -1887,9 +1956,11 @@ void Renderer::encode_draws(const wgpu::CommandEncoder& encoder, const std::vect
     buffers = gpu_.device.CreateBindGroup(&bd);
   };
 
+  Surface* shadow = nullptr; // the shadow map drawn into, its words in their buffer
   const PendingDraw* last = nullptr; // the last draw encoded in the current pass
   int index_format = 0;              // the index buffer set in it: none, 16-bit, 32-bit
   for (const PendingDraw& d : draws) {
+    if (shadow && (!d.shadow_map || d.color != shadow)) close_shadow(encoder, *shadow), shadow = nullptr;
     if (d.clear) {
       Surface* s = d.color ? d.color : d.depth;
       if (pass && (pass_color == s || pass_depth == s)) end_pass();
@@ -1916,6 +1987,36 @@ void Renderer::encode_draws(const wgpu::CommandEncoder& encoder, const std::vect
       pass.SetPipeline(depth_upload_);
       pass.SetBindGroup(0, gpu_.device.CreateBindGroup(&bd));
       pass.Draw(3);
+      end_pass();
+      continue;
+    }
+    if (d.shadow_map) {
+      // a pass each: what one leaves in the buffer is there for the next only then
+      end_pass();
+      if (!shadow) {
+        if (d.color->clearing) begin_pass(d.color, nullptr), end_pass();
+        open_shadow(encoder, *(shadow = d.color));
+      }
+      wgpu::RenderPassColorAttachment ca{};
+      ca.view = d.color->shadow_target;
+      ca.loadOp = wgpu::LoadOp::Clear, ca.storeOp = wgpu::StoreOp::Discard;
+      wgpu::RenderPassDescriptor rp{};
+      rp.colorAttachmentCount = 1, rp.colorAttachments = &ca;
+      pass = encoder.BeginRenderPass(&rp);
+      ++stats_.passes;
+      if (!buffers) make_buffers();
+      const uint32_t offsets[2] = {d.vs_offset, d.draw_offset};
+      pass.SetPipeline(d.pipeline);
+      pass.SetBindGroup(0, buffers, 2, offsets);
+      pass.SetBindGroup(1, texture_group(d.views, d.samplers, d.layered));
+      pass.SetBindGroup(2, d.color->shadow_group);
+      pass.SetScissorRect(d.scissor[0], d.scissor[1], d.scissor[2], d.scissor[3]);
+      if (d.first_index == UINT32_MAX) {
+        pass.Draw(d.vertex_count);
+      } else {
+        pass.SetIndexBuffer(with.arena, d.wide ? wgpu::IndexFormat::Uint32 : wgpu::IndexFormat::Uint16);
+        pass.DrawIndexed(d.vertex_count, 1, d.first_index * (d.wide ? 1 : 2));
+      }
       end_pass();
       continue;
     }
@@ -1952,6 +2053,7 @@ void Renderer::encode_draws(const wgpu::CommandEncoder& encoder, const std::vect
     }
     last = &d;
   }
+  if (shadow) close_shadow(encoder, *shadow);
   for (Surface* s : clearing)
     if (s->clearing) begin_pass(s->depth ? nullptr : s, s->depth ? s : nullptr);
   end_pass();

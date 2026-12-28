@@ -36,6 +36,10 @@ struct Renderer::Surface {
   wgpu::Texture as_color;
   wgpu::TextureView as_color_view;
   uint64_t as_color_version = ~0ull;
+  // drawn into as a shadow map: its words while the draws last, and what those draw on
+  wgpu::Buffer shadow_words;
+  wgpu::BindGroup shadow_group;
+  wgpu::TextureView shadow_target;
 };
 
 struct Renderer::Texture {
@@ -61,6 +65,7 @@ struct Renderer::PendingDraw {
   uint32_t stencil_reference;
   float blend_constant[4];
   bool layered = false;       // unit 0's texture has the six faces of a cube
+  bool shadow_map = false;    // into color as a shadow map (depth is null)
   bool depth_used = true;     // its depth or stencil tested or written
   const Reads* reads = nullptr; // while frames are kept: the vectors its vertex program reads (between.cpp)
   uint32_t upload_offset = 0; // depth upload: where its D24 words start in the arena

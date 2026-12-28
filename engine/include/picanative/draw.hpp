@@ -61,12 +61,13 @@ struct Config {
   // what few draws use, told apart by features(): the key and the shaders of the others have no trace of it
   bool clip_plane = false;                 // 0x047: the game's own clipping plane
   uint32_t texture0_type = 0;              // 0: 2D or projected; 1 cube, 2 shadow, 4 shadow cube
+  bool shadow_map = false;                 // 0x100: the color buffer is a shadow map (depth and strength)
   // the fragment stage read from the draw's uniforms (DrawUniforms::general) rather than written out for it: one
   // shader for all, slower to run, there while the draw's own compiles or where a driver cannot compile that one
   bool general = false;
 
   uint32_t features() const {
-    return (clip_plane ? 1u : 0u) | texture0_type << 1;
+    return (clip_plane ? 1u : 0u) | texture0_type << 1 | (shadow_map ? 16u : 0u);
   }
   bool layered() const { return texture0_type == 1 || texture0_type == 4; } // unit 0's texture has the cube's six faces
   bool can_be_general() const { return proctex == 0; }
@@ -112,7 +113,8 @@ struct alignas(16) DrawUniforms {
   float lights[8][9][4];       // specular0, specular1, diffuse, ambient, position, direction, spot, distance(bias, scale), number
   // declared only in the shaders of the draws with features() (kDrawExtra)
   float clip_plane[4];
-  uint32_t shadow[4];          // the bias, whether the coordinates are divided by w (0)
+  uint32_t shadow[4];          // read: the bias, whether the coordinates are divided by w (0); drawn: words in a row
+  float shadow_fade[4];        // drawn: the penumbra's constant and slope
 };
 
 // the texture improvements (off by default), from PN_ANISOTROPY and PN_MIPMAPS; Renderer::set_texture_options
