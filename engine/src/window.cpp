@@ -681,10 +681,40 @@ float between(pn_window* w) {
   return std::fabs(part - 1.0f) < 0.01f ? -1 : part;
 }
 
+double seconds_now() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
+
+// The GPU late on the picture before: the window has none to draw into, and asking it for one waits with the engine
+// held, the game with it. Waited for here first, the engine free but to look. Whether it was late
+bool wait_for_gpu(pn_window* w) {
+  Hold::showing = true;
+  const double from = seconds_now();
+  for (bool behind = false;; behind = true) {
+    {
+      Hold hold(w->engine->lock);
+      const double now = seconds_now();
+      w->spent.tell(now);
+      if (!w->sent.id || now - from > 0.05 || w->engine->gpu.instance.WaitAny(w->sent, 0) == wgpu::WaitStatus::Success) {
+        if (behind) ++w->spent.behind, w->spent.gpu += now - from;
+        return behind;
+      }
+    }
+    std::this_thread::sleep_for(std::chrono::microseconds(500));
+  }
+}
+
+// the window's picture to the display. When it was asked for, was there, and was drawn
+void hand_over(pn_window* w, double asked, double acquired, double drawn) {
+  w->surface.Present();
+  ++w->spent.pictures, w->spent.window += acquired - asked, w->spent.drawing += drawn - acquired, w->spent.handing += seconds_now() - drawn;
+  w->sent = w->engine->gpu.queue.OnSubmittedWorkDone(wgpu::CallbackMode::WaitAnyOnly, [](wgpu::QueueWorkDoneStatus, wgpu::StringView) {});
+}
+
 // a picture made earlier into the window
 void show(pn_window* w, const wgpu::Texture& texture) {
+  const double asked = seconds_now();
   wgpu::SurfaceTexture frame;
   if (!acquire(w, frame)) return;
+  const double acquired = seconds_now();
   gpu::Context& g = w->engine->gpu;
   const wgpu::CommandEncoder encoder = g.device.CreateCommandEncoder();
   wgpu::RenderPassColorAttachment ca{};
@@ -702,33 +732,17 @@ void show(pn_window* w, const wgpu::Texture& texture) {
   pass.End();
   const wgpu::CommandBuffer commands = encoder.Finish();
   g.queue.Submit(1, &commands);
-  w->surface.Present();
+  hand_over(w, asked, acquired, seconds_now());
 }
 } // namespace
 
 extern "C" {
 
 void pn_window_present(pn_window* w, const pn_screen screens[2]) {
-  gpu::Context& g = w->engine->gpu;
-  const auto clock = [] { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); };
-  // The GPU late on the picture before: the window has none to draw into, and asking it for one waits with the engine
-  // held, the game with it. Waited for here first, the engine free but to look
-  bool behind = false;
-  Hold::showing = true;
-  const double called = clock();
-  for (const double from = called;;) {
-    {
-      Hold hold(w->engine->lock);
-      if (!w->sent.id || g.instance.WaitAny(w->sent, 0) == wgpu::WaitStatus::Success) break;
-    }
-    behind = true;
-    if (clock() - from > 0.05) break;
-    std::this_thread::sleep_for(std::chrono::microseconds(500));
-  }
+  const bool behind = wait_for_gpu(w);
   Hold hold(w->engine->lock);
-  const double now = clock();
-  w->spent.tell(now);
-  if (behind) ++w->spent.behind, w->spent.gpu += now - called;
+  gpu::Context& g = w->engine->gpu;
+  const double now = seconds_now();
   if (const uint64_t picture = w->engine->renderer->frame_at(screens[0].address); picture != w->picture) {
     w->picture = picture, w->ticks = 0;
     w->picture_lasts = w->given_time - w->picture_time, w->picture_time = w->given_time;
@@ -742,24 +756,22 @@ void pn_window_present(pn_window* w, const pn_screen screens[2]) {
   w->asked_time = now;
   wgpu::SurfaceTexture frame;
   if (!acquire(w, frame)) return;
-  const double acquired = clock();
+  const double acquired = seconds_now();
   w->part = rests ? -1 : between(w);
   Renderer& renderer = *w->engine->renderer;
   if (w->part >= 0 && (w->stereo == 0 || !screens[0].right || screens[0].right == screens[0].address)) {
-    const double from = clock();
+    const double from = seconds_now();
     if (!renderer.stand_in(screens[0].address, w->part)) w->part = -1;
-    if (clock() - from > 0.5 / pn_window_present_hz(w)) late = true; // the game waits for this thread meanwhile
+    if (seconds_now() - from > 0.5 / pn_window_present_hz(w)) late = true; // the game waits for this thread meanwhile
   }
   w->extra = w->part >= 0 ? 2 : std::max(w->extra - 1, 0);
   if (w->part < 0) w->own_time = w->picture_time;
   compose(w, screens, &frame.texture, true);
   renderer.stand_down();
-  const double drawn = clock();
-  w->surface.Present();
-  ++w->spent.pictures, w->spent.window += acquired - now, w->spent.drawing += drawn - acquired, w->spent.handing += clock() - drawn;
-  w->sent = g.queue.OnSubmittedWorkDone(wgpu::CallbackMode::WaitAnyOnly, [](wgpu::QueueWorkDoneStatus, wgpu::StringView) {});
+  const double drawn = seconds_now();
+  hand_over(w, now, acquired, drawn);
   if (w->interp_fps > 0) {
-    w->shown_time = clock();
+    w->shown_time = seconds_now();
     // more late than not
     w->late = std::max(w->late + (late ? 1 : -1), 0), w->good = late ? 0 : w->good + 1;
     if (w->good >= 600) w->rest = 2;
@@ -956,6 +968,7 @@ int pn_window_enqueue_frame_tagged(pn_window* w, const pn_screen screens[2], uin
 }
 
 int pn_window_present_queued_tagged(pn_window* w, uint64_t* tag) {
+  wait_for_gpu(w);
   Hold hold(w->engine->lock);
   if (w->queue.empty()) return -1;
   const pn_window::Made made = std::move(w->queue.front());
@@ -968,6 +981,7 @@ int pn_window_present_queued_tagged(pn_window* w, uint64_t* tag) {
 }
 
 void pn_window_present_again(pn_window* w) {
+  wait_for_gpu(w);
   Hold hold(w->engine->lock);
   if (w->shown) show(w, w->shown);
 }
