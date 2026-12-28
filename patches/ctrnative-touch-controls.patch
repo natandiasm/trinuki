@@ -17,7 +17,7 @@
 +// look at them is kept for the next one
 +static std::atomic<uint32_t> g_held{0}, g_tapped{0};
 +static std::atomic<float> g_circle_x{0}, g_circle_y{0};
-+extern "C" JNIEXPORT void JNICALL Java_io_ctrnative_menu_TouchControls_hold(JNIEnv*, jclass, jint buttons, jfloat x, jfloat y) {
++extern "C" JNIEXPORT void JNICALL Java_trinuki_menu_TouchControls_hold(JNIEnv*, jclass, jint buttons, jfloat x, jfloat y) {
 +  g_tapped |= static_cast<uint32_t>(buttons);
 +  g_held = static_cast<uint32_t>(buttons);
 +  g_circle_x = x, g_circle_y = y;
