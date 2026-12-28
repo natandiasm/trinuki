@@ -1,0 +1,253 @@
+--- a/src/host/android.cpp
++++ b/src/host/android.cpp
+@@ -59,11 +59,13 @@ extern "C" JNIEXPORT void JNICALL Java_fr_portnatif_sm3dl_LowerScreen_nativeTouc
+ // TouchControls.java: the buttons drawn over the game (PN_* bits) and its circle pad. A press shorter than the host's
+ // look at them is kept for the next one
+ static std::atomic<uint32_t> g_held{0}, g_tapped{0};
+-static std::atomic<float> g_circle_x{0}, g_circle_y{0};
+-extern "C" JNIEXPORT void JNICALL Java_trinuki_menu_TouchControls_hold(JNIEnv*, jclass, jint buttons, jfloat x, jfloat y) {
++static std::atomic<float> g_circle_x{0}, g_circle_y{0}, g_c_stick_x{0}, g_c_stick_y{0};
++extern "C" JNIEXPORT void JNICALL Java_trinuki_menu_TouchControls_hold(JNIEnv*, jclass, jint buttons, jfloat x, jfloat y,
++                                                                          jfloat c_x, jfloat c_y) {
+   g_tapped |= static_cast<uint32_t>(buttons);
+   g_held = static_cast<uint32_t>(buttons);
+   g_circle_x = x, g_circle_y = y;
++  g_c_stick_x = c_x, g_c_stick_y = c_y;
+ }
+ // GameActivity.java: every setting as menu.txt has them, once the player changed one; the host takes them (main.cpp)
+ static std::mutex g_changes_lock;
+@@ -133,6 +135,8 @@ void ctrn_touch_controls(pn_input& input) {
+   input.buttons |= g_held.load() | g_tapped.exchange(0);
+   input.circle_x = std::clamp(input.circle_x + g_circle_x.load(), -1.0f, 1.0f);
+   input.circle_y = std::clamp(input.circle_y + g_circle_y.load(), -1.0f, 1.0f);
++  input.c_stick_x = std::clamp(input.c_stick_x + g_c_stick_x.load(), -1.0f, 1.0f);
++  input.c_stick_y = std::clamp(input.c_stick_y + g_c_stick_y.load(), -1.0f, 1.0f);
+ }
+ // for the menu: the second display's window (a reference the caller releases; null: none) and its touch
+ ANativeWindow* ctrn_lower_window() {
+--- a/src/host/gsp.cpp
++++ b/src/host/gsp.cpp
+@@ -749,7 +749,7 @@ bool Gsp::handle(Thread& thread, uint32_t* c) {
+     // FCRAM at the linear heap's
+     auto virtual_of = [linear = kernel_.linear_base()](uint32_t p) {
+       if (p >= 0x18000000 && p < 0x18600000) return p - 0x18000000 + 0x1F000000;
+-      if (p >= 0x20000000 && p < 0x28000000) return p - 0x20000000 + linear;
++      if (p - Memory::kFcram < Memory::fcram_size) return p - Memory::kFcram + linear;
+       return p;
+     };
+     const auto s = screens();
+--- a/src/host/input.cpp
++++ b/src/host/input.cpp
+@@ -25,6 +25,8 @@ bool TestInput::parse(const std::string& text, Step& s) {
+   for (std::string w; words >> w;) {
+     if (w.rfind("x=", 0) == 0) { s.x = std::strtof(w.c_str() + 2, nullptr); continue; }
+     if (w.rfind("y=", 0) == 0) { s.y = std::strtof(w.c_str() + 2, nullptr); continue; }
++    if (w.rfind("cx=", 0) == 0) { s.c_x = std::strtof(w.c_str() + 3, nullptr); continue; }
++    if (w.rfind("cy=", 0) == 0) { s.c_y = std::strtof(w.c_str() + 3, nullptr); continue; }
+     if (w.size() > 3 && w[0] == 'g' && w[1] >= 'x' && w[1] <= 'z' && w[2] == '=') {
+       s.gyro[w[1] - 'x'] = std::strtof(w.c_str() + 3, nullptr);
+       continue;
+@@ -134,6 +136,7 @@ void TestInput::apply(uint64_t frame, Services::Input& input) const {
+     for (const Step& s : *steps)
+       if (frame >= s.from && frame < s.to) {
+         input.buttons |= s.buttons, input.circle_x += s.x, input.circle_y += s.y;
++        input.c_stick_x += s.c_x, input.c_stick_y += s.c_y;
+         if (s.touch) input.touching = true, input.touch_x = s.touch_x, input.touch_y = s.touch_y;
+         for (int i = 0; i < 3; ++i) input.gyro[i] += s.gyro[i];
+         if (s.accel) std::copy(s.accel_g, s.accel_g + 3, input.accel);
+--- a/src/host/input.hpp
++++ b/src/host/input.hpp
+@@ -4,7 +4,7 @@
+ //   CTRN_PRESS_A=1          A for 6 frames every 60
+ //   CTRN_TAP_AT=x,y         a touch there for 6 frames every 60 (bottom screen pixels)
+ //   CTRN_INPUT_SCRIPT=file  lines "from to BUTTON... [x=..] [y=..] [touch=x,y]": held on frames [from, to)
+-//                           (x, y: the circle pad, -1 to 1; touch: a bottom screen pixel, held as long)
++//                           (x, y: the circle pad, -1 to 1; cx, cy: the C-stick, the same; touch: a bottom screen pixel, held as long)
+ //                           also "gx=.. gy=.. gz=..": the console turning, in degrees per second about its x, y, z
+ //                           axes (added, like x and y), and "accel=x,y,z": its acceleration in G (gravity included;
+ //                           without it, a console lying still: 0,-1,0); read only by a game that enabled the sensor
+@@ -33,7 +33,7 @@ private:
+   struct Step {
+     uint64_t from = 0, to = 0;
+     uint32_t buttons = 0;
+-    float x = 0, y = 0;
++    float x = 0, y = 0, c_x = 0, c_y = 0;
+     bool touch = false;
+     uint16_t touch_x = 0, touch_y = 0;
+     float gyro[3] = {0, 0, 0}, accel_g[3] = {0, 0, 0};
+--- a/src/host/main.cpp
++++ b/src/host/main.cpp
+@@ -1810,6 +1810,7 @@ int main(int argc, char** argv) {
+     if (!fixed_step) host::test_stall();
+     host::Services::Input frame_input{input.buttons, input.circle_x, input.circle_y, input.touch_x, input.touch_y,
+                                       input.touching != 0};
++    frame_input.c_stick_x = input.c_stick_x, frame_input.c_stick_y = input.c_stick_y;
+     motion_of(input, frame_input);
+     test_input.apply(frames, frame_input);
+     // real time: the window presents after the kernel's lock is let go (the game's code runs meanwhile; the engine
+@@ -2169,6 +2170,7 @@ int main(int argc, char** argv) {
+       }
+       host::Services::Input pad{between.buttons, between.circle_x, between.circle_y, between.touch_x, between.touch_y,
+                                 between.touching != 0};
++      pad.c_stick_x = between.c_stick_x, pad.c_stick_y = between.c_stick_y;
+       motion_of(between, pad);
+       test_input.apply(frames, pad);
+       auto lock = kernel.lock();
+--- a/src/host/savestate.hpp
++++ b/src/host/savestate.hpp
+@@ -103,6 +103,8 @@ public:
+     section_end_ = p_ + size;
+     return true;
+   }
++  // whether the section has more: what a part writes only when it is used, last
++  bool section_more() const { return ok && p_ < section_end_; }
+   // the section's bytes all read (a part that wrote more than this one reads is another version)
+   bool section_done(const char* tag) {
+     if (ok && p_ != section_end_) fail(std::string("section ") + tag + ": not the size this host reads");
+--- a/src/host/services.cpp
++++ b/src/host/services.cpp
+@@ -279,6 +279,7 @@ bool Services::handle(Kernel& kernel, Thread& thread, const std::string& service
+     default: return false;
+     }
+   }
++  if (service == "ir:rst") return ir_rst(kernel, c); // the New 3DS's C-stick, ZL and ZR
+   if (service == "nfc:u" || service == "nfc:m") return nfc(kernel, thread, c); // the amiibo reader
+   if (service == "plg:ldr") return plgldr(kernel, c);                           // Luma3DS's plugin loader
+   // ps:ps EncryptDecryptAes(size, size, IV, algorithm, key type, input, output): the console's AES engine, with the
+@@ -767,6 +768,7 @@ bool Services::handle(Kernel& kernel, Thread& thread, const std::string& service
+       return true;
+     }
+     case 0x000C: reply(c, command, {0}); return true; // GetTotalStepCount
++    case 0x040A: reply(c, command, {kernel.new_3ds() ? 1u : 0u}); return true; // CheckNew3DS
+     default: return false;
+     }
+   }
+@@ -1621,6 +1623,59 @@ bool Services::hid(Kernel& kernel, uint32_t* c) {
+   }
+ }
+ 
++// ir:rst (3dbrew, "IR Services" and "IRRST Shared Memory"). An old 3DS has the service too, without the buttons: its
++// block is given there and stays empty
++bool Services::ir_rst(Kernel& kernel, uint32_t* c) {
++  const uint32_t command = c[0] >> 16;
++  switch (command) {
++  case 0x0001: { // GetHandles -> the shared block and the event
++    if (!rst_shared_) {
++      auto block = std::make_shared<SharedMemory>();
++      block->size = 0x1000;
++      block->physical = rst_.physical = kernel.allocate(Kernel::kBase, 0x1000, false);
++      std::memset(kernel.memory().physical(block->physical, 0x1000), 0, 0x1000);
++      rst_shared_ = block;
++      rst_event_ = std::make_shared<Event>();
++    }
++    c[0] = header(command, 1, 3), c[1] = kOk, c[2] = 1u << 26, c[3] = kernel.add_handle(rst_shared_); // two handles
++    c[4] = kernel.add_handle(rst_event_);
++    return true;
++  }
++  case 0x0002: // Initialize(ms between updates, raw C-stick)
++    // inferred: a period the console does not take (it wants 10 to 21) brought to the nearest, its error not being known
++    rst_.period_ms = std::clamp<uint32_t>(c[1], 10, 21), rst_.raw = (c[2] & 0xFF) != 0;
++    rst_.on = 1, rst_.next = kernel.ticks();
++    reply(c, command);
++    return true;
++  case 0x0003: rst_.on = 0, reply(c, command); return true; // Shutdown
++  default: return false;
++  }
++}
++
++void Services::ir_rst_update(Kernel& kernel, const Input& input) {
++  if (!rst_.on || !rst_shared_ || !kernel.new_3ds()) return;
++  const uint64_t now = kernel.ticks();
++  if (now < rst_.next) return;
++  rst_.next = now + rst_.period_ms * (kTicksPerSecond / 1000);
++  uint8_t* m = kernel.memory().physical(rst_.physical, 0x98);
++  if (!m) return;
++  auto put32 = [&](uint32_t at, uint32_t v) { std::memcpy(m + at, &v, 4); };
++  auto put64 = [&](uint32_t at, uint64_t v) { std::memcpy(m + at, &v, 8); };
++  // the stick from -0x9C to 0x9C and its four directions as buttons, from the circle pad's threshold (inferred)
++  const auto axis = [](float v) { return static_cast<int32_t>(std::clamp(v, -1.0f, 1.0f) * 0x9C); };
++  const int32_t x = axis(input.c_stick_x), y = axis(input.c_stick_y);
++  uint32_t buttons = input.buttons & (3u << 14); // ZL, ZR
++  if (!rst_.raw) buttons |= (x >= 41) << 24 | (x <= -41) << 25 | (y >= 41) << 26 | (y <= -41) << 27;
++  rst_.index = (rst_.index + 1) % 8;
++  if (rst_.index == 0) put64(0x08, rst_.reset), put64(0x00, now), rst_.reset = now;
++  const uint32_t entry = 0x18 + rst_.index * 0x10;
++  put32(entry, buttons), put32(entry + 4, buttons & ~rst_.previous), put32(entry + 8, ~buttons & rst_.previous);
++  put32(entry + 12, (x & 0xFFFF) | static_cast<uint32_t>(y) << 16);
++  put32(0x10, rst_.index);
++  rst_.previous = buttons;
++  kernel.signal(*rst_event_);
++}
++
+ // a directory the service opened: Read gives entries as the console lays them out (0x228 bytes:
+ // the UTF-16 name, the 8.3 short name and extension, the attributes, the size)
+ bool Services::fs_directory(Kernel& kernel, uint32_t id, uint32_t* c) {
+@@ -2026,6 +2081,7 @@ void Services::camera_picture(Kernel& kernel, unsigned index) {
+ }
+ 
+ void Services::hid(Kernel& kernel, const Input& input) {
++  ir_rst_update(kernel, input);
+   // HID's shared memory (3dbrew, "HID Shared Memory"): the pad at 0x00 and the
+   // touch screen at 0xA8 each have a ring of 8 entries. The game reads from the
+   // latest index, and the tick at the head changes when the index returns to 0.
+@@ -2046,6 +2102,7 @@ void Services::hid(Kernel& kernel, const Input& input) {
+     const auto axis = [](float v) { return static_cast<int32_t>((v > 1 ? 1 : v < -1 ? -1 : v) * 155.0f); };
+     const int32_t x = axis(input.circle_x), y = axis(input.circle_y);
+     uint32_t buttons = input.buttons;
++    if (kernel.new_3ds()) buttons &= ~(3u << 14); // ZL and ZR are ir:rst's
+     if (x > 77) buttons |= 1u << 28;
+     if (x < -77) buttons |= 1u << 29;
+     if (y > 77) buttons |= 1u << 30;
+@@ -3327,6 +3384,7 @@ void Services::collect(Writer& w) {
+   for (auto& e : ir_events_) w.id(e);
+   for (auto& e : nfc_events_) w.id(e);
+   for (auto& e : cecd_events_) w.id(e);
++  w.id(rst_shared_), w.id(rst_event_);
+ }
+ 
+ // shortcut: the amiibo on the reader, the camera's and microphone's PC devices and what the keyboard window shows are
+@@ -3375,6 +3433,8 @@ void Services::save(Writer& w) {
+   w.put(uint8_t(mic_.sampling)), w.put(uint8_t(mic_.loop)), w.put(uint8_t(mic_.power)), w.put(uint8_t(mic_.clamp));
+   w.put(mic_.encoding), w.put(mic_.rate), w.put(mic_.offset), w.put(mic_.size), w.put(mic_.at), w.put(mic_.gain), w.put(mic_.owed);
+   w.put(library_applet_), w.put(debug_title_), w.put(debug_media_);
++  // only once used: the other games' states stay as they were, read by this host and by older ones
++  if (rst_shared_) w.put(w.id_of(rst_shared_.get())), w.put(w.id_of(rst_event_.get())), w.put(rst_);
+   w.end(at);
+ }
+ 
+@@ -3448,6 +3508,8 @@ bool Services::load(Reader& r, Kernel& kernel) {
+   mic_.sampling = r.get<uint8_t>(), mic_.loop = r.get<uint8_t>(), mic_.power = r.get<uint8_t>(), mic_.clamp = r.get<uint8_t>();
+   r.get(mic_.encoding), r.get(mic_.rate), r.get(mic_.offset), r.get(mic_.size), r.get(mic_.at), r.get(mic_.gain), r.get(mic_.owed);
+   r.get(library_applet_), r.get(debug_title_), r.get(debug_media_);
++  rst_shared_ = nullptr, rst_event_ = nullptr, rst_ = {};
++  if (r.section_more()) sm(rst_shared_), ev(rst_event_), r.get(rst_);
+   return r.section_done("SERV");
+ }
+ 
+--- a/src/host/services.hpp
++++ b/src/host/services.hpp
+@@ -31,6 +31,7 @@ public:
+     // the motion sensors, in the console's axes: acceleration in G (a console lying still, screen up: gravity,
+     // -1 on y, as Citra reads it, inferred) and angular rate in degrees per second
+     float accel[3] = {0, -1, 0}, gyro[3] = {0, 0, 0};
++    float c_stick_x = 0, c_stick_y = 0; // the New 3DS's, as the circle pad
+   };
+   // the screens' vertical blank: the inputs into HID's shared memory, then its events
+   void vblank(Kernel& kernel, const Input& input);
+@@ -115,6 +116,16 @@ private:
+   uint32_t accel_index_ = 7, gyro_index_ = 31;
+   uint64_t accel_reset_tick_ = 0, gyro_reset_tick_ = 0, accel_next_ = 0, gyro_next_ = 0;
+   std::shared_ptr<Event> hid_events_[5];
++  // ir:rst, the New 3DS's own inputs (the C-stick, ZL, ZR): a shared block as HID's pad, an event at each update
++  bool ir_rst(Kernel& kernel, uint32_t* command);
++  void ir_rst_update(Kernel& kernel, const Input& input);
++  std::shared_ptr<SharedMemory> rst_shared_;
++  std::shared_ptr<Event> rst_event_;
++  struct {
++    uint32_t on = 0, raw = 0, period_ms = 10; // Initialize's
++    uint32_t physical = 0, previous = 0, index = 7; // the block's place, the last entry's buttons, the last entry
++    uint64_t reset = 0, next = 0;             // when the index last came back to 0, the next update
++  } rst_;
+   std::shared_ptr<Event> ir_events_[3]; // ir:USER's receive, send and connection status: never signaled, nothing plugged
+   // nfc:u, the amiibo reader: the tag found and gone events, its state (GetStatus), mode, connection, the game's
+   // data on the amiibo open
