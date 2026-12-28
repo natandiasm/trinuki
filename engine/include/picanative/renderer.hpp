@@ -6,6 +6,7 @@
 #include "picanative/pica.hpp"
 #include "picanative/shadergen.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <deque>
@@ -15,6 +16,7 @@
 #include <set>
 #include <memory>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -190,7 +192,7 @@ private:
   wgpu::RenderPipelineDescriptor* describe(const Recipe& recipe, Described& out);
   void start_pipeline(const Recipe& recipe);
   // Dawn makes one thread for each pipeline compiling and keeps it: at most this many at once, the others queued
-  static constexpr size_t kPipelineThreads = 4;
+  static inline const size_t kPipelineThreads = std::clamp(std::thread::hardware_concurrency() / 2, 2u, 4u) - 1; // 1 to 3
   std::deque<Recipe> queued_; // the next one first
   bool wait_pipeline(const std::string& id, uint64_t nanoseconds, const std::string* other = nullptr); // whether it (or the other) is there
   std::filesystem::path making_file(const Recipe& recipe) const;

@@ -533,7 +533,11 @@ pn_window* pn_window_open(pn_engine* engine, const char* title, uint32_t scale, 
   w->engine = engine;
   scale = std::max(scale, 1u);
   w->window = SDL_CreateWindow(title, kWidth * static_cast<int>(scale), kHeight * static_cast<int>(scale),
-                               SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY);
+                               SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY
+#if defined(__ANDROID__)
+                                   | SDL_WINDOW_FULLSCREEN // the system's bars hidden
+#endif
+  );
   if (!w->window) {
     delete w;
     return fail(SDL_GetError());
