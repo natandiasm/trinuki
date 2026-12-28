@@ -120,6 +120,8 @@ bool create(Context& context, std::string& error, wgpu::BackendType backend) {
   std::vector<wgpu::FeatureName> features_wanted;
   if (context.adapter.HasFeature(wgpu::FeatureName::Depth32FloatStencil8))
     features_wanted.push_back(wgpu::FeatureName::Depth32FloatStencil8);
+  if (context.adapter.HasFeature(wgpu::FeatureName::TextureCompressionETC2)) // PN_NO_ETC2=1: not used
+    if (!std::getenv("PN_NO_ETC2")) features_wanted.push_back(wgpu::FeatureName::TextureCompressionETC2), context.etc2 = true;
   // as Aurora sets Dawn up: DXC rather than FXC, no bounds checks added to
   // every array access (our shaders index many arrays), and the shader cache
   wgpu::DawnCacheDeviceDescriptor cache{};

@@ -34,6 +34,10 @@ constexpr uint32_t size(uint32_t format, uint32_t width, uint32_t height) {
 void decode(uint32_t format, const uint8_t* data, size_t length, uint32_t width, uint32_t height,
             std::vector<uint8_t>& out);
 
+// An ETC1 texture (format 12) as the blocks of an ETC2 one, which the GPUs of phones read as they are: an eighth of
+// the memory, and nothing to decode. False where the two would not give the same colors (idea from Pocket Native).
+bool etc2(const uint8_t* data, size_t length, uint32_t width, uint32_t height, std::vector<uint8_t>& out);
+
 // `rgba` at 2 or 4 times its size: cubic, kept within the texels around it (no halo), colors weighed by their alpha
 std::vector<uint8_t> enlarge(const std::vector<uint8_t>& rgba, uint32_t width, uint32_t height, uint32_t factor);
 

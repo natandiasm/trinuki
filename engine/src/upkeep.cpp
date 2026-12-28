@@ -181,6 +181,14 @@ void Renderer::tell_memory() {
   const auto now = std::chrono::steady_clock::now();
   if (now - told_ < std::chrono::seconds(10) && !forced()) return;
   told_ = now;
+  const auto ms = [&](double Stats::*of) { return (stats_.*of - told_stats_.*of) * 1000; };
+  const auto more = [&](uint64_t Stats::*of) { return static_cast<unsigned long long>(stats_.*of - told_stats_.*of); };
+  std::fprintf(stderr, "[picanative] %llu lists in %.0f ms: draws %.0f ms (textures %.0f, new shaders %.0f), sending %.0f ms; %llu draws, "
+               "%llu with the general shader, %llu passes, %llu textures made (%llu compressed)\n",
+               more(&Stats::lists_run), ms(&Stats::lists), ms(&Stats::record), ms(&Stats::textures), ms(&Stats::pipelines_time),
+               ms(&Stats::encode), more(&Stats::draws), more(&Stats::general), more(&Stats::passes), more(&Stats::textures_decoded),
+               more(&Stats::textures_compressed));
+  told_stats_ = stats_;
   uint64_t surfaces = 0, shadows = 0, textures = 0, copies = 0;
   for (const auto& [key, s] : surfaces_) surfaces += s->held();
   if (between_)

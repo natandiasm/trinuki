@@ -18,6 +18,7 @@ struct Context {
   wgpu::Queue queue;
   std::string adapter_name;
   wgpu::BackendType backend = wgpu::BackendType::Undefined;
+  bool etc2 = false; // it reads ETC2 textures
 };
 
 // A device without a window, for tools and tests. backend Undefined lets

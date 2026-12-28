@@ -329,6 +329,8 @@ Renderer::~Renderer() { deliver(); }
 uint64_t Renderer::texture_budget() { return std::clamp<uint64_t>(device_memory() / 32, 48u << 20, 384u << 20); }
 
 void Renderer::command_list(uint32_t address, uint32_t size) {
+  Timed timed{stats_.lists};
+  ++stats_.lists_run;
   if (async_) pump_pipelines(); // those that finished compiling since, without waiting for the others
   // the CPU may have changed textures since the last list unless the host
   // reports its writes; within a list it cannot. VRAM is the exception: what
@@ -943,6 +945,17 @@ wgpu::TextureView Renderer::texture(const pica::State& state, int unit, uint32_t
     }
   }
   slot = std::make_unique<Texture>();
+  // compressed as the game has it, where the GPU takes that and nothing is changed in it
+  std::vector<std::vector<uint8_t>> blocks;
+  if (format == 12 && gpu_.etc2 && larger == 1 && !made && bytes < kPartial) {
+    uint32_t from = 0;
+    for (uint32_t l = 0; l < levels; ++l) {
+      const uint32_t w = std::max(width >> l, 1u), h = std::max(height >> l, 1u), level_bytes = texture::size(format, w, h);
+      if (!texture::etc2(data + from, level_bytes, w, h, blocks.emplace_back())) { blocks.clear(); break; }
+      from += level_bytes;
+    }
+  }
+  if (!blocks.empty()) ++stats_.textures_compressed;
   ++stats_.textures_decoded;
   // PN_TEXTURE_LOG: which textures are decoded again and again (address, format, size, drawn there by the GPU?)
   static const bool log = std::getenv("PN_TEXTURE_LOG") != nullptr;
@@ -959,15 +972,26 @@ wgpu::TextureView Renderer::texture(const pica::State& state, int unit, uint32_t
   wgpu::TextureDescriptor td{};
   td.size = {width * larger, height * larger, 1};
   td.mipLevelCount = made ? made : levels;
-  td.format = wgpu::TextureFormat::RGBA8Unorm;
+  td.format = blocks.empty() ? wgpu::TextureFormat::RGBA8Unorm : wgpu::TextureFormat::ETC2RGB8Unorm;
   td.usage = wgpu::TextureUsage::TextureBinding | wgpu::TextureUsage::CopyDst;
   slot->texture = gpu_.device.CreateTexture(&td);
-  slot->used = tick_, slot->bytes = uint64_t{td.size.width} * td.size.height * 4;
+  slot->used = tick_, slot->bytes = uint64_t{td.size.width} * td.size.height * (blocks.empty() ? 8 : 1) / 2;
   if (td.mipLevelCount > 1) slot->bytes += slot->bytes / 3;
   std::vector<uint8_t> rgba;
   uint32_t at = 0;
   for (uint32_t l = 0; l < td.mipLevelCount; ++l) {
     uint32_t w = std::max(width >> l, 1u), h = std::max(height >> l, 1u);
+    if (!blocks.empty()) {
+      wgpu::TexelCopyTextureInfo dst{};
+      dst.texture = slot->texture;
+      dst.mipLevel = l;
+      wgpu::TexelCopyBufferLayout layout{};
+      layout.bytesPerRow = w * 2;
+      layout.rowsPerImage = h / 4;
+      const wgpu::Extent3D extent{w, h, 1};
+      gpu_.queue.WriteTexture(&dst, blocks[l].data(), blocks[l].size(), &layout, &extent);
+      continue;
+    }
     if (l < levels) {
       const uint32_t level_bytes = texture::size(format, w, h);
       texture::decode(format, data + at, level_bytes, w, h, rgba);

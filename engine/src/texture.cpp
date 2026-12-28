@@ -136,6 +136,22 @@ void decode(uint32_t format, const uint8_t* data, size_t length, uint32_t width,
     }
 }
 
+bool etc2(const uint8_t* data, size_t length, uint32_t width, uint32_t height, std::vector<uint8_t>& out) {
+  if (width % 8 || height % 8 || length < size_t{width} * height / 2) return false;
+  out.resize(size_t{width} * height / 2);
+  const uint32_t across = width / 4;
+  for (uint32_t by = 0; by < height / 4; ++by)
+    for (uint32_t bx = 0; bx < across; ++bx) {
+      const uint8_t* from = data + (size_t{by / 2 * (width / 8) + bx / 2} * 4 + bx % 2 + by % 2 * 2) * 8;
+      uint8_t* to = &out[(size_t{by} * across + bx) * 8];
+      for (int i = 0; i < 8; ++i) to[i] = from[7 - i];
+      if (to[3] & 2) // the second color is the first and a difference: out of range, ETC2 has other kinds of block there
+        for (int c = 0; c < 3; ++c)
+          if (const int sum = (to[c] >> 3) + extend3(to[c] & 7u); sum < 0 || sum > 31) return false;
+    }
+  return true;
+}
+
 std::vector<uint8_t> enlarge(const std::vector<uint8_t>& rgba, uint32_t width, uint32_t height, uint32_t factor) {
   // across then down, each pass from floats; the edges repeat (most textures tile: a wrap would show the other side)
   const size_t out_w = size_t{width} * factor, out_h = size_t{height} * factor;

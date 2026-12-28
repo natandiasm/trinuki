@@ -102,7 +102,9 @@ public:
   gpu::Context& gpu() { return gpu_; }
 
   struct Stats {
-    uint64_t draws = 0, skipped = 0, passes = 0, pipelines = 0, textures_decoded = 0, flushes = 0;
+    double lists = 0; // seconds in command_list(), all in
+    uint64_t lists_run = 0;
+    uint64_t draws = 0, skipped = 0, passes = 0, pipelines = 0, textures_decoded = 0, textures_compressed = 0, flushes = 0;
     uint64_t shader_errors = 0, vertex_modules = 0, waiting = 0, gpu_transfers = 0, pictures_fetched = 0, textures_dropped = 0, general = 0; // general: draws done with the general pipeline // waiting: draws skipped while their pipeline compiles
     // vertex programs: translations loaded (load_translations), programs translated while running
     uint64_t programs_ahead = 0, programs_translated = 0;
@@ -283,6 +285,7 @@ private:
   std::vector<Use> uses_; // not written yet
   uint32_t run_ = 1;
   std::chrono::steady_clock::time_point first_use_{}, told_{}, given_back_{};
+  Stats told_stats_; // as they were then
   bool settled_ = true; // nothing compiled or dropped since the last give_back
   pica::CommandProcessor processor_;
   shadergen::ProgramKeys program_keys_;
