@@ -38,6 +38,7 @@ process to the phone, with a menu, touch controls and controller support.
 - **A menu like the 3DS's.** Each game has its own page to start it, manage its saves (export, import, delete) and change
   its settings. You can also put a game on the phone's home screen.
 - **Touch controls**, hidden while a controller is connected. Move them anywhere on the screen, change their size and visibility, or hide them with one tap. The 3DS's bottom screen is touched directly.
+- **A menu over the game**, with Android's Back button: resolution, frame rate, screen layout, filters and touch controls change while you play.
 - **Controllers** over Bluetooth or USB, detected and mapped on their own. Any button can be changed in Settings.
 - **Smoother motion.** Aims for 60 FPS, or more if the phone and its display can. The game's own speed never changes, and
   "Original" turns this off.

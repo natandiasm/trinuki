@@ -7,6 +7,7 @@ import android.view.Display;
 import java.io.File;
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -18,10 +19,15 @@ final class Settings {
   private static final int LANGUAGE = -1; // its default is the device's, not a place in the list
   static final String FILE = "settings.txt";
 
+  // what the engine takes during a game (patches/ctrnative-game-menu.patch), and what the app itself draws over it
+  private static final List<String> LIVE = Arrays.asList("show_fps", "touch", "touch_size", "touch_seen", "scale", "ssaa", "fps",
+      "texture_upscale", "anisotropy", "layout", "swap", "sharpen", "lcd", "scanlines", "stereo");
+
   static final class Option {
     final String key, name, over;
     final String[] values, texts;
     final int fallback;
+    final boolean live; // changes while a game runs (GameMenu)
 
     Option(String key, String name, int fallback, String[] values, String[] texts, String over) {
       this.key = key;
@@ -30,6 +36,7 @@ final class Settings {
       this.values = values;
       this.texts = texts;
       this.over = over;
+      live = LIVE.contains(key) || key.startsWith("small_");
     }
   }
 
@@ -110,7 +117,8 @@ final class Settings {
     modest = m.totalMem < 5L << 30;
     return new Settings(new File(Game.base(c), FILE), null);
   }
-  static Settings of(Context c, Game j) { return new Settings(new File(j.folder, FILE), shared(c)); }
+  static Settings of(Context c, Game j) { return of(c, j.folder); }
+  static Settings of(Context c, File folder) { return new Settings(new File(folder, FILE), shared(c)); }
 
   // up to 4 GB of memory: a basic phone, whose graphics chip is one too. Games start at the 3DS's own resolution there
   private static boolean modest;
@@ -221,9 +229,8 @@ final class Settings {
     l.add("CTRN_SSAA=" + orElse(value("ssaa"), "1"));
     l.add("CTRN_PAD_REMAP=" + raw("pad"));
     l.add("CTRN_FPS=" + orElse(value("fps"), "original"));
-    // the engine has no counter on the screen, but writes its rate to host.log every n of the console's frames:
-    // GameActivity shows it
-    l.add("CTRN_RATE_FRAMES=" + (value("show_fps").equals("on") ? "60" : ""));
+    // the engine has no counter on the screen, but writes its rate to host.log each second: GameActivity shows it
+    l.add("CTRN_SHOW_RATES=1");
     return l;
   }
 

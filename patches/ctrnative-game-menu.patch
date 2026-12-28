@@ -1,0 +1,170 @@
+--- a/src/host/main.cpp
++++ b/src/host/main.cpp
+@@ -60,6 +60,7 @@
+ #if defined(__ANDROID__)
+ void ctrn_other_gamepads(pn_input& input); // android.cpp
+ void ctrn_touch_controls(pn_input& input);
++std::map<std::string, std::string> ctrn_changes();
+ #endif
+ 
+ namespace {
+@@ -704,6 +705,31 @@
+                                  : name == "top"  ? PN_LAYOUT_TOP_ONLY : name == "auto" ? PN_LAYOUT_AUTO : PN_LAYOUT_STACKED);
+   }
+   apply_look(settings_look);
++#if defined(__ANDROID__)
++  // the settings changed over the game (GameActivity.java), under the names the variables above have
++  const auto read_changes = [&](std::map<std::string, std::string>& to) {
++    const auto number = [&](const char* name, int none) { return to[name].empty() ? none : std::atoi(to[name].c_str()); };
++    const std::string effects = to["CTRN_EFFECTS"], stereo = to["CTRN_STEREO"], fps = to["CTRN_FPS"], name = to["CTRN_LAYOUT"];
++    host::Look& l = settings_look;
++    l.effects &= ~(PN_EFFECT_SHARPEN | PN_EFFECT_LCD_COLORS | PN_EFFECT_SCANLINES);
++    if (effects.find("sharpen") != std::string::npos) l.effects |= PN_EFFECT_SHARPEN;
++    if (effects.find("lcd") != std::string::npos) l.effects |= PN_EFFECT_LCD_COLORS;
++    if (effects.find("scanlines") != std::string::npos) l.effects |= PN_EFFECT_SCANLINES;
++    l.stereo = stereo == "anaglyph" ? 1 : stereo == "sbs" ? 2 : 0;
++    l.scale = std::clamp(number("CTRN_SCALE", 1), 1, 8);
++    l.ssaa = number("CTRN_SSAA", 1) >= 2 ? 2 : 1;
++    l.upscale = number("PN_TEXTURE_UPSCALE", 1);
++    l.anisotropy = number("PN_ANISOTROPY", 0);
++    l.target_fps = fps == "auto" ? 144 : number("CTRN_FPS", 0); // ("original": 0)
++    float top[4], bottom[4];
++    if (name == "custom" && std::sscanf(to["CTRN_LAYOUT_TOP"].c_str(), "%f,%f,%f,%f", &top[0], &top[1], &top[2], &top[3]) == 4 &&
++        std::sscanf(to["CTRN_LAYOUT_BOTTOM"].c_str(), "%f,%f,%f,%f", &bottom[0], &bottom[1], &bottom[2], &bottom[3]) == 4)
++      pn_window_set_custom_layout(window, top, bottom);
++    else
++      pn_window_set_layout(window, name == "side" ? PN_LAYOUT_SIDE_BY_SIDE : name == "large" ? PN_LAYOUT_LARGE_TOP
++                                   : name == "top"  ? PN_LAYOUT_TOP_ONLY : name == "auto" ? PN_LAYOUT_AUTO : PN_LAYOUT_STACKED);
++  };
++#endif
+ 
+   host::Kernel kernel(memory, module);
+ #if defined(_WIN32)
+@@ -1667,6 +1693,22 @@
+       default: break;
+       }
+     }
++#if defined(__ANDROID__)
++    if (auto changes = ctrn_changes(); window && !changes.empty()) { // as the menu below does at each change
++      stop_presenter();
++      {
++        auto lock = kernel.lock();
++        read_changes(changes);
++        apply_look(settings_look);
++        gsp.set_stereo(settings_look.stereo != 0);
++        const float slider = settings_look.stereo ? 1.0f : 0.0f;
++        memory.write_any(0x1FF81080, &slider, 4);
++      }
++      if (active_present_hz.load(std::memory_order_relaxed) > 0.0 && !presenter.joinable()) start_presenter();
++      next = std::chrono::steady_clock::now();
++      std::printf("[host] settings changed\n");
++    }
++#endif
+     // F1: the settings over the game, the game paused (its threads wait for the kernel's lock, the sound too)
+     if (window && host::overlay_asked(input.buttons)) {
+       stop_presenter();
+@@ -2003,7 +2045,7 @@
+         const int before = governor.fps();
+         // a window over two seconds long: the app was in the background, or a menu was open
+         const int fps = seconds < 2.0 ? governor.window(steps_hz, shown_hz, display_hz) : before;
+-        static const bool rates = std::getenv("CTRN_RATE_FRAMES") && *std::getenv("CTRN_RATE_FRAMES");
++        static const bool rates = std::getenv("CTRN_SHOW_RATES") != nullptr;
+         if (rates || fps != before) {
+           std::printf("[fps] shown %.1f/s, the game %.1f/s, asked %d, limit %d, display %.1f%s\n", shown_hz, steps_hz, before,
+                       governor.limit(), display_hz, fps == before ? "" : fps > before ? ": higher" : ": lower");
+--- a/src/host/android.cpp
++++ b/src/host/android.cpp
+@@ -19,6 +19,8 @@
+ #include <mutex>
+ #include <algorithm>
+ #include <atomic>
++#include <sstream>
++#include <utility>
+ #include <string>
+ #include <unistd.h>
+ #include <vector>
+@@ -63,6 +65,22 @@
+   g_held = static_cast<uint32_t>(buttons);
+   g_circle_x = x, g_circle_y = y;
+ }
++// GameActivity.java: every setting as menu.txt has them, once the player changed one; the host takes them (main.cpp)
++static std::mutex g_changes_lock;
++static std::map<std::string, std::string> g_changes;
++extern "C" JNIEXPORT void JNICALL Java_trinuki_menu_GameActivity_change(JNIEnv* env, jclass, jstring lines) {
++  const char* text = env->GetStringUTFChars(lines, nullptr);
++  if (!text) return;
++  std::istringstream in(text);
++  env->ReleaseStringUTFChars(lines, text);
++  std::lock_guard<std::mutex> hold(g_changes_lock);
++  for (std::string line; std::getline(in, line);)
++    if (const size_t same = line.find('='); same != std::string::npos) g_changes[line.substr(0, same)] = line.substr(same + 1);
++}
++std::map<std::string, std::string> ctrn_changes() {
++  std::lock_guard<std::mutex> hold(g_changes_lock);
++  return std::exchange(g_changes, {});
++}
+ // The engine reads the first gamepad the system lists, which can be something else that looks like one: the others are
+ // read here, by position too
+ void ctrn_other_gamepads(pn_input& input) {
+--- a/src/host/gsp.cpp
++++ b/src/host/gsp.cpp
+@@ -12,6 +12,7 @@
+ #include <cstdio>
+ #include <chrono>
+ #include <thread>
++#include <mutex>
+ 
+ #include <cstdlib>
+ #include <cstring>
+@@ -205,6 +206,33 @@
+ };
+ } // namespace
+ 
++// CTRN_WAIT_SHADERS: a command list that lasts is one whose pipelines are being compiled (seconds, on some devices).
++// Told while it does, for the app to show it: the engine speaks only once each is made
++class ListWatch {
++public:
++  ListWatch() {
++    static const bool on = std::getenv("CTRN_WAIT_SHADERS") != nullptr;
++    if (!on) return;
++    static std::once_flag once;
++    std::call_once(once, [] { std::thread(watch).detach(); });
++    since() = now();
++  }
++  ~ListWatch() {
++    if (since().exchange(0) < 0) std::fprintf(stderr, "[host] command list over\n");
++  }
++
++private:
++  static std::atomic<int64_t>& since() { static std::atomic<int64_t> at{0}; return at; } // below 0: told
++  static int64_t now() { return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
++  static void watch() {
++    for (;;) {
++      std::this_thread::sleep_for(std::chrono::milliseconds(100));
++      int64_t at = since();
++      if (at > 0 && now() - at > 200 && since().compare_exchange_strong(at, -at)) std::fprintf(stderr, "[host] command list under way\n");
++    }
++  }
++};
++
+ // CTRN_GPU_THREAD_LOG: a request's way, in ns. trip_[0] asked to started, [1] ended (worker idle) to its interrupts
+ // given, [2] interrupts given to the next request asked (the game's own time between two)
+ static std::atomic<int64_t> trip_[3], trip_asked_, trip_idle_, trip_given_;
+@@ -425,7 +453,7 @@
+     {
+       static const bool log_slow = std::getenv("PN_LOG_SLOW") != nullptr;
+       const auto t0 = std::chrono::steady_clock::now();
+-      { Timed t{kind_seconds[0]}; pn_command_list(engine_, physical(d[0] & ~7u), d[1] & ~3u); }
++      { Timed t{kind_seconds[0]}; ListWatch w; pn_command_list(engine_, physical(d[0] & ~7u), d[1] & ~3u); }
+       const auto t1 = std::chrono::steady_clock::now();
+       post(kP3d);
+       if (log_slow && std::chrono::steady_clock::now() - t0 > std::chrono::milliseconds(8))
+@@ -660,7 +688,7 @@
+   }
+   case 0x0006: // SetCommandList(address, size)
+     drain();
+-    pn_command_list(engine_, physical(c[1] & ~7u), c[2] & ~3u);
++    { ListWatch w; pn_command_list(engine_, physical(c[1] & ~7u), c[2] & ~3u); }
+     interrupt(kP3d);
+     reply();
+     return true;

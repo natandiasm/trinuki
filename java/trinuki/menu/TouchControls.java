@@ -65,12 +65,16 @@ final class TouchControls implements InputManager.InputDeviceListener {
     add("r", new Key(activity, "R", R), 92, 44, Gravity.TOP | right, 22, 44);
     add("select", new Key(activity, "SELECT", SELECT), 72, 32, bottom | Gravity.CENTER_HORIZONTAL, -44, 8);
     add("start", new Key(activity, "START", START), 72, 32, bottom | Gravity.CENTER_HORIZONTAL, 44, 8);
-    add("hide", new Hide(activity), 44, 44, Gravity.TOP | right, 126, 44);
+    add("hide", new Hide(activity), 44, 44, bottom | Gravity.CENTER_HORIZONTAL, 0, 2); // away from what a finger looks for in a hurry
     devices.registerInputDeviceListener(this, null);
     show();
   }
 
-  void close() { devices.unregisterInputDeviceListener(this); }
+  void close() {
+    devices.unregisterInputDeviceListener(this);
+    release();
+    for (Group g : groups) if (g.getParent() != null) ((ViewGroup) g.getParent()).removeView(g);
+  }
 
   private int dp(float n) { return Math.round(TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, n, activity.getResources().getDisplayMetrics())); }
 
