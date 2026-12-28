@@ -27,8 +27,10 @@ struct Config {
   uint32_t loader_count = 0;
   uint32_t loader_fields[12] = {};         // fields per loader
   std::vector<Field> fields;               // all loaders' fields, in order
-  uint32_t topology = 0;                   // 0 list, 1 strip, 2 fan, 3 geometry (list)
-  bool indexed = false;
+  uint32_t aligned = 0;                    // a bit per loader: its fields' words start on 4 bytes
+  uint32_t topology = 0;                   // 0 list, 1 strip, 2 fan, 3 geometry (list); not in the key: the renderer
+                                           // names the vertices of each triangle
+  bool plain_depth = false;                // the depth is -z/w: the GPU's own, not written by the fragment stage
   bool upside_down = false;
   // fragment stage
   uint32_t textures = 0;                   // bits 0-2: units on
@@ -61,7 +63,7 @@ struct Config {
 
 // Reads the configuration of a draw from the state. `layout` is the vertex
 // layout vertex::decode gave for it.
-Config configure(const pica::State& state, const vertex::Layout& layout, bool indexed);
+Config configure(const pica::State& state, const vertex::Layout& layout);
 
 // The WGSL modules of a pipeline, entry points `vs` and `fs`, with the
 // bindings documented in draw.cpp. Separate, so that a vertex shader shared by
@@ -73,8 +75,7 @@ std::string fragment_wgsl(const Config& config);
 // Uniform block of a draw, as the WGSL `Draw` struct lays it out: everything
 // per draw that is not in the key. Built by the renderer.
 struct alignas(16) DrawUniforms {
-  uint32_t loaders[12][4];     // x: byte address of vertex 0 in the arena, y: stride, z: size
-  uint32_t index[4];           // x: byte address of the indices in the arena, y: 16-bit, z: first vertex, w: count
+  uint32_t loaders[12][4];     // x: byte address of the draw's first vertex in the arena, y: stride, z: size
   float defaults[16][4];       // what each input holds before the arrays
   float clip[4];               // x: x scale, y: x offset, z: y scale, w: y offset (clip-space viewport)
   float depth[4];              // x: scale, y: offset, z: w-buffer (0/1)

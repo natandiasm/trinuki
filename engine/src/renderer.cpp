@@ -274,6 +274,8 @@ struct Renderer::PendingDraw {
   bool clear = false;        // not a draw: fill color (or depth, stencil_reference) on the GPU
   double clear_color[4] = {};
   uint32_t vs_offset, draw_offset, vertex_count;
+  uint32_t first_index = UINT32_MAX; // in the arena's 32-bit words: the vertices' numbers, or none (in order)
+  bool wide = false;                 // 32-bit ones
   wgpu::TextureView views[3];
   wgpu::Sampler samplers[3];
   uint32_t scissor[4];
@@ -409,6 +411,7 @@ void Renderer::command_list(uint32_t address, uint32_t size) {
   if (cached_) {
     // the draws wait for whatever needs their picture (a transfer, a read): a frame sent as many lists is then one
     // pass over each buffer, where a GPU that draws by tiles would bring them in and out of its tiles for each list
+    arena_known_.clear(); // the CPU may write before the next list
     if (pending_.size() > 4096 || arena_.size() > 24u << 20) flush(false);
     return;
   }
@@ -564,8 +567,8 @@ uint32_t Renderer::arena_copy(uint32_t address, uint32_t size) {
   // from a word boundary, so the shader reads whole words; the return is
   // where `address` lands in the arena
   const uint32_t aligned = address & ~3u, lead = address - aligned, total = align_up(size + lead, 4);
-  // the same range copied before in this submit (one vertex array for many draws): that copy again; memory does
-  // not change while the arena fills (a submit's lists run while the CPU waits)
+  // the same range copied before in this list (one vertex array for many draws): that copy again; memory does
+  // not change while a list runs (the CPU waits)
   auto [known, added] = arena_known_.try_emplace(uint64_t{aligned} << 32 | total, 0u);
   if (!added) return known->second + lead;
   const uint32_t at = static_cast<uint32_t>(arena_.size());
@@ -1249,7 +1252,7 @@ void Renderer::record(const pica::State& state, bool indexed, const std::vector<
   } else {
     layout = vertex::decode(state);
   }
-  const draw::Config config = draw::configure(state, layout, indexed);
+  draw::Config config = draw::configure(state, layout);
   const uint32_t count = immediate ? static_cast<uint32_t>(immediate->size()) : r[0x228];
   uint32_t corners = 0;
   if (config.topology == 1 || config.topology == 2) corners = count >= 3 ? (count - 2) * 3 : 0;
@@ -1294,6 +1297,7 @@ void Renderer::record(const pica::State& state, bool indexed, const std::vector<
       }
     du.loaders[0][0] = at;
     du.loaders[0][1] = attributes * 16;
+    config.aligned = 1;
     du.loaders[0][2] = attributes * 16;
   }
   // vertices: the arrays from the lowest vertex named to the highest
@@ -1307,17 +1311,33 @@ void Renderer::record(const pica::State& state, bool indexed, const std::vector<
     const uint32_t first = layout.base + loader.offset + low * loader.stride;
     const uint32_t span = (high - low) * loader.stride + loader.size;
     const uint32_t at = arena_copy(first, span);
-    du.loaders[l][0] = at - low * loader.stride; // wraps: id * stride brings it back
+    du.loaders[l][0] = at;
+    if (at % 4 == 0 && loader.stride % 4 == 0) config.aligned |= 1u << l;
     du.loaders[l][1] = loader.stride;
     du.loaders[l][2] = loader.size;
   }
-  if (indexed) {
-    const bool wide = r[0x227] >> 31;
-    du.index[0] = arena_copy(layout.base + (r[0x227] & 0x0FFFFFFF), count * (wide ? 2 : 1));
-    du.index[1] = wide;
+  // the vertices of each triangle, counted from the first one copied: a list in order needs none
+  if (const bool strip = config.topology == 1, fan = config.topology == 2; strip || fan || (indexed && !immediate)) {
+    const auto name = [&](uint32_t i) { return immediate ? i : i < names.size() ? names[i] - low : 0; };
+    d.wide = (immediate ? count : high - low) > 0xFFFF;
+    d.first_index = static_cast<uint32_t>(arena_.size() / 4);
+    arena_.resize(arena_.size() + align_up(corners * (d.wide ? 4 : 2), 4), 0);
+    uint8_t* to = arena_.data() + size_t{d.first_index} * 4;
+    const auto put = [&](uint32_t corner, uint32_t i) {
+      if (const uint32_t n = name(i); d.wide) std::memcpy(to + size_t{corner} * 4, &n, 4);
+      else if (const uint16_t s = static_cast<uint16_t>(n); true) std::memcpy(to + size_t{corner} * 2, &s, 2);
+    };
+    if (!strip && !fan) {
+      for (uint32_t i = 0; i < corners; ++i) put(i, i);
+    } else {
+      for (uint32_t t = 0; t < corners / 3; ++t) {
+        const bool odd = strip && t % 2;
+        put(t * 3, fan ? 0 : odd ? t + 1 : t);
+        put(t * 3 + 1, fan ? t + 1 : odd ? t : t + 1);
+        put(t * 3 + 2, t + 2);
+      }
+    }
   }
-  du.index[2] = immediate ? 0 : r[0x22A];
-  du.index[3] = count;
   for (int i = 0; i < 16; ++i) std::memcpy(du.defaults[i], layout.defaults[i].data(), 16);
   du.clip[0] = vw / static_cast<float>(width);
   du.clip[1] = (2.0f * vx + vw) / static_cast<float>(width) - 1.0f;
@@ -1442,7 +1462,7 @@ void Renderer::submit(const std::vector<Surface*>& back) {
   wgpu::Buffer arena, luts, uniforms;
   {
     Timed t{stats_.submit_buffers};
-    arena = make_buffer(gpu_, arena_.data(), arena_.size(), wgpu::BufferUsage::Storage);
+    arena = make_buffer(gpu_, arena_.data(), arena_.size(), wgpu::BufferUsage::Storage | wgpu::BufferUsage::Index);
     if (!luts_buffer_) {
       wgpu::BufferDescriptor bd{};
       bd.size = kLutCapacity * 4;
@@ -1530,6 +1550,7 @@ void Renderer::submit(const std::vector<Surface*>& back) {
   };
 
   const PendingDraw* last = nullptr; // the last draw encoded in the current pass
+  int index_format = 0;              // the index buffer set in it: none, 16-bit, 32-bit
   for (const PendingDraw& d : pending_) {
     if (d.clear) {
       Surface* s = d.color ? d.color : d.depth;
@@ -1562,7 +1583,7 @@ void Renderer::submit(const std::vector<Surface*>& back) {
     }
     if (!pass || pass_depth_only || pass_color != d.color || pass_depth != d.depth) {
       begin_pass(d.color, d.depth);
-      last = nullptr; // a new pass has no state yet
+      last = nullptr, index_format = 0; // a new pass has no state yet
     }
     // what changed since the last draw of this pass, and only that (Dawn checks every call)
     if (!last || last->pipeline.Get() != d.pipeline.Get()) pass.SetPipeline(d.pipeline);
@@ -1582,7 +1603,15 @@ void Renderer::submit(const std::vector<Surface*>& back) {
       const wgpu::Color constant{d.blend_constant[0], d.blend_constant[1], d.blend_constant[2], d.blend_constant[3]};
       pass.SetBlendConstant(&constant);
     }
-    pass.Draw(d.vertex_count);
+    if (d.first_index == UINT32_MAX) {
+      pass.Draw(d.vertex_count);
+    } else {
+      if (index_format != (d.wide ? 2 : 1)) {
+        index_format = d.wide ? 2 : 1;
+        pass.SetIndexBuffer(arena, d.wide ? wgpu::IndexFormat::Uint32 : wgpu::IndexFormat::Uint16);
+      }
+      pass.DrawIndexed(d.vertex_count, 1, d.first_index * (d.wide ? 1 : 2));
+    }
     last = &d;
   }
   for (Surface* s : clearing)

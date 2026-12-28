@@ -3,6 +3,7 @@
 #include "picanative/shadergen.hpp"
 
 #include <cmath>
+#include <set>
 #include <sstream>
 #include <algorithm>
 #include <cstdlib>
@@ -13,13 +14,16 @@
 //   3: lookup tables, vec2 entries: lighting (24 x 256) and fog (128) (storage)
 //   4-6: texture units 0-2 (texture_2d<f32>, sampled by hand with textureLoad)
 //
-// The vertex stage pulls its vertices from the arena: the topology and the
-// index buffer decide which vertex each corner is, the vertex layout where
-// its attributes are. The PICA's clip volume (-w <= z <= 0) becomes the
-// GPU's (0 <= z' <= w) with z' = z + w, and the viewport is applied in clip
-// space so the GPU's viewport is the whole target and the scissor the PICA's
-// viewport. The depth is written by the fragment stage, from z/w
-// interpolated linearly as the PICA does, rounded to 24 bits.
+// The vertex stage pulls its vertices from the arena, by their number (the
+// GPU's index buffer names them, so a vertex shared by triangles runs once);
+// the vertex layout says where its attributes are. The PICA's clip volume
+// (-w <= z <= 0) becomes the GPU's (0 <= z' <= w) with z' = -z, and the
+// viewport is applied in clip space so the GPU's viewport is the whole target
+// and the scissor the PICA's viewport. With the console's usual depth (scale
+// -1, no offset) that is the depth itself, and the GPU tests it before the
+// fragment stage runs; with any other the fragment stage writes it, from the
+// GPU's own z/w (a varying would be wrong where a triangle crosses the clip
+// volume: its corners behind the eye have no z/w to interpolate from).
 namespace picanative::draw {
 int texture_anisotropy = std::getenv("PN_ANISOTROPY") ? std::atoi(std::getenv("PN_ANISOTROPY")) : 0;
 bool texture_mipmaps = std::getenv("PN_MIPMAPS") != nullptr;
@@ -431,7 +435,7 @@ std::vector<uint32_t> Config::key() const {
   k.push_back(loader_count);
   k.insert(k.end(), loader_fields, loader_fields + 12);
   for (const Field& field : fields) k.insert(k.end(), {field.offset, field.type, field.count, field.input});
-  k.insert(k.end(), {topology, indexed, upside_down, textures, texture0_projected, texture2_coord1, anisotropy});
+  k.insert(k.end(), {aligned, plain_depth, upside_down, textures, texture0_projected, texture2_coord1, anisotropy});
   for (int s = 0; s < 6; ++s) k.insert(k.end(), {tev[s][0], tev[s][1], tev[s][2], tev_scale[s]});
   k.insert(k.end(), {buffer_update, alpha_test, fog, fog_flip, lighting, light_count, light_slots, light_config0,
                      light_config1});
@@ -442,7 +446,7 @@ std::vector<uint32_t> Config::key() const {
   return k;
 }
 
-Config configure(const pica::State& state, const vertex::Layout& layout, bool indexed) {
+Config configure(const pica::State& state, const vertex::Layout& layout) {
   const auto& r = state.regs;
   Config c;
   c.program = shadergen::program_key(state.vs);
@@ -456,7 +460,6 @@ Config configure(const pica::State& state, const vertex::Layout& layout, bool in
     for (const auto& field : layout.loaders[l].fields) c.fields.push_back({field.offset, field.type, field.count, field.input});
   }
   c.topology = r[0x25E] >> 8 & 3;
-  c.indexed = indexed;
   c.upside_down = (r[0x11E] >> 24 & 1) == 0;
 
   c.textures = r[0x080] & 7;
@@ -505,6 +508,8 @@ Config configure(const pica::State& state, const vertex::Layout& layout, bool in
   const bool writable = r[0x115] != 0;
   c.depth_test = r[0x107] & 1 ? (r[0x107] >> 4 & 7) + 1 : 0;
   c.depth_write = writable && (r[0x107] >> 12 & 1);
+  // the console's usual depth: scale -1, no offset, z rather than w
+  c.plain_depth = (r[0x04D] & 0xFFFFFF) == 0xBF0000 && (r[0x04E] & 0x7FFFFF) == 0 && (r[0x06D] & 1) == 1;
   if ((r[0x116] & 3) == 3) {
     const bool enabled = r[0x105] & 1;
     const bool changes = writable && (r[0x105] >> 8 & 0xFF) != 0 && (r[0x106] & 0x777) != 0;
@@ -523,7 +528,6 @@ namespace {
 
 const char* kDrawStruct = R"(struct Draw {
   loaders: array<vec4u, 12>,
-  index: vec4u,
   defaults: array<vec4f, 16>,
   clip: vec4f,
   depth: vec4f,
@@ -548,9 +552,7 @@ const char* kVOut = R"(struct VOut {
   @location(2) uv2: vec2f,
   @location(3) quaternion: vec4f,
   @location(4) view: vec3f,
-  @location(5) @interpolate(linear) z: f32,
-  @location(6) uv0w: f32,
-  @location(7) w: f32,
+  @location(5) uv0w: f32,
 }
 )";
 
@@ -564,36 +566,40 @@ std::string vertex_wgsl(const Config& c, const std::string& program) {
        "@group(0) @binding(2) var<storage, read> arena: array<u32>;\n";
   w << program;
   w << kVOut;
-  w << "fn rb(a: u32) -> u32 { return (arena[a >> 2u] >> ((a & 3u) * 8u)) & 0xFFu; }\n"
-       "fn r16(a: u32) -> u32 { return rb(a) | (rb(a + 1u) << 8u); }\n"
-       "fn r32(a: u32) -> u32 { return r16(a) | (r16(a + 2u) << 16u); }\n";
+  // the four bytes from any address
+  w << "fn word(a: u32) -> u32 {\n  let s = (a & 3u) * 8u;\n  let low = arena[a >> 2u];\n"
+       "  if (s == 0u) { return low; }\n  return (low >> s) | (arena[(a >> 2u) + 1u] << (32u - s));\n}\n";
 
   // vertex stage
   w << "@vertex fn vs(@builtin(vertex_index) vi: u32) -> VOut {\n";
-  w << "  let t = vi / 3u;\n  let k = vi % 3u;\n";
-  switch (c.topology) {
-  case 1: w << "  let p = select(select(select(t + 2u, t, k == 1u), t + 1u, k == 0u), t + k, (t & 1u) == 0u);\n"; break;
-  case 2: w << "  let p = select(t + k, 0u, k == 0u);\n"; break;
-  default: w << "  let p = vi;\n"; break;
-  }
-  if (c.indexed) w << "  let id = select(rb(dr.index.x + p), r16(dr.index.x + 2u * p), dr.index.y != 0u);\n";
-  else w << "  let id = dr.index.z + p;\n";
   w << "  var v: array<vec4f, 16>;\n";
   for (int i = 0; i < 16; ++i) w << "  v[" << i << "] = dr.defaults[" << i << "];\n";
   size_t field_index = 0;
   for (uint32_t l = 0; l < c.loader_count; ++l) {
-    w << "  {\n    let base = dr.loaders[" << l << "].x + id * dr.loaders[" << l << "].y;\n";
+    w << "  {\n    let base = dr.loaders[" << l << "].x + vi * dr.loaders[" << l << "].y;\n";
+    // each word of the vertex the fields lie in read once
+    const bool aligned = c.aligned >> l & 1;
+    std::set<uint32_t> words;
     for (uint32_t i = 0; i < c.loader_fields[l]; ++i, ++field_index) {
       const Field& fd = c.fields[field_index];
       std::string comps[4] = {"0.0", "0.0", "0.0", "1.0"};
       for (uint32_t k = 0; k < fd.count; ++k) {
         const uint32_t size = fd.type <= 1 ? 1 : fd.type == 2 ? 2 : 4;
-        const std::string at = "base + " + u(fd.offset + k * size);
+        const uint32_t at = fd.offset + k * size, bit = (at & 3) * 8;
+        std::string value;
+        if ((at & 3) + size <= 4) { // inside one word from the vertex's start
+          value = "w" + std::to_string(l) + "_" + std::to_string(at >> 2);
+          if (words.insert(at >> 2).second)
+            w << "    let " << value << " = " << (aligned ? "arena[(base >> 2u) + " + u(at >> 2) + "]" : "word(base + " + u(at & ~3u) + ")") << ";\n";
+        } else {
+          value = "word(base + " + u(at) + ")";
+        }
+        const uint32_t from = (at & 3) + size <= 4 ? bit : 0;
         switch (fd.type) {
-        case 0: comps[k] = "f32(i32(rb(" + at + ") << 24u) >> 24u)"; break;
-        case 1: comps[k] = "f32(rb(" + at + "))"; break;
-        case 2: comps[k] = "f32(i32(r16(" + at + ") << 16u) >> 16u)"; break;
-        default: comps[k] = "bitcast<f32>(r32(" + at + "))"; break;
+        case 0: comps[k] = "f32(extractBits(bitcast<i32>(" + value + "), " + u(from) + ", 8u))"; break;
+        case 1: comps[k] = "f32(extractBits(" + value + ", " + u(from) + ", 8u))"; break;
+        case 2: comps[k] = "f32(extractBits(bitcast<i32>(" + value + "), " + u(from) + ", 16u))"; break;
+        default: comps[k] = "bitcast<f32>(" + value + ")"; break;
         }
       }
       w << "    v[" << fd.input << "] = vec4f(" << comps[0] << ", " << comps[1] << ", " << comps[2] << ", "
@@ -608,8 +614,7 @@ std::string vertex_wgsl(const Config& c, const std::string& program) {
   w << "  var vout: VOut;\n";
   const std::string y_sign = c.upside_down ? "-" : "";
   w << "  vout.position = vec4f(dr.clip.x * pos.x + dr.clip.y * pos.w, " << y_sign
-    << "(dr.clip.z * pos.y + dr.clip.w * pos.w), pos.z + pos.w, pos.w);\n";
-  w << "  vout.z = pos.z / pos.w;\n  vout.w = pos.w;\n";
+    << "(dr.clip.z * pos.y + dr.clip.w * pos.w), " << "-pos.z, pos.w);\n";
   w << "  vout.color = vec4f(" << pick(s.slots[8]) << ", " << pick(s.slots[9]) << ", " << pick(s.slots[10]) << ", "
     << pick(s.slots[11]) << ");\n";
   w << "  vout.uv01 = vec4f(" << pick(s.slots[12]) << ", " << pick(s.slots[13]) << ", " << pick(s.slots[14]) << ", "
@@ -644,7 +649,7 @@ std::string fragment_wgsl(const Config& c) {
     if (c.textures >> unit & 1) w << texture_functions(unit, c.anisotropy != 0);
   if (c.lighting) w << lighting_function(c);
   if (c.proctex) w << proctex_function(c);
-  w << "struct FOut {\n  @location(0) color: vec4f,\n  @builtin(frag_depth) depth: f32,\n}\n";
+  w << "struct FOut {\n  @location(0) color: vec4f,\n" << (c.plain_depth ? "" : "  @builtin(frag_depth) depth: f32,\n") << "}\n";
   w << "@fragment fn fs(inp: VOut) -> FOut {\n";
   w << "  let color = clamp(inp.color, vec4f(0.0), vec4f(1.0));\n";
   w << "  var t0 = vec4f(0.0, 0.0, 0.0, 1.0);\n  var t1 = t0;\n  var t2 = t0;\n  let t3 = "
@@ -704,8 +709,10 @@ std::string fragment_wgsl(const Config& c) {
   // what the combiners hand on is 8-bit
   w << "  var px = floor(prev * 255.0);\n";
   if (c.alpha_test) w << "  if (!compare(" << u(c.alpha_test - 1) << ", px.a, f32(dr.alpha_reference.x))) { discard; }\n";
-  w << "  var d = inp.z * dr.depth.x + dr.depth.y;\n  if (dr.depth.z != 0.0) { d = d * inp.w; }\n";
-  w << "  d = clamp(d, 0.0, 1.0);\n";
+  if (!c.plain_depth || c.fog) {
+    w << "  var d = dr.depth.y - inp.position.z * dr.depth.x;\n  if (dr.depth.z != 0.0) { d = d / inp.position.w; }\n";
+    w << "  d = clamp(d, 0.0, 1.0);\n";
+  }
   if (c.fog) {
     w << "  let fog_index = " << (c.fog_flip ? "(1.0 - d)" : "d") << " * 128.0;\n";
     w << "  let fog_entry = clamp(floor(fog_index), 0.0, 127.0);\n";
@@ -718,7 +725,8 @@ std::string fragment_wgsl(const Config& c) {
   case 5: w << "  px = vec4f(255.0);\n"; break; // set
   default: break;
   }
-  w << "  var fout: FOut;\n  fout.color = px / 255.0;\n  fout.depth = floor(d * 16777215.0) / 16777215.0;\n";
+  w << "  var fout: FOut;\n  fout.color = px / 255.0;\n";
+  if (!c.plain_depth) w << "  fout.depth = floor(d * 16777215.0) / 16777215.0;\n";
   w << "  return fout;\n}\n";
   return w.str();
 }
