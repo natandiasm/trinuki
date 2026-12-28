@@ -62,11 +62,16 @@ public final class GameActivity extends fr.portnatif.sm3dl.MainActivity {
     }
     // the last run's output, set aside here rather than by the engine: what is read below is this run's
     new File(base, "host.log").renameTo(new File(base, "host.log.1"));
+    // The engine compiles every pipeline of the earlier runs before its first picture, and some drivers (Adreno 619) never
+    // end one of them: a black screen for ever. Without its list a run starts as the first one did, each compiled as it is
+    // met with the game going on; what the driver ended is kept in the cache's folder
+    File game = new File(base, String.valueOf(getIntent().getStringExtra("game")));
+    new File(game, "pipelines.pnpl").delete();
     String asked = asked(new File(base, "menu.txt")); // (the engine takes the file away)
     super.onCreate(saved);
     refresh(asked);
     Settings.displayRate(getWindowManager().getDefaultDisplay());
-    settings = Settings.of(this, new File(base, String.valueOf(getIntent().getStringExtra("game"))));
+    settings = Settings.of(this, game);
     fps = pill("– FPS", 0xFF3FEBAA, Gravity.TOP | Gravity.START);
     draw();
     shaders = pill("", 0xFF6FB6E8, Gravity.TOP | Gravity.CENTER_HORIZONTAL);
