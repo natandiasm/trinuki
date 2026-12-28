@@ -37,7 +37,7 @@ process to the phone, with a menu, touch controls and controller support.
 - **Everything on the phone.** Add a ROM, wait while it is converted, play. Each game is converted only once.
 - **A menu like the 3DS's.** Each game has its own page to start it, manage its saves (export, import, delete) and change
   its settings. You can also put a game on the phone's home screen.
-- **Touch controls**, hidden while a controller is connected. The 3DS's bottom screen is touched directly.
+- **Touch controls**, hidden while a controller is connected. Their size and visibility can be changed. The 3DS's bottom screen is touched directly.
 - **Controllers** over Bluetooth or USB, detected and mapped on their own. Any button can be changed in Settings.
 - **Smoother motion.** Aims for 60 FPS, or more if the phone and its display can. The game's own speed never changes, and
   "Original" turns this off.

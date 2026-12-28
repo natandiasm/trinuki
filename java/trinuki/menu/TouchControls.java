@@ -30,14 +30,17 @@ final class TouchControls implements InputManager.InputDeviceListener {
   private final Activity activity;
   private final InputManager devices;
   private final boolean always;
+  private final float size, seen;
   private final List<Group> groups = new ArrayList<>();
   private float padX, padY;
   private int held;
   private String pad = Pads.connected();
 
-  /** choice: "auto" (none while a gamepad is there) or "on". */
-  TouchControls(Activity activity, String choice) {
+  /** choice: "auto" (none while a gamepad is there) or "on". size, seen: 1 as they are, less for smaller and fainter ones. */
+  TouchControls(Activity activity, String choice, float size, float seen) {
     this.activity = activity;
+    this.size = size;
+    this.seen = seen;
     always = choice.equals("on");
     devices = activity.getSystemService(InputManager.class);
     int bottom = Gravity.BOTTOM, left = Gravity.START, right = Gravity.END;
@@ -58,19 +61,20 @@ final class TouchControls implements InputManager.InputDeviceListener {
 
   private void add(Group g, int w, int h, int gravity, int x, int y) {
     // small screens: the two groups on the left would meet
-    float fit = Math.min(1, activity.getResources().getConfiguration().smallestScreenWidthDp / 360f);
+    float fit = Math.min(1, activity.getResources().getConfiguration().smallestScreenWidthDp / 360f) * size;
     FrameLayout.LayoutParams p = new FrameLayout.LayoutParams(dp(w * fit), dp(h * fit), gravity);
     if ((gravity & Gravity.HORIZONTAL_GRAVITY_MASK) == Gravity.CENTER_HORIZONTAL) p.setMargins(x > 0 ? dp(2 * x) : 0, 0, x < 0 ? dp(-2 * x) : 0, dp(y));
     else p.setMargins(dp(x * fit), dp(y * fit), dp(x * fit), dp(y * fit));
+    g.setAlpha(seen);
     groups.add(g);
     activity.addContentView(g, p);
   }
 
   private void show() {
-    boolean seen = always || pad == null;
+    boolean shown = always || pad == null;
     for (Group g : groups) {
-      if (!seen) g.release();
-      g.setVisibility(seen ? View.VISIBLE : View.GONE);
+      if (!shown) g.release();
+      g.setVisibility(shown ? View.VISIBLE : View.GONE);
     }
   }
 
@@ -173,7 +177,7 @@ final class TouchControls implements InputManager.InputDeviceListener {
 
     @Override protected void onDraw(Canvas c) {
       float m = dp(1);
-      shape(c, m, m, getWidth() - 2 * m, getHeight() - 2 * m, getHeight() / 2f, down != 0, name, dp(name.length() > 1 ? 12 : 18));
+      shape(c, m, m, getWidth() - 2 * m, getHeight() - 2 * m, getHeight() / 2f, down != 0, name, dp((name.length() > 1 ? 12 : 18) * size));
     }
   }
 

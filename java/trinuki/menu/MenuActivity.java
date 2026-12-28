@@ -315,7 +315,11 @@ public final class MenuActivity extends Activity {
     keep("last", j.name);
     Intent i = new Intent().setClassName(this, "trinuki.menu.GameActivity");
     i.putExtra("fps", variables.stream().anyMatch(v -> v.startsWith("CTRN_RATE_FRAMES=") && v.length() > 17));
-    i.putExtra("touch", Settings.of(this, j).value("touch"));
+    Settings chosen = Settings.of(this, j);
+    i.putExtra("touch", chosen.value("touch"));
+    i.putExtra("touch_size", Integer.parseInt(chosen.value("touch_size")) / 100f);
+    i.putExtra("touch_seen", Integer.parseInt(chosen.value("touch_seen")) / 100f);
+    i.putExtra("turn", chosen.value("turn").equals("on"));
     startActivity(i);
   }
 
