@@ -1054,6 +1054,7 @@ void Renderer::start_pipeline(const Recipe& recipe) {
   Described d;
   wgpu::RenderPipelineDescriptor* pd = describe(recipe, d);
   const std::string id = recipe.id, source = recipe.vertex + recipe.fragment;
+  const gpu::LowPriorityThreads low;
   warming_[id] = gpu_.device.CreateRenderPipelineAsync(
       pd, wgpu::CallbackMode::WaitAnyOnly,
       [this, id, source, making](wgpu::CreatePipelineAsyncStatus status, wgpu::RenderPipeline ready, wgpu::StringView message) {

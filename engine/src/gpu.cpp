@@ -8,6 +8,13 @@
 #include <fstream>
 #include <string>
 
+#if defined(__linux__)
+#include <pthread.h>
+#include <sys/resource.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+#endif
+
 namespace picanative::gpu {
 
 // Dawn's cache of compiled shaders and pipelines, one file per key, kept
@@ -174,4 +181,33 @@ std::vector<uint8_t> read_back(Context& context, const wgpu::Buffer& buffer, uin
   return out;
 }
 
+namespace {
+thread_local bool low_priority = false;
+}
+
+LowPriorityThreads::LowPriorityThreads() { low_priority = true; }
+LowPriorityThreads::~LowPriorityThreads() { low_priority = false; }
+
 } // namespace picanative::gpu
+
+#if defined(__linux__)
+// Every thread started inside this library passes here (-Wl,--wrap=pthread_create): Dawn makes the ones that compile
+// pipelines itself, with the priority of the thread that asked, and has no setting for it.
+extern "C" int __real_pthread_create(pthread_t*, const pthread_attr_t*, void* (*)(void*), void*);
+extern "C" int __wrap_pthread_create(pthread_t* thread, const pthread_attr_t* attributes, void* (*run)(void*), void* user) {
+  if (!picanative::gpu::low_priority) return __real_pthread_create(thread, attributes, run, user);
+  struct Start {
+    void* (*run)(void*);
+    void* user;
+  };
+  auto* start = new Start{run, user};
+  const int result = __real_pthread_create(thread, attributes, [](void* given) -> void* {
+    const Start s = *static_cast<Start*>(given);
+    delete static_cast<Start*>(given);
+    setpriority(PRIO_PROCESS, static_cast<id_t>(syscall(SYS_gettid)), 10);
+    return s.run(s.user);
+  }, start);
+  if (result != 0) delete start;
+  return result;
+}
+#endif

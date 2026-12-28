@@ -27,6 +27,12 @@ bool create(Context& context, std::string& error, wgpu::BackendType backend = wg
 // Where the compiled shaders are kept between runs.
 std::filesystem::path cache_dir();
 
+// While one lives, the threads this thread starts give way to the game's: phones have two to four fast cores.
+struct LowPriorityThreads {
+  LowPriorityThreads();
+  ~LowPriorityThreads();
+};
+
 // Waits for a future of the instance (map, request, work done).
 bool wait(Context& context, wgpu::Future future);
 

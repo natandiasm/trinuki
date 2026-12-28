@@ -64,7 +64,8 @@ target_include_directories(picanative_api PUBLIC include)
 set_target_properties(picanative_api PROPERTIES OUTPUT_NAME picanative_engine)
 if (UNIX AND NOT APPLE)
   # the C interface and the translator (for a tool beside it): the rest of Dawn's and the C++ library's names stay inside
-  target_link_options(picanative_api PRIVATE "-Wl,--version-script=${CMAKE_CURRENT_SOURCE_DIR}/src/engine.map" -Wl,--gc-sections)
+  target_link_options(picanative_api PRIVATE "-Wl,--version-script=${CMAKE_CURRENT_SOURCE_DIR}/src/engine.map" -Wl,--gc-sections
+    -Wl,--wrap=pthread_create) # src/gpu.cpp: Dawn's threads at a low priority
   set_property(TARGET picanative_api APPEND PROPERTY LINK_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/engine.map")
 endif ()
 
