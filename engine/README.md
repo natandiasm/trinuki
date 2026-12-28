@@ -9,6 +9,7 @@ has the window, the inputs and the sound, with SDL3.
 - `src/pica.cpp`: the GPU's command lists and registers; `src/vertex.cpp`, `src/texture.cpp`, `src/transfer.cpp`: its data
 - `src/shadergen_vertex.cpp`, `src/draw.cpp`: its shaders and fixed functions as WGSL
 - `src/renderer.cpp`, `src/gpu.cpp`: the drawing, the surfaces, the caches
+- `src/between.cpp`: pictures between the game's, for a display faster than it (when a frame rate is chosen)
 - `src/window.cpp`, `src/pads.cpp`, `src/display.cpp`: the window, the gamepad and motion sensors, the display's refreshes
 
 `ENGINE=own ../build.sh` builds it into the APK.

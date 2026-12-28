@@ -1,0 +1,91 @@
+#pragma once
+
+// What renderer.cpp and between.cpp share.
+#include "picanative/color.hpp"
+#include "picanative/renderer.hpp"
+
+namespace picanative {
+
+constexpr uint32_t kVsUniformsSize = 96 * 16 + 32; // a vertex shader's: 96 vectors, 4 integers, the booleans
+constexpr uint32_t kUniformAlign = 256;
+
+inline uint32_t align_up(uint32_t value, uint32_t to) { return (value + to - 1) / to * to; }
+wgpu::Buffer make_buffer(gpu::Context& g, const void* data, size_t size, wgpu::BufferUsage usage);
+
+struct Renderer::Surface {
+  uint32_t address, width, height;
+  bool depth;
+  // a color surface's format in memory (the GPU holds it as RGBA8); a depth surface's, register 0x116:
+  // 0 D16, 2 D24, 3 D24S8 (the GPU holds all three as Depth32FloatStencil8)
+  ColorFormat format = ColorFormat::RGBA8;
+  uint32_t depth_format = 3;
+  uint32_t pixel_bytes() const { return depth ? (depth_format == 0 ? 2 : depth_format == 2 ? 3 : 4) : bytes_per_pixel(format); }
+  uint32_t bytes() const { return width * height * pixel_bytes(); }
+  wgpu::Texture texture;
+  bool loaded = false; // holds what memory had, in this command list
+  bool drawn = false;  // drawn into since, to write back
+  // memory as it was when drawing began: the console's GPU writes at once, this one when the range is read; bytes the
+  // game changed meanwhile (the buffer freed and given to other data) are its own, the write-back leaves them
+  std::vector<uint8_t> before;
+  bool pending = false; // told to on_pending
+  const PendingDraw* clearing = nullptr; // in submit: filled, the pass that draws into it next starts so
+  bool storage = false;                  // its texture can be written by a compute pass (gpu_tiled_transfer)
+  wgpu::TextureView view; // to sample it as a texture (render to texture), made at the first such use
+  uint64_t version = 0;    // drawn into: one more (a depth buffer read as a color texture is made again)
+  // a D24S8 depth buffer read as an RGBA8 texture: its words as the console's memory has them, on the GPU
+  wgpu::Texture as_color;
+  wgpu::TextureView as_color_view;
+  uint64_t as_color_version = ~0ull;
+};
+
+struct Renderer::Texture {
+  wgpu::Texture texture;
+  wgpu::TextureView view;
+  uint64_t bytes = 0; // on the GPU
+  uint64_t used = 0;  // the picture it was last drawn in (tick_)
+};
+
+struct Renderer::PendingDraw {
+  wgpu::RenderPipeline pipeline;
+  Surface* color;
+  Surface* depth;
+  bool depth_upload = false; // not a draw: load the depth surface from the arena
+  bool clear = false;        // not a draw: fill color (or depth, stencil_reference) on the GPU
+  double clear_color[4] = {};
+  uint32_t vs_offset, draw_offset, vertex_count;
+  uint32_t first_index = UINT32_MAX; // in the arena's 32-bit words: the vertices' numbers, or none (in order)
+  bool wide = false;                 // 32-bit ones
+  wgpu::TextureView views[3];
+  wgpu::Sampler samplers[3];
+  uint32_t scissor[4];
+  uint32_t stencil_reference;
+  float blend_constant[4];
+  bool depth_used = true;     // its depth or stencil tested or written
+  const Reads* reads = nullptr; // while frames are kept: the vectors its vertex program reads (between.cpp)
+  uint32_t upload_offset = 0; // depth upload: where its D24 words start in the arena
+};
+
+// between.cpp's
+struct Renderer::Between {
+  struct Batch { // a submit's draws and what they read
+    std::vector<PendingDraw> draws;
+    DrawBuffers buffers;
+    std::vector<uint8_t> uniforms;
+    std::vector<int64_t> before; // each draw's vertex uniforms in the frame before (batch << 32 | offset), or -1
+  };
+  struct Frame {
+    uint64_t number = 0;
+    uint32_t address = 0, bytes = 0;
+    Shown shown{};
+    Surface* from = nullptr; // among the shadows
+    std::vector<Batch> batches;
+    bool whole = false, moves = false; // can be drawn again; its draws are found in the frame before
+  };
+  std::vector<Batch> now; // since the last frame
+  std::set<Surface*> loaded;
+  bool cut = false;
+  std::deque<Frame> frames; // the newest last
+  std::map<Surface*, std::unique_ptr<Surface>> shadows;
+};
+
+} // namespace picanative

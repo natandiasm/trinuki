@@ -1,5 +1,7 @@
 #include "picanative/renderer.hpp"
 
+#include "renderer_parts.hpp"
+
 #if defined(__unix__)
 #include <unistd.h>
 #endif
@@ -20,11 +22,19 @@
 #include <fstream>
 
 namespace picanative {
+
+wgpu::Buffer make_buffer(gpu::Context& g, const void* data, size_t size, wgpu::BufferUsage usage) {
+  wgpu::BufferDescriptor d{};
+  d.size = align_up(static_cast<uint32_t>(std::max<size_t>(size, 16)), 16);
+  d.usage = usage | wgpu::BufferUsage::CopyDst;
+  const wgpu::Buffer buffer = g.device.CreateBuffer(&d);
+  if (data && size) g.queue.WriteBuffer(buffer, 0, data, align_up(static_cast<uint32_t>(size), 4));
+  return buffer;
+}
+
 namespace {
 
 constexpr uint32_t kTextureUnits[3] = {0x081, 0x091, 0x099};
-constexpr uint32_t kVsUniformsSize = 96 * 16 + 32;
-constexpr uint32_t kUniformAlign = 256;
 
 // adds the time from its creation to the end of its scope to a counter
 struct Timed {
@@ -34,7 +44,6 @@ struct Timed {
 };
 
 
-uint32_t align_up(uint32_t value, uint32_t to) { return (value + to - 1) / to * to; }
 
 float f24(uint32_t raw) { return pica::decode_float24(raw); }
 
@@ -131,15 +140,6 @@ wgpu::BlendOperation blend_op(uint32_t raw) {
   }
 }
 
-wgpu::Buffer make_buffer(gpu::Context& g, const void* data, size_t size, wgpu::BufferUsage usage) {
-  wgpu::BufferDescriptor d{};
-  d.size = align_up(static_cast<uint32_t>(std::max<size_t>(size, 16)), 16);
-  d.usage = usage | wgpu::BufferUsage::CopyDst;
-  const wgpu::Buffer buffer = g.device.CreateBuffer(&d);
-  if (data && size) g.queue.WriteBuffer(buffer, 0, data, align_up(static_cast<uint32_t>(size), 4));
-  return buffer;
-}
-
 wgpu::ShaderModule module(gpu::Context& g, const std::string& source) {
   wgpu::ShaderSourceWGSL wgsl{};
   wgsl.code = wgpu::StringView(source.data(), source.size());
@@ -232,57 +232,6 @@ fn encoded(c: vec4u, format: u32) -> u32 {
 )";
 
 } // namespace
-
-struct Renderer::Surface {
-  uint32_t address, width, height;
-  bool depth;
-  // a color surface's format in memory (the GPU holds it as RGBA8); a depth surface's, register 0x116:
-  // 0 D16, 2 D24, 3 D24S8 (the GPU holds all three as Depth32FloatStencil8)
-  ColorFormat format = ColorFormat::RGBA8;
-  uint32_t depth_format = 3;
-  uint32_t pixel_bytes() const { return depth ? (depth_format == 0 ? 2 : depth_format == 2 ? 3 : 4) : bytes_per_pixel(format); }
-  uint32_t bytes() const { return width * height * pixel_bytes(); }
-  wgpu::Texture texture;
-  bool loaded = false; // holds what memory had, in this command list
-  bool drawn = false;  // drawn into since, to write back
-  // memory as it was when drawing began: the console's GPU writes at once, this one when the range is read; bytes the
-  // game changed meanwhile (the buffer freed and given to other data) are its own, the write-back leaves them
-  std::vector<uint8_t> before;
-  bool pending = false; // told to on_pending
-  const PendingDraw* clearing = nullptr; // in submit: filled, the pass that draws into it next starts so
-  bool storage = false;                  // its texture can be written by a compute pass (gpu_tiled_transfer)
-  wgpu::TextureView view; // to sample it as a texture (render to texture), made at the first such use
-  uint64_t version = 0;    // drawn into: one more (a depth buffer read as a color texture is made again)
-  // a D24S8 depth buffer read as an RGBA8 texture: its words as the console's memory has them, on the GPU
-  wgpu::Texture as_color;
-  wgpu::TextureView as_color_view;
-  uint64_t as_color_version = ~0ull;
-};
-
-struct Renderer::Texture {
-  wgpu::Texture texture;
-  wgpu::TextureView view;
-  uint64_t bytes = 0; // on the GPU
-  uint64_t used = 0;  // the picture it was last drawn in (tick_)
-};
-
-struct Renderer::PendingDraw {
-  wgpu::RenderPipeline pipeline;
-  Surface* color;
-  Surface* depth;
-  bool depth_upload = false; // not a draw: load the depth surface from the arena
-  bool clear = false;        // not a draw: fill color (or depth, stencil_reference) on the GPU
-  double clear_color[4] = {};
-  uint32_t vs_offset, draw_offset, vertex_count;
-  uint32_t first_index = UINT32_MAX; // in the arena's 32-bit words: the vertices' numbers, or none (in order)
-  bool wide = false;                 // 32-bit ones
-  wgpu::TextureView views[3];
-  wgpu::Sampler samplers[3];
-  uint32_t scissor[4];
-  uint32_t stencil_reference;
-  float blend_constant[4];
-  uint32_t upload_offset = 0; // depth upload: where its D24 words start in the arena
-};
 
 Renderer::Renderer(gpu::Context& gpu, Memory& memory, bool cache_surfaces, bool trust_cpu_writes)
     : gpu_(gpu), memory_(memory), cached_(cache_surfaces), trusted_(trust_cpu_writes), processor_(memory) {
@@ -443,6 +392,7 @@ void Renderer::load(Surface& s) {
   deliver(s.address, s.bytes());
   Timed timed{stats_.load};
   s.loaded = true;
+  if (between_) keep_loaded(s);
   const uint32_t bpp = s.pixel_bytes();
   const uint8_t* bytes = memory_.map(s.address, s.width * s.height * bpp);
   const uint32_t n = scale_, sw = s.width * n, sh = s.height * n;
@@ -1336,7 +1286,7 @@ void Renderer::record(const pica::State& state, bool indexed, const std::vector<
   // the buffer holds, the write overflowed and the GPU device was lost)
   if (luts_.size() + 2 * (24 * 256 + 128) > kLutCapacity) {
     if (!pending_.empty()) flush(false);
-    luts_.clear(), luts_known_.clear(), luts_uploaded_ = 0, last_luts_at_ = UINT32_MAX;
+    restart_luts();
   }
   const auto& r = state.regs;
   // the color and depth buffers the draw renders into
@@ -1506,12 +1456,14 @@ void Renderer::record(const pica::State& state, bool indexed, const std::vector<
     }
   }
 
+  d.depth_used = config.depth_test != 0 || config.depth_write || config.stencil;
   d.pipeline = pipeline_for(config, state.vs, du);
   if (!d.pipeline) {
     ++stats_.skipped;
     return;
   }
 
+  if (between_) d.reads = &reads_of(config.program, state.vs);
   // the uniform blocks; one the same as the last draw's is that one again (consecutive draws often share
   // all their constants): less to copy and to send
   {
@@ -1560,34 +1512,8 @@ void Renderer::flush(bool write_back) {
   submit(back);
 }
 
-void Renderer::submit(const std::vector<Surface*>& back) {
-  if (pending_.empty() && back.empty()) return;
-  ++stats_.flushes;
-  auto encode_start = std::chrono::steady_clock::now();
-  // the lookup tables stay on the GPU from one submit to the next: sent again only when some were added
-  const size_t added_luts = luts_.size() - std::min(luts_uploaded_, luts_.size());
-  stats_.submit_bytes += arena_.size() + added_luts * 4 + uniforms_.size();
-  stats_.arena_bytes += arena_.size(), stats_.lut_bytes += added_luts * 4;
-  wgpu::Buffer arena, luts, uniforms;
-  {
-    Timed t{stats_.submit_buffers};
-    arena = make_buffer(gpu_, arena_.data(), arena_.size(), wgpu::BufferUsage::Storage | wgpu::BufferUsage::Index);
-    if (!luts_buffer_) {
-      wgpu::BufferDescriptor bd{};
-      bd.size = kLutCapacity * 4;
-      bd.usage = wgpu::BufferUsage::Storage | wgpu::BufferUsage::CopyDst;
-      luts_buffer_ = gpu_.device.CreateBuffer(&bd);
-      luts_uploaded_ = 0;
-    }
-    if (added_luts)
-      gpu_.queue.WriteBuffer(luts_buffer_, luts_uploaded_ * 4, luts_.data() + luts_uploaded_, added_luts * 4);
-    luts_uploaded_ = luts_.size();
-    luts = luts_buffer_;
-    uniforms = make_buffer(gpu_, uniforms_.data(), uniforms_.size(), wgpu::BufferUsage::Uniform);
-  }
-  const auto draws_start = std::chrono::steady_clock::now();
-  const wgpu::CommandEncoder encoder = gpu_.device.CreateCommandEncoder();
-
+// draws into passes, with the buffers their offsets are in
+void Renderer::encode_draws(const wgpu::CommandEncoder& encoder, const std::vector<PendingDraw>& draws, const DrawBuffers& with) {
   wgpu::RenderPassEncoder pass;
   Surface *pass_color = nullptr, *pass_depth = nullptr;
   bool pass_depth_only = false;
@@ -1647,10 +1573,10 @@ void Renderer::submit(const std::vector<Surface*>& back) {
   wgpu::BindGroup buffers;
   auto make_buffers = [&] {
     wgpu::BindGroupEntry e[4] = {};
-    e[0].binding = 0, e[0].buffer = uniforms, e[0].size = kVsUniformsSize;
-    e[1].binding = 1, e[1].buffer = uniforms, e[1].size = sizeof(draw::DrawUniforms);
-    e[2].binding = 2, e[2].buffer = arena, e[2].size = align_up(static_cast<uint32_t>(std::max<size_t>(arena_.size(), 16)), 16);
-    e[3].binding = 3, e[3].buffer = luts, e[3].size = align_up(static_cast<uint32_t>(std::max<size_t>(luts_.size() * 4, 16)), 16);
+    e[0].binding = 0, e[0].buffer = with.uniforms, e[0].size = kVsUniformsSize;
+    e[1].binding = 1, e[1].buffer = with.uniforms, e[1].size = sizeof(draw::DrawUniforms);
+    e[2].binding = 2, e[2].buffer = with.arena, e[2].size = align_up(static_cast<uint32_t>(std::max<size_t>(with.arena_bytes, 16)), 16);
+    e[3].binding = 3, e[3].buffer = with.luts, e[3].size = align_up(static_cast<uint32_t>(std::max<size_t>(with.lut_bytes, 16)), 16);
     wgpu::BindGroupDescriptor bd{};
     bd.layout = layout_;
     bd.entryCount = 4;
@@ -1660,7 +1586,7 @@ void Renderer::submit(const std::vector<Surface*>& back) {
 
   const PendingDraw* last = nullptr; // the last draw encoded in the current pass
   int index_format = 0;              // the index buffer set in it: none, 16-bit, 32-bit
-  for (const PendingDraw& d : pending_) {
+  for (const PendingDraw& d : draws) {
     if (d.clear) {
       Surface* s = d.color ? d.color : d.depth;
       if (pass && (pass_color == s || pass_depth == s)) end_pass();
@@ -1677,7 +1603,7 @@ void Renderer::submit(const std::vector<Surface*>& back) {
       const uint32_t size[4] = {d.depth->width * scale_, d.depth->height * scale_, 0, 0};
       const wgpu::Buffer size_buffer = make_buffer(gpu_, size, sizeof size, wgpu::BufferUsage::Uniform);
       wgpu::BindGroupEntry e[2] = {};
-      e[0].binding = 0, e[0].buffer = arena, e[0].offset = d.upload_offset,
+      e[0].binding = 0, e[0].buffer = with.arena, e[0].offset = d.upload_offset,
       e[0].size = size_t{d.depth->width * scale_} * d.depth->height * scale_ * 4;
       e[1].binding = 1, e[1].buffer = size_buffer, e[1].size = 16;
       wgpu::BindGroupDescriptor bd{};
@@ -1717,7 +1643,7 @@ void Renderer::submit(const std::vector<Surface*>& back) {
     } else {
       if (index_format != (d.wide ? 2 : 1)) {
         index_format = d.wide ? 2 : 1;
-        pass.SetIndexBuffer(arena, d.wide ? wgpu::IndexFormat::Uint32 : wgpu::IndexFormat::Uint16);
+        pass.SetIndexBuffer(with.arena, d.wide ? wgpu::IndexFormat::Uint32 : wgpu::IndexFormat::Uint16);
       }
       pass.DrawIndexed(d.vertex_count, 1, d.first_index * (d.wide ? 1 : 2));
     }
@@ -1726,6 +1652,43 @@ void Renderer::submit(const std::vector<Surface*>& back) {
   for (Surface* s : clearing)
     if (s->clearing) begin_pass(s->depth ? nullptr : s, s->depth ? s : nullptr);
   end_pass();
+}
+
+// the lookup tables' buffer started over (the kept draws, if any, still read the old one)
+void Renderer::restart_luts() {
+  luts_.clear(), luts_known_.clear(), luts_uploaded_ = 0, last_luts_at_ = UINT32_MAX;
+  if (between_) luts_buffer_ = nullptr;
+}
+
+void Renderer::submit(const std::vector<Surface*>& back) {
+  if (pending_.empty() && back.empty()) return;
+  ++stats_.flushes;
+  auto encode_start = std::chrono::steady_clock::now();
+  // the lookup tables stay on the GPU from one submit to the next: sent again only when some were added
+  const size_t added_luts = luts_.size() - std::min(luts_uploaded_, luts_.size());
+  stats_.submit_bytes += arena_.size() + added_luts * 4 + uniforms_.size();
+  stats_.arena_bytes += arena_.size(), stats_.lut_bytes += added_luts * 4;
+  wgpu::Buffer arena, luts, uniforms;
+  {
+    Timed t{stats_.submit_buffers};
+    arena = make_buffer(gpu_, arena_.data(), arena_.size(), wgpu::BufferUsage::Storage | wgpu::BufferUsage::Index);
+    if (!luts_buffer_) {
+      wgpu::BufferDescriptor bd{};
+      bd.size = kLutCapacity * 4;
+      bd.usage = wgpu::BufferUsage::Storage | wgpu::BufferUsage::CopyDst;
+      luts_buffer_ = gpu_.device.CreateBuffer(&bd);
+      luts_uploaded_ = 0;
+    }
+    if (added_luts)
+      gpu_.queue.WriteBuffer(luts_buffer_, luts_uploaded_ * 4, luts_.data() + luts_uploaded_, added_luts * 4);
+    luts_uploaded_ = luts_.size();
+    luts = luts_buffer_;
+    uniforms = make_buffer(gpu_, uniforms_.data(), uniforms_.size(), wgpu::BufferUsage::Uniform);
+  }
+  const auto draws_start = std::chrono::steady_clock::now();
+  const wgpu::CommandEncoder encoder = gpu_.device.CreateCommandEncoder();
+
+  encode_draws(encoder, pending_, {arena, luts, uniforms, arena_.size(), luts_.size() * 4});
   stats_.submit_draws += std::chrono::duration<double>(std::chrono::steady_clock::now() - draws_start).count();
 
   // what was drawn goes back to memory
@@ -1783,12 +1746,13 @@ void Renderer::submit(const std::vector<Surface*>& back) {
     if (rb.surface->pending && on_pending) rb.surface->pending = false, on_pending(rb.surface->address, rb.surface->bytes(), false);
   }
 
+  if (between_ && !pending_.empty()) keep_draws({arena, luts, uniforms, arena_.size(), luts_.size() * 4});
   pending_.clear();
   arena_.clear();
   // the tables are kept (and their place, last_luts_at_) unless they grew large
   // full: start over (the tables are added again as draws need them)
   if (luts_.size() + 2 * (24 * 256 + 128) > kLutCapacity)
-    luts_.clear(), luts_known_.clear(), luts_uploaded_ = 0, last_luts_at_ = UINT32_MAX;
+    restart_luts();
   uniforms_.clear();
   last_vs_offset_ = last_draw_offset_ = UINT32_MAX;
   arena_known_.clear();
@@ -1820,6 +1784,7 @@ void Renderer::set_scale(uint32_t scale) {
     for (auto& [key, s] : surfaces_)
       if (s->pending && on_pending) s->pending = false, on_pending(s->address, s->bytes(), false);
     surfaces_.clear(), pictures_.clear();
+    if (between_) keep_frames(false), keep_frames(true);
     texture_groups_.clear(), known_.clear(), previous_.clear(), textures_.clear(); // render to texture: views of them
   }
   scale_ = scale;
@@ -1863,6 +1828,7 @@ void Renderer::state_replaced() {
     if (on_pending) on_pending(d.address, d.size, false);
   }
   deliveries_.clear(), pictures_.clear(), known_.clear(), previous_.clear();
+  if (between_) keep_frames(false), keep_frames(true);
   for (auto& [key, s] : surfaces_) {
     s->loaded = s->drawn = false;
     s->before.clear();
@@ -2129,10 +2095,55 @@ struct P { w: u32, h: u32, sx: u32, sy: u32 };
   const wgpu::CommandBuffer commands = encoder.Finish();
   gpu_.queue.Submit(1, &commands);
   ++stats_.gpu_tiled_transfers;
+  if (between_) keep_loaded(out);
   // the whole output is the GPU's now: memory gets it when read
   if (!out.drawn) remember(out);
   out.loaded = out.drawn = true;
   return true;
+}
+
+// the linear picture a display transfer makes of a surface
+wgpu::Buffer Renderer::transferred(const wgpu::CommandEncoder& encoder, const wgpu::Texture& from, const Shown& p) {
+  wgpu::BufferDescriptor bd{};
+  bd.size = uint64_t{p.words} * 4;
+  bd.usage = wgpu::BufferUsage::Storage | wgpu::BufferUsage::CopySrc;
+  const wgpu::Buffer out = gpu_.device.CreateBuffer(&bd);
+  const wgpu::Buffer uniform = make_buffer(gpu_, &p, sizeof p, wgpu::BufferUsage::Uniform);
+  const wgpu::TextureView view = from.CreateView();
+  wgpu::BindGroupEntry e[3] = {};
+  e[0].binding = 0, e[0].textureView = view;
+  e[1].binding = 1, e[1].buffer = out, e[1].size = bd.size;
+  e[2].binding = 2, e[2].buffer = uniform, e[2].size = sizeof p;
+  wgpu::BindGroupDescriptor group{};
+  group.layout = transfer_pipeline_.GetBindGroupLayout(0);
+  group.entryCount = 3;
+  group.entries = e;
+  const wgpu::ComputePassEncoder pass = encoder.BeginComputePass();
+  pass.SetPipeline(transfer_pipeline_);
+  pass.SetBindGroup(0, gpu_.device.CreateBindGroup(&group));
+  const uint32_t groups = (p.words + 63) / 64;
+  pass.DispatchWorkgroups(std::min(groups, 65535u), (groups + 65534) / 65535);
+  pass.End();
+  return out;
+}
+
+// what the window shows above the console's resolution: the pixels transferred, at the scale (its filter averages a
+// downscale)
+wgpu::TextureView Renderer::transferred_scaled(const wgpu::Texture& source, const Shown& p) {
+  wgpu::TextureDescriptor td{};
+  td.size = {p.width * ((p.how >> 12 & 1) + 1) * scale_, p.height * ((p.how >> 13 & 1) + 1) * scale_, 1};
+  td.format = wgpu::TextureFormat::RGBA8Unorm;
+  td.usage = wgpu::TextureUsage::TextureBinding | wgpu::TextureUsage::CopyDst;
+  const wgpu::Texture copy = gpu_.device.CreateTexture(&td);
+  wgpu::TexelCopyTextureInfo from{}, to{};
+  from.texture = source;
+  from.origin = {0, (p.how >> 16 & 1023) * scale_, 0};
+  to.texture = copy;
+  const wgpu::CommandEncoder copier = gpu_.device.CreateCommandEncoder();
+  copier.CopyTextureToTexture(&from, &to, &td.size);
+  const wgpu::CommandBuffer copied = copier.Finish();
+  gpu_.queue.Submit(1, &copied);
+  return copy.CreateView();
 }
 
 bool Renderer::gpu_transfer(uint32_t input, uint32_t output, uint32_t input_dimensions,
@@ -2193,63 +2204,29 @@ bool Renderer::gpu_transfer(uint32_t input, uint32_t output, uint32_t input_dime
   forget_textures(output, output_bytes);
 
   submit({}); // the draws into the surface first
-  wgpu::BufferDescriptor bd{};
-  bd.size = uint64_t{words} * 4;
-  bd.usage = wgpu::BufferUsage::Storage | wgpu::BufferUsage::CopySrc;
-  const wgpu::Buffer out = gpu_.device.CreateBuffer(&bd);
-  const uint32_t parameters[4] = {copy_width, copy_height,
-                                  static_cast<uint32_t>(format) | (flip ? 1u : 0u) << 8 |
-                                      static_cast<uint32_t>(input_format) << 9 | (sx - 1) << 12 | (sy - 1) << 13 |
-                                      first << 16 | scale_ << 26,
-                                  words};
-  const wgpu::Buffer uniform = make_buffer(gpu_, parameters, sizeof parameters, wgpu::BufferUsage::Uniform);
-  const wgpu::TextureView view = s.texture.CreateView();
-  wgpu::BindGroupEntry e[3] = {};
-  e[0].binding = 0, e[0].textureView = view;
-  e[1].binding = 1, e[1].buffer = out, e[1].size = bd.size;
-  e[2].binding = 2, e[2].buffer = uniform, e[2].size = sizeof parameters;
-  wgpu::BindGroupDescriptor group{};
-  group.layout = transfer_pipeline_.GetBindGroupLayout(0);
-  group.entryCount = 3;
-  group.entries = e;
   const wgpu::CommandEncoder encoder = gpu_.device.CreateCommandEncoder();
-  const wgpu::ComputePassEncoder pass = encoder.BeginComputePass();
-  pass.SetPipeline(transfer_pipeline_);
-  pass.SetBindGroup(0, gpu_.device.CreateBindGroup(&group));
-  const uint32_t groups = (words + 63) / 64;
-  pass.DispatchWorkgroups(std::min(groups, 65535u), (groups + 65534) / 65535);
-  pass.End();
+  const Shown shown{copy_width, copy_height,
+                    static_cast<uint32_t>(format) | (flip ? 1u : 0u) << 8 | static_cast<uint32_t>(input_format) << 9 |
+                        (sx - 1) << 12 | (sy - 1) << 13 | first << 16 | scale_ << 26,
+                    words};
+  const wgpu::Buffer out = transferred(encoder, s.texture, shown);
   // copied where the CPU can read it only when something reads it; at once where the picture before was read
   const bool wanted = pictures_read_.count(output) != 0;
   wgpu::Buffer back;
-  if (wanted) back = read_back_buffer(encoder, out, bd.size);
+  if (wanted) back = read_back_buffer(encoder, out, uint64_t{words} * 4);
   const wgpu::CommandBuffer commands = encoder.Finish();
   gpu_.queue.Submit(1, &commands);
   ++stats_.gpu_transfers;
 
   // write_back(output) delivered what overlapped: deliveries never overlap
   wgpu::TextureView scaled;
-  if (scale_ > 1) { // what the window shows: the pixels transferred, at the scale (its filter averages a downscale)
-    wgpu::TextureDescriptor td{};
-    td.size = {copy_width * sx * scale_, copy_height * sy * scale_, 1};
-    td.format = wgpu::TextureFormat::RGBA8Unorm;
-    td.usage = wgpu::TextureUsage::TextureBinding | wgpu::TextureUsage::CopyDst;
-    const wgpu::Texture copy = gpu_.device.CreateTexture(&td);
-    wgpu::TexelCopyTextureInfo from{}, to{};
-    from.texture = s.texture;
-    from.origin = {0, first * scale_, 0};
-    to.texture = copy;
-    const wgpu::CommandEncoder copier = gpu_.device.CreateCommandEncoder();
-    copier.CopyTextureToTexture(&from, &to, &td.size);
-    const wgpu::CommandBuffer copied = copier.Finish();
-    gpu_.queue.Submit(1, &copied);
-    scaled = copy.CreateView();
-  }
+  if (scale_ > 1) scaled = transferred_scaled(s.texture, shown);
   pictures_.push_back({output, bytes, out, scaled, flip});
+  if (between_ && copy_width == 240 && copy_height == 400) keep_frame(output, bytes, s, shown); // the top screen's
   std::vector<uint8_t> before;
   if (const uint8_t* now = memory_.map(output, bytes)) before.assign(now, now + bytes);
   Delivery delivery{output, bytes, out, back, {}, std::move(before)};
-  if (back) delivery.mapped = start_reading(back, bd.size);
+  if (back) delivery.mapped = start_reading(back, uint64_t{words} * 4);
   deliveries_.push_back(std::move(delivery));
   if (on_pending && !kept) on_pending(output, bytes, true);
   // shortcut: a host that never reads its pictures back keeps up to 16 on the way
@@ -2258,6 +2235,7 @@ bool Renderer::gpu_transfer(uint32_t input, uint32_t output, uint32_t input_dime
 }
 
 wgpu::TextureView Renderer::picture_view(uint32_t address, bool& flip) const {
+  if (stand_in_.address == address && stand_in_.view) return flip = stand_in_.flip, stand_in_.view;
   for (const Picture& p : pictures_)
     if (p.address == address && p.view) {
       flip = p.flip;
@@ -2267,6 +2245,7 @@ wgpu::TextureView Renderer::picture_view(uint32_t address, bool& flip) const {
 }
 
 wgpu::Buffer Renderer::picture(uint32_t address, uint32_t size) const {
+  if (stand_in_.address == address && size <= stand_in_.size) return stand_in_.buffer;
   for (const Picture& p : pictures_)
     if (p.address == address && size <= p.size) return p.buffer;
   return nullptr;

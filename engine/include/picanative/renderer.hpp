@@ -73,6 +73,14 @@ public:
   // it came from had it (flipped when the transfer flipped), or null
   wgpu::TextureView picture_view(uint32_t address, bool& flip) const;
 
+  // Pictures between the game's (between.cpp). While frames are kept, stand_in makes the top screen's picture at
+  // `part` of the way from the frame before to the one shown from this address, and picture and picture_view give
+  // that one until stand_down; false when it cannot be made: the game's own is shown
+  void keep_frames(bool on);
+  bool stand_in(uint32_t address, float part);
+  void stand_down() { stand_in_ = {}; }
+  uint64_t frame_at(uint32_t address) const; // the number of the last frame kept that went there, 0: none
+
   // draws at this many times the console's resolution (1, the default:
   // exactly the console's pixels).
   // Memory always gets the console's pixels (one sample per block).
@@ -108,6 +116,7 @@ public:
     uint64_t gpu_tiled_transfers = 0;
     uint64_t textures_from_depth = 0; // depth buffers read as color textures, converted on the GPU // tiled to tiled transfers done on the GPU, into a color buffer
     uint64_t textures_from_buffers = 0, rtt_seen[5] = {}; // render to texture, read from the GPU (seen: by format) // made again at the start from the game's earlier runs
+    uint64_t frames_kept = 0, frames_whole = 0, between = 0; // between.cpp: seen, those that can be drawn again, pictures made
     uint64_t stores_merged = 0; // write-backs over bytes the game had changed since (kept)
   };
   const Stats& stats() const { return stats_; }
@@ -143,6 +152,12 @@ private:
   void flush(bool write_back);
   // runs the pending work, and writes back the surfaces listed
   void submit(const std::vector<Surface*>& back);
+  // the buffers the offsets of some draws are in
+  struct DrawBuffers {
+    wgpu::Buffer arena, luts, uniforms;
+    size_t arena_bytes, lut_bytes;
+  };
+  void encode_draws(const wgpu::CommandEncoder& encoder, const std::vector<PendingDraw>& draws, const DrawBuffers& with);
   // what the GPU drew over a range goes to memory; with forget, the surfaces
   // over it also stop holding it (memory is about to change there)
   void write_back(uint32_t address, uint32_t size, bool forget);
@@ -153,6 +168,12 @@ private:
   wgpu::ComputePipeline tiled_pipeline_;
   wgpu::ComputePipeline depth_color_pipeline_;
   wgpu::TextureView depth_as_color(Surface& s);
+  // a display transfer's shader's parameters (kTransferWgsl): the picture's size, its formats and flips, its words
+  struct Shown {
+    uint32_t width, height, how, words;
+  };
+  wgpu::Buffer transferred(const wgpu::CommandEncoder& encoder, const wgpu::Texture& from, const Shown& shown);
+  wgpu::TextureView transferred_scaled(const wgpu::Texture& from, const Shown& shown);
   // output_bytes: what it writes there, in all
   bool gpu_transfer(uint32_t input, uint32_t output, uint32_t input_dimensions, uint32_t output_dimensions,
                     uint32_t flags, uint32_t output_bytes);
@@ -236,6 +257,17 @@ private:
     bool flip = false;
   };
   std::vector<Picture> pictures_;
+  // between.cpp
+  struct Between;
+  std::unique_ptr<Between> between_; // null: no frames kept
+  Picture stand_in_{};
+  void keep_draws(const DrawBuffers& buffers); // the pending ones, as they are sent
+  void keep_loaded(Surface& s);                // filled from memory
+  void keep_frame(uint32_t address, uint32_t bytes, Surface& from, const Shown& shown); // the top screen's transfer
+  void restart_luts();
+  using Reads = std::array<uint8_t, 96>;
+  std::unordered_map<uint64_t, Reads> reads_; // by program
+  const Reads& reads_of(uint64_t program, const pica::ShaderUnit& unit);
   std::unordered_map<uint32_t, wgpu::Sampler> samplers_;
   std::unordered_map<std::string, wgpu::RenderPipeline> pipelines_;
   std::unordered_map<std::string, wgpu::ShaderModule> modules_;

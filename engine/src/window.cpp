@@ -249,6 +249,15 @@ struct pn_window {
   wgpu::RenderPipeline layer_pipeline, overlay_pipeline;
 
   int interp_fps = 0, interp_mode = 0;
+  double given_time = 0;                      // what the host said last (pn_window_picture_time)
+  uint64_t picture = 0;                       // which of the game's frames is shown (Renderer::frame_at)
+  double picture_time = 0, picture_lasts = 0; // the game's last picture, and how long after the one before
+  int ticks = 0;                              // pictures shown since it
+  float part = -1;                            // the one shown last: between two of the game's, or its own (negative)
+  // pictures between the game's give way to the game: none for a time where the GPU or this thread cannot keep up
+  wgpu::Future sent{};                        // the GPU's work up to the last picture shown
+  int extra = 0, rests = 0, late = 0, good = 0; // times it stopped; turns missed or before that work was done, less the others; in time since
+  double rest = 2, resting_until = 0, asked_time = 0, shown_time = 0, own_time = -1; // own_time: the game's picture last shown as it is
   bool layout_chosen = false;
   // PN_LAYOUT_CUSTOM's, {x, y, width, height} in the console's pixels
   float custom_top[4] = {0, 0, 400, 240}, custom_bottom[4] = {40, 240, 320, 240};
@@ -641,6 +650,21 @@ void draw_overlay(pn_window* w, const wgpu::RenderPassEncoder& pass) {
   pass.Draw(4, n);
 }
 
+// where the next picture is between the game's last two, or negative for the game's own. The game's last picture is
+// reached as its successor is due: `count` pictures for each of its own, evenly apart
+float between(pn_window* w) {
+  if (w->interp_fps <= 0) return -1;
+  const double lasts = w->picture_lasts;
+  if (lasts <= 0 || lasts > 0.15) return -1; // a stop, a loading
+  const int count = std::clamp(static_cast<int>(std::lround(lasts * pn_window_present_hz(w))), 1, 8);
+  const int tick = std::min(++w->ticks, count);
+  if (w->own_time == w->picture_time) return -1; // the game's own was shown already: not back before it
+  float part = static_cast<float>(tick) / static_cast<float>(count);
+  if (w->interp_mode == 1) part += 0.5f * static_cast<float>(count - 1) / static_cast<float>(count);
+  if (w->interp_mode == 2) part += static_cast<float>(count - 1) / static_cast<float>(count);
+  return std::fabs(part - 1.0f) < 0.01f ? -1 : part;
+}
+
 // a picture made earlier into the window
 void show(pn_window* w, const wgpu::Texture& texture) {
   wgpu::SurfaceTexture frame;
@@ -670,10 +694,47 @@ extern "C" {
 
 void pn_window_present(pn_window* w, const pn_screen screens[2]) {
   Hold hold(w->engine->lock);
+  gpu::Context& g = w->engine->gpu;
+  const auto clock = [] { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); };
+  const double now = clock();
+  if (const uint64_t picture = w->engine->renderer->frame_at(screens[0].address); picture != w->picture) {
+    w->picture = picture, w->ticks = 0;
+    w->picture_lasts = w->given_time - w->picture_time, w->picture_time = w->given_time;
+  }
+  const bool rests = w->interp_fps > 0 && now < w->resting_until;
+  // the same picture again, for the controls drawn over it only: half as often while the GPU has too much to do
+  if (rests && w->picture && w->own_time == w->picture_time && !w->shot_asked && now - w->shown_time < 0.03) return;
+  bool late = false;
+  if (w->interp_fps > 0 && !rests && w->sent.id && w->extra > 0) // one of the last two was not the game's
+    late = now - w->asked_time > 1.6 / pn_window_present_hz(w) || g.instance.WaitAny(w->sent, 0) != wgpu::WaitStatus::Success;
+  w->asked_time = now;
   wgpu::SurfaceTexture frame;
   if (!acquire(w, frame)) return;
+  w->part = rests ? -1 : between(w);
+  Renderer& renderer = *w->engine->renderer;
+  if (w->part >= 0 && (w->stereo == 0 || !screens[0].right || screens[0].right == screens[0].address)) {
+    const double from = clock();
+    if (!renderer.stand_in(screens[0].address, w->part)) w->part = -1;
+    if (clock() - from > 0.5 / pn_window_present_hz(w)) late = true; // the game waits for this thread meanwhile
+  }
+  w->extra = w->part >= 0 ? 2 : std::max(w->extra - 1, 0);
+  if (w->part < 0) w->own_time = w->picture_time;
   compose(w, screens, &frame.texture, true);
+  renderer.stand_down();
   w->surface.Present();
+  if (w->interp_fps > 0) {
+    w->shown_time = clock();
+    w->sent = g.queue.OnSubmittedWorkDone(wgpu::CallbackMode::WaitAnyOnly, [](wgpu::QueueWorkDoneStatus, wgpu::StringView) {});
+    // more late than not
+    w->late = std::max(w->late + (late ? 1 : -1), 0), w->good = late ? 0 : w->good + 1;
+    if (w->good >= 600) w->rest = 2;
+    if (!rests && w->late >= 6) {
+      w->resting_until = w->shown_time + w->rest, w->rest = std::min(w->rest * 2, 64.0);
+      w->late = w->good = 0, w->sent = {};
+      if (++w->rests <= 3)
+        std::fprintf(stderr, "[picanative] no time for pictures between the game's: none for %.0f s\n", w->resting_until - w->shown_time);
+    }
+  }
   // F12: what the window shows, at its size, into PN_SCREENSHOT_DIR (or Pictures/ctrnative), a BMP by the time
   if (w->shot_asked) {
     w->shot_asked = false;
@@ -924,7 +985,12 @@ int pn_window_shot(pn_window* w, const pn_screen screens[2], const char* path) {
   td.format = w->format;
   td.usage = wgpu::TextureUsage::RenderAttachment | wgpu::TextureUsage::CopySrc;
   const wgpu::Texture picture = g.device.CreateTexture(&td);
+  // PN_BETWEEN=0..1: the picture at that part of the way, for tests
+  static const char* at = std::getenv("PN_BETWEEN");
+  const float part = at ? static_cast<float>(std::atof(at)) : w->part;
+  if (part >= 0) w->engine->renderer->stand_in(screens[0].address, part);
   compose(w, screens, &picture);
+  w->engine->renderer->stand_down();
   const uint32_t row = (td.size.width * 4 + 255) & ~255u;
   wgpu::BufferDescriptor bd{};
   bd.size = uint64_t{row} * td.size.height;
@@ -1158,13 +1224,23 @@ double pn_window_display_hz(pn_window* w) {
   return mode ? mode->refresh_rate : 0.0;
 }
 
-// shortcut: no pictures between the game's yet: pn_window_present_hz says so (0) and the host shows the game's own
-void pn_window_set_interp_fps(pn_window* w, int fps) { w->interp_fps = fps; }
-double pn_window_present_hz(pn_window*) { return 0.0; }
+void pn_window_set_interp_fps(pn_window* w, int fps) {
+  Hold hold(w->engine->lock);
+  w->interp_fps = std::max(fps, 0), w->ticks = 0;
+  w->engine->renderer->keep_frames(w->interp_fps > 0);
+}
+// no more than the display shows, where that is known
+double pn_window_present_hz(pn_window* w) {
+  const double most = pn_display_refresh_hz();
+  return w->interp_fps <= 0 ? 0.0 : most > 0.0 ? std::min(most, static_cast<double>(w->interp_fps)) : w->interp_fps;
+}
 void pn_window_set_interp_mode(pn_window* w, int mode) { w->interp_mode = std::clamp(mode, 0, 2); }
 int pn_window_interp_mode(pn_window* w) { return w->interp_mode; }
-void pn_window_picture_time(pn_window*, double) {}
-void pn_window_present_time(pn_window*, double) {}
+void pn_window_picture_time(pn_window* w, double seconds) {
+  Hold hold(w->engine->lock);
+  w->given_time = seconds; // the host's may be each refresh's: pn_window_present tells the pictures apart
+}
+void pn_window_present_time(pn_window*, double) {} // shortcut: pictures are counted since the game's last, not timed
 
 void pn_window_pad_learn(pn_window* w, int button) { if (w->pads) w->pads->learn(button); }
 int pn_window_pad_learned(pn_window* w) { return w->pads ? w->pads->learned() : -1; }
