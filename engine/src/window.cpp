@@ -702,8 +702,8 @@ void pn_window_present(pn_window* w, const pn_screen screens[2]) {
     w->picture_lasts = w->given_time - w->picture_time, w->picture_time = w->given_time;
   }
   const bool rests = w->interp_fps > 0 && now < w->resting_until;
-  // the same picture again, for the controls drawn over it only: half as often while the GPU has too much to do
-  if (rests && w->picture && w->own_time == w->picture_time && !w->shot_asked && now - w->shown_time < 0.03) return;
+  // the same picture again, or none yet, for what is drawn over it only: 30 times a second at most
+  if (w->interp_fps > 0 && (w->picture || !screens[0].address) && w->own_time == w->picture_time && !w->shot_asked && now - w->shown_time < 0.03) return;
   bool late = false;
   if (w->interp_fps > 0 && !rests && w->sent.id && w->extra > 0) // one of the last two was not the game's
     late = now - w->asked_time > 1.6 / pn_window_present_hz(w) || g.instance.WaitAny(w->sent, 0) != wgpu::WaitStatus::Success;
