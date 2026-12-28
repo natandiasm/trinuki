@@ -1013,19 +1013,33 @@ wgpu::RenderPipelineDescriptor* Renderer::describe(const Recipe& r, Described& d
   return &d.pd;
 }
 
-// A driver may crash on a shader it cannot compile (Adreno ones on some lighting). Each pipeline the general one can
-// stand in for has an empty file in the cache's folder while it compiles: one left there by a run that ended in the
-// middle is not compiled again on this device, and its draws are the general one's. Empty: not such a pipeline
-std::filesystem::path Renderer::making_file(const Recipe& recipe) const {
-  // the end of its key: the procedural texture (5 words), then whether it is a general one (Config::key)
+// Nothing can stand in for it: a general one itself, or one with the procedural texture (Config::key ends with that
+// texture's 5 words, then whether it is a general one)
+bool Renderer::alone(const Recipe& recipe) {
   uint32_t end[6] = {};
-  if (!async_ || recipe.id.size() < sizeof end) return {};
+  if (recipe.id.size() < sizeof end) return false;
   std::memcpy(end, recipe.id.data() + recipe.id.size() - sizeof end, sizeof end);
-  if (end[0] || end[5]) return {};
+  return end[0] || end[5];
+}
+
+// A driver may crash on a shader it cannot compile (Adreno ones on some lighting), or take all the memory. Each
+// pipeline has an empty file in the cache's folder while it compiles: one left there by a run that ended in the middle
+// is not compiled again on this device while its shaders stay the same, and its draws are the general one's, or none
+std::filesystem::path Renderer::making_file(const Recipe& recipe) const {
+  if (!async_) return {};
+  const std::string all = recipe.id + recipe.vertex + recipe.fragment;
   char name[32];
   std::snprintf(name, sizeof name, "making-%016llx",
-                static_cast<unsigned long long>(fnv(reinterpret_cast<const uint8_t*>(recipe.id.data()), recipe.id.size())));
+                static_cast<unsigned long long>(fnv(reinterpret_cast<const uint8_t*>(all.data()), all.size())));
   return gpu::cache_dir() / name;
+}
+
+// the run ends as it should: what still compiles is not to blame for it
+void Renderer::ending() {
+  ended_ = true;
+  std::error_code ignored;
+  for (const auto& making : making_) std::filesystem::remove(making, ignored);
+  making_.clear();
 }
 
 void Renderer::set_async_pipelines(bool on) {
@@ -1036,7 +1050,7 @@ void Renderer::set_async_pipelines(bool on) {
   for (const auto& entry : std::filesystem::directory_iterator(gpu::cache_dir(), error))
     if (const std::string name = entry.path().filename().string(); name.starts_with("making-")) refused_.insert(name);
   if (!refused_.empty())
-    std::fprintf(stderr, "[picanative] %zu pipelines that an earlier run did not finish compiling are left to the general one\n", refused_.size());
+    std::fprintf(stderr, "[picanative] %zu pipelines that an earlier run did not finish compiling are not tried again\n", refused_.size());
 }
 
 // on Dawn's threads; the draws that need it wait for it (pipeline())
@@ -1046,10 +1060,10 @@ void Renderer::start_pipeline(const Recipe& recipe) {
   if (!making.empty()) {
     if (refused_.count(making.filename().string())) {
       compiling_.erase(recipe.id);
-      pipelines_[recipe.id] = nullptr; // the general one does its draws
+      pipelines_[recipe.id] = nullptr;
       return;
     }
-    std::ofstream{making};
+    if (!ended_) std::ofstream{making}, making_.insert(making);
   }
   Described d;
   wgpu::RenderPipelineDescriptor* pd = describe(recipe, d);
@@ -1060,7 +1074,7 @@ void Renderer::start_pipeline(const Recipe& recipe) {
       [this, id, source, making](wgpu::CreatePipelineAsyncStatus status, wgpu::RenderPipeline ready, wgpu::StringView message) {
         compiling_.erase(id);
         std::error_code ignored;
-        if (!making.empty()) std::filesystem::remove(making, ignored);
+        if (making_.erase(making)) std::filesystem::remove(making, ignored);
         if (status != wgpu::CreatePipelineAsyncStatus::Success) {
           ++stats_.shader_errors;
           if (errors.size() < 3) errors.push_back(std::string(std::string_view(message)) + "\n--- WGSL ---\n" + source);
@@ -1073,7 +1087,15 @@ void Renderer::pump_pipelines() {
   for (auto it = warming_.begin(); it != warming_.end();)
     if (gpu_.instance.WaitAny(it->second, 0) == wgpu::WaitStatus::Success) it = warming_.erase(it);
     else ++it;
+  // one that nothing can stand in for compiles with no other beside it, so that a crash is laid to the right one; a
+  // slow one holds the others back for a time only
+  const auto now = std::chrono::steady_clock::now();
   while (!queued_.empty() && warming_.size() < kPipelineThreads) {
+    if (async_ && !warming_.empty()) {
+      if (warming_.count(alone_) && now - alone_since_ < std::chrono::seconds(5)) break;
+      if (alone(queued_.front())) break;
+    }
+    if (alone(queued_.front())) alone_ = queued_.front().id, alone_since_ = now;
     const Recipe next = std::move(queued_.front());
     queued_.pop_front();
     start_pipeline(next);
@@ -1163,12 +1185,12 @@ wgpu::RenderPipeline Renderer::pipeline_for(const draw::Config& c, const pica::S
   static const bool only = set("PN_GENERIC_ONLY"), never = set("PN_NO_GENERIC");
   if (never || !c.can_be_general() || (!only && !async_)) return pipeline(c, vs, 20);
   const draw::Config g = c.as_general();
+  const auto id = [](const draw::Config& config) {
+    const std::vector<uint32_t> key = config.key();
+    return std::string(reinterpret_cast<const char*>(key.data()), key.size() * 4);
+  };
   if (!only) {
     // the general one asked for first: it serves many draws
-    const auto id = [](const draw::Config& config) {
-      const std::vector<uint32_t> key = config.key();
-      return std::string(reinterpret_cast<const char*>(key.data()), key.size() * 4);
-    };
     const std::string own_id = id(c);
     const auto found = pipelines_.find(own_id);
     if (found != pipelines_.end() && found->second) return found->second;
@@ -1178,15 +1200,20 @@ wgpu::RenderPipeline Renderer::pipeline_for(const draw::Config& c, const pica::S
       if (!pipelines_.count(general_id)) pipeline(g, vs, 0);
       if (const wgpu::RenderPipeline own = pipeline(c, vs, 0)) return own;
       // whichever comes first: a short halt the first time rather than an object missing
-      const bool general = pipelines_.count(general_id) != 0;
+      const auto made = pipelines_.find(general_id);
+      const bool general = made != pipelines_.end() && made->second;
       if (!general || !started) wait_pipeline(own_id, (general ? 5 : 50) * 1'000'000, general ? nullptr : &general_id);
       if (const auto own = pipelines_.find(own_id); own != pipelines_.end() && own->second) return own->second;
     }
   }
   draw::fill_general(c, uniforms);
-  const wgpu::RenderPipeline general = pipeline(g, vs, only ? 50 : 0);
-  if (general) ++stats_.general;
-  return general;
+  if (const wgpu::RenderPipeline general = pipeline(g, vs, only ? 50 : 0)) {
+    ++stats_.general;
+    return general;
+  }
+  // the general one failed, or ended an earlier run: the draw's own, whatever comes of it
+  const auto made = pipelines_.find(id(g));
+  return made != pipelines_.end() ? pipeline(c, vs, 0) : nullptr;
 }
 
 // milliseconds: how long to wait for one that is compiling

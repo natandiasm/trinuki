@@ -80,6 +80,7 @@ void pn_run_program(pn_engine* e, const uint32_t* words, uint32_t count) {
 }
 void pn_print_register_stats(pn_engine* e) {
   Hold hold(e->lock);
+  e->renderer->ending(); // the host's last call at a normal end: it leaves without pn_destroy
   e->renderer->processor().print_register_stats();
   const auto& s = e->renderer->stats();
   if (std::getenv("PN_REG_STATS"))

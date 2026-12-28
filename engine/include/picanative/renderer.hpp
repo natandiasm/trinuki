@@ -6,6 +6,7 @@
 #include "picanative/pica.hpp"
 #include "picanative/shadergen.hpp"
 
+#include <chrono>
 #include <algorithm>
 #include <array>
 #include <cstdint>
@@ -115,6 +116,8 @@ public:
   // ready yet are skipped (for a game: no stall; tools comparing pictures
   // keep the default, compiling as it goes).
   void set_async_pipelines(bool on);
+  // the run ends: pipelines still compiling are not taken for ones that ended it
+  void ending();
 
   // Vertex programs translated ahead of time (shadergen::save_translations):
   // those are not translated again; any other the game runs is, and logged.
@@ -197,6 +200,11 @@ private:
   bool wait_pipeline(const std::string& id, uint64_t nanoseconds, const std::string* other = nullptr); // whether it (or the other) is there
   std::filesystem::path making_file(const Recipe& recipe) const;
   std::set<std::string> refused_;
+  static bool alone(const Recipe& recipe);
+  std::set<std::filesystem::path> making_; // the files of those compiling now
+  std::string alone_;                       // the last that compiled with no other beside it, and since when
+  std::chrono::steady_clock::time_point alone_since_{};
+  bool ended_ = false;
   void pump_pipelines(); // finished ones taken in, queued ones started
   std::string recipes_path_;
   std::set<std::string> recipes_known_;

@@ -643,88 +643,70 @@ var<private> s_secondary: vec4f;
 var<private> s_t0: vec4f;
 var<private> s_t1: vec4f;
 var<private> s_t2: vec4f;
-var<private> s_buffer: vec4f;
 var<private> s_prev: vec4f;
-fn source(id: u32, stage: u32) -> vec4f {
-  switch id & 15u {
-    case 0u: { return s_color; }
-    case 1u: { return s_primary; }
-    case 2u: { return s_secondary; }
-    case 3u, 6u: { return s_t0; }
-    case 4u: { return s_t1; }
-    case 5u: { return s_t2; }
-    case 13u: { return s_buffer; }
-    case 14u: { return dr.tev_constant[stage]; }
-    default: { return s_prev; }
-  }
+// The combiners without a branch for each choice: a compiler puts every call in place, and SwiftShader's took gigabytes
+// over the switches. A stage's sources by their number (7 to 12: none, as the stage before's)
+var<private> s_sources: array<vec4f, 16>;
+fn source(id: u32) -> vec4f {
+  let i = id & 15u;
+  return s_sources[select(i, 15u, i > 6u && i < 13u)];
 }
+// 0 the color, 2 its alpha, 4 red, 8 green, 12 blue, each less one (from 1) when odd
 fn color_operand(s: vec4f, operand: u32) -> vec3f {
-  var v = s.rgb;
-  switch operand & 14u {
-    case 2u: { v = s.aaa; }
-    case 4u: { v = s.rrr; }
-    case 8u: { v = s.ggg; }
-    case 12u: { v = s.bbb; }
-    default: { if (operand > 1u) { return s.rgb; } }
-  }
-  if ((operand & 1u) != 0u) { return vec3f(1.0) - v; }
-  return v;
+  let one = vec4u(3u, 0u, 1u, 2u)[operand >> 2u];
+  let v = select(s.rgb, vec3f(s[one]), operand > 1u);
+  return select(v, vec3f(1.0) - v, (operand & 1u) != 0u);
 }
+// 0 the alpha, 2 red, 4 green, 6 blue, the same
 fn alpha_operand(s: vec4f, operand: u32) -> f32 {
-  var v = s.a;
-  switch operand & 6u {
-    case 2u: { v = s.r; }
-    case 4u: { v = s.g; }
-    case 6u: { v = s.b; }
-    default: {}
-  }
-  if ((operand & 1u) != 0u) { return 1.0 - v; }
-  return v;
+  let v = s[((operand >> 1u) + 3u) & 3u];
+  return select(v, 1.0 - v, (operand & 1u) != 0u);
 }
-fn combine(op: u32, a: vec3f, b: vec3f, c: vec3f) -> vec3f {
-  let one = vec3f(1.0);
-  switch op {
-    case 1u: { return a * b; }
-    case 2u: { return min(a + b, one); }
-    case 3u: { return clamp(a + b - one * 0.5, vec3f(0.0), one); }
-    case 4u: { return a * c + b * (one - c); }
-    case 5u: { return max(a - b, vec3f(0.0)); }
-    case 8u: { return min(a * b + c, one); }
-    case 9u: { return min(a + b, one) * c; }
-    default: { return a; }
-  }
+// color and alpha at once, each by its own operation
+fn combine(op: vec4u, a: vec4f, b: vec4f, c: vec4f) -> vec4f {
+  let one = vec4f(1.0);
+  let sum = a + b;
+  var r = select(a, a * b, op == vec4u(1u));
+  r = select(r, min(sum, one), op == vec4u(2u));
+  r = select(r, clamp(sum - one * 0.5, vec4f(0.0), one), op == vec4u(3u));
+  r = select(r, a * c + b * (one - c), op == vec4u(4u));
+  r = select(r, max(a - b, vec4f(0.0)), op == vec4u(5u));
+  r = select(r, min(a * b + c, one), op == vec4u(8u));
+  return select(r, min(sum, one) * c, op == vec4u(9u));
 }
 fn scale_of(raw: u32) -> f32 { return select(select(1.0, 4.0, (raw & 3u) == 2u), 2.0, (raw & 3u) == 1u); }
+fn operand_of(g: vec4u, i: u32) -> vec4f {
+  return vec4f(color_operand(source(g.x >> (i * 4u)), (g.y >> (i * 4u)) & 15u),
+               alpha_operand(source(g.x >> (16u + i * 4u)), (g.y >> (12u + i * 4u)) & 7u));
+}
 fn combiners(color: vec4f) {
   s_prev = color;
-  s_buffer = vec4f(0.0);
+  s_sources[0] = s_color;
+  s_sources[1] = s_primary;
+  s_sources[2] = s_secondary;
+  s_sources[3] = s_t0;
+  s_sources[4] = s_t1;
+  s_sources[5] = s_t2;
+  s_sources[6] = s_t0;
+  s_sources[13] = vec4f(0.0);
   var next_buffer = dr.buffer_color;
   let updates = dr.general.y;
   for (var stage = 0u; stage < 6u; stage++) {
     let g = dr.general_tev[stage];
     if ((g.w & 0x80000000u) == 0u) {
+      s_sources[14] = dr.tev_constant[stage];
+      s_sources[15] = s_prev;
       let color_op = g.z & 15u;
-      let alpha_op = (g.z >> 16u) & 15u;
-      let r0 = color_operand(source(g.x, stage), g.y & 15u);
-      let r1 = color_operand(source(g.x >> 4u, stage), (g.y >> 4u) & 15u);
-      let r2 = color_operand(source(g.x >> 8u, stage), (g.y >> 8u) & 15u);
-      var rgb: vec3f;
-      if (color_op == 6u || color_op == 7u) { rgb = vec3f(clamp(dot(r0 * 2.0 - 1.0, r1 * 2.0 - 1.0), 0.0, 1.0)); }
-      else { rgb = combine(color_op, r0, r1, r2); }
-      var alpha = rgb.r;
-      if (color_op != 7u) {
-        let a0 = alpha_operand(source(g.x >> 16u, stage), (g.y >> 12u) & 7u);
-        let a1 = alpha_operand(source(g.x >> 20u, stage), (g.y >> 16u) & 7u);
-        let a2 = alpha_operand(source(g.x >> 24u, stage), (g.y >> 20u) & 7u);
-        alpha = combine(alpha_op, vec3f(a0), vec3f(a1), vec3f(a2)).x;
-      }
-      s_prev = clamp(vec4f(rgb * scale_of(g.w), alpha * scale_of(g.w >> 16u)), vec4f(0.0), vec4f(1.0));
+      let a = operand_of(g, 0u);
+      let b = operand_of(g, 1u);
+      var made = combine(vec4u(vec3u(color_op), (g.z >> 16u) & 15u), a, b, operand_of(g, 2u));
+      let product = clamp(dot(a.rgb * 2.0 - 1.0, b.rgb * 2.0 - 1.0), 0.0, 1.0);
+      made = select(made, vec4f(product), vec4<bool>(vec3<bool>(color_op == 6u || color_op == 7u), color_op == 7u));
+      s_prev = clamp(made * vec4f(vec3f(scale_of(g.w)), scale_of(g.w >> 16u)), vec4f(0.0), vec4f(1.0));
     }
-    s_buffer = next_buffer;
-    if (stage < 4u) {
-      if (((updates >> (8u + stage)) & 1u) != 0u) { next_buffer = vec4f(s_prev.rgb, next_buffer.a); }
-      if (((updates >> (12u + stage)) & 1u) != 0u) { next_buffer.a = s_prev.a; }
-    }
+    s_sources[13] = next_buffer;
+    let update = vec4<bool>(vec3<bool>(((updates >> (8u + stage)) & 1u) != 0u), ((updates >> (12u + stage)) & 1u) != 0u);
+    next_buffer = select(next_buffer, s_prev, vec4<bool>(update & vec4<bool>(stage < 4u)));
   }
 }
 fn lut(table: u32, entry: u32, delta: f32) -> f32 {
