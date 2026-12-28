@@ -369,7 +369,11 @@ public final class MenuActivity extends Activity {
     Matcher m = Pattern.compile("\\[host\\] stopped after (\\d+) frames: (.*)").matcher(SaveFiles.tail(new File(Game.base(this), "host.log"), 16384));
     String reason = null;
     while (m.find()) reason = m.group(2);
-    if (reason == null) stopped(j, "The game closed suddenly", "The engine stopped without saying why. A report helps to find out.");
+    // or it did not start: no GPU driver it can use, no window
+    String[] lines = String.valueOf(SaveFiles.tail(new File(Game.base(this), "host.log"), 4096)).trim().split("\n");
+    Matcher unable = Pattern.compile("(?:picanative|window): (.+)").matcher(lines[lines.length - 1].trim());
+    if (reason == null && unable.matches()) stopped(j, "The game could not start", "The graphics engine said: “" + unable.group(1) + "”.");
+    else if (reason == null) stopped(j, "The game closed suddenly", "The engine stopped without saying why. A report helps to find out.");
     else if (!reason.equals("the game exited") && !reason.equals("the window was closed"))
       stopped(j, "The game stopped", "The engine said: “" + reason + "”. A report helps to find out why.");
   }

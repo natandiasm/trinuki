@@ -98,7 +98,7 @@ bool create(Context& context, std::string& error, wgpu::BackendType backend) {
                       }
                     }));
   if (!context.adapter) {
-    if (error.empty()) error = "no usable GPU driver (Vulkan 1.1 is needed)";
+    error = "no usable GPU driver (Vulkan 1.1 is needed)" + (error.empty() ? "" : ": " + error);
     return false;
   }
   wgpu::AdapterInfo info;
