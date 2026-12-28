@@ -301,6 +301,7 @@ public final class MenuActivity extends Activity {
       run(j, Settings.of(this, j).variables());
       return;
     }
+    new File(new File(Game.base(this), j.name), "pipelines.pnpl").delete(); // an older version's, its shaders not kept: minutes to compile
     view.ask(new Dialog(view, "First time playing", "This game's shaders are compiled while you play. Until they are ready it can be slow, and the picture "
         + "can flash or miss objects. They are kept, so it gets smoother as you play.").button("Play", 0xFF0B7F59, () -> {
       try {
@@ -360,6 +361,15 @@ public final class MenuActivity extends Activity {
     }
     String[] said = String.valueOf(SaveFiles.text(note)).split("\n");
     note.delete();
+    File again = new File(Game.base(this), GameActivity.AGAIN);
+    if (again.isFile()) {
+      Game j = game(String.valueOf(SaveFiles.text(again)).trim());
+      again.delete();
+      if (j != null) {
+        startGame(j);
+        return;
+      }
+    }
     if (lesson.isFile()) {
       String[] l = String.valueOf(SaveFiles.text(lesson)).split("\n");
       lesson.delete();
