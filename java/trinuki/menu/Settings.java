@@ -218,6 +218,9 @@ final class Settings {
     // the engine's own touch buttons off (the app draws its own), and what it compiles told in host.log: GameActivity shows it
     l.add("PN_TOUCH_PAD=0");
     l.add("PN_LOG_SLOW=1");
+    // one cache for all the pipelines is written only when the engine calls itself idle, which it never does in a game:
+    // everything was compiled again at the next start. Each pipeline is kept as soon as it is ready instead
+    l.add("PN_ONE_PIPELINE_CACHE=0");
     l.add("CTRN_FAST_CORES=" + (value("fast_cores").equals("on") ? "1" : value("fast_cores").equals("off") ? "0" : ""));
     l.add("PN_ANISOTROPY=" + orElse(value("anisotropy"), "0"));
     l.add("CTRN_STEREO=" + orElse(value("stereo"), "off"));

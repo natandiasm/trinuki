@@ -296,7 +296,20 @@ public final class MenuActivity extends Activity {
       return;
     }
     notes().edit().remove("learned").apply();
-    run(j, Settings.of(this, j).variables());
+    File begun = new File(new File(Game.base(this), j.name), "begun.txt");
+    if (begun.isFile()) {
+      run(j, Settings.of(this, j).variables());
+      return;
+    }
+    view.ask(new Dialog(view, "First time playing", "This game's shaders are compiled while you play. Until they are ready it can be slow, and the picture "
+        + "can flash or miss objects. They are kept, so it gets smoother as you play.").button("Play", 0xFF0B7F59, () -> {
+      try {
+        SaveFiles.write(begun, "1\n");
+      } catch (IOException e) {
+        // told again the next time, nothing worse
+      }
+      run(j, Settings.of(this, j).variables());
+    }));
   }
 
   private void run(Game j, List<String> variables) {

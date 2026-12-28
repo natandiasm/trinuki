@@ -37,19 +37,19 @@ public final class GameActivity extends fr.portnatif.sm3dl.MainActivity {
   private static final Pattern RATE = Pattern.compile("\\[fps\\] shown ([0-9.]+)/s");
   // the shaders: those made before the game starts; one ready, with how many were compiling; one the game waited for
   private static final Pattern AHEAD = Pattern.compile("\\] generic pipelines (\\d+)/([1-9]\\d*)");
-  private static final Pattern READY = Pattern.compile("pipeline ready after [0-9.]+ ms \\((\\d+) compiling\\)");
+  private static final Pattern READY = Pattern.compile("pipeline ready after ([0-9.]+) ms \\((\\d+) compiling\\)");
   private static final Pattern MADE = Pattern.compile("\\[picanative\\] (?:specialised|generic) pipeline made in ");
   private static final Pattern EARLIER = Pattern.compile("\\[host\\] ([1-9]\\d*) GPU pipelines of earlier runs");
   private static final Pattern LEFT = Pattern.compile("\\[host\\] earlier pipelines left (\\d+)");
   private static final Pattern UNDER_WAY = Pattern.compile("\\[host\\] command list (under way|over)");
-  private static final int LOOK = 250, LINGER = 1500; // ms
+  private static final int LOOK = 250, LINGER = 1500, KEPT = 30; // ms; one ready sooner than KEPT was not compiled, only read
   private TextView fps, shaders;
   private TouchControls touch;
   private GameMenu paused;
   private Settings settings;
   private HandlerThread reader;
   private long readBytes, lastShader; // (the reader's thread's, as the next)
-  private int waitedFor;
+  private int waitedFor, made;
   private boolean compiling; // the game waits for one
 
   @Override protected void onCreate(Bundle saved) {
@@ -186,8 +186,10 @@ public final class GameActivity extends fr.portnatif.sm3dl.MainActivity {
       else if ((m = EARLIER.matcher(line)).find()) note = "Loading shaders: " + m.group(1);
       else if ((m = LEFT.matcher(line)).find()) note = "Preparing shaders: " + m.group(1) + " left";
       else if ((m = READY.matcher(line)).find()) {
-        int left = Integer.parseInt(m.group(1)) - 1; // (the one ready is still counted)
-        note = left > 0 ? "Compiling shaders: " + left + " left" : "Shaders compiled";
+        if (Double.parseDouble(m.group(1)) < KEPT) continue;
+        ++made;
+        int left = Integer.parseInt(m.group(2)) - 1; // (the one ready is still counted)
+        note = "Compiling shaders: " + made + " ready, " + Math.max(0, left) + " left";
       } else if (MADE.matcher(line).find()) {
         ++waitedFor;
         note = compilingNote();
@@ -201,7 +203,7 @@ public final class GameActivity extends fr.portnatif.sm3dl.MainActivity {
     if (note != null) lastShader = now;
     if (over) {
       lastShader = 0;
-      waitedFor = 0;
+      waitedFor = made = 0;
     }
     if (rate == null && note == null && !over) return;
     String shownRate = rate, shownNote = note;
