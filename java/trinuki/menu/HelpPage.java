@@ -12,7 +12,12 @@ final class HelpPage extends Page {
     {"4", "If the game stops", "When it reaches code not translated yet, the app learns it, recompiles what changed and starts the game again."},
   };
 
-  HelpPage(MenuView t) { super(t); }
+  private final String version;
+
+  HelpPage(MenuView t) {
+    super(t);
+    version = "Trinuki " + t.owner.version() + (t.owner.ponpoko() ? "  ·  Ponpoko graphics engine, based on picanative" : "");
+  }
 
   @Override void build(float x0, float x1) { hints.add(new Hint('B', "Back", this::back)); }
 
@@ -29,6 +34,6 @@ final class HelpPage extends Page {
       d.text(c, POINTS[i][1], r.left + 108, r.top + 34, 28, Art.INK, true, Art.LEFT, 0);
       d.paragraph(c, POINTS[i][2], r.left + 108, r.top + 41, r.width() - 130, 22, Art.GREY, false, 0, 2);
     }
-    d.text(c, "Version " + t.owner.version(), x0 + 62, 686, 23, Art.GREY, false, Art.LEFT, 0);
+    d.text(c, version, x0 + 62, 686, 23, Art.GREY, false, Art.LEFT, 0);
   }
 }

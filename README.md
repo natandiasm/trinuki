@@ -43,6 +43,8 @@ process to the phone, with a menu, touch controls and controller support.
 - **Smoother motion.** Aims for 60 FPS, or more if the phone and its display can. The game's own speed never changes, and
   "Original" turns this off.
 - **Screen layouts:** like a 3DS, side by side, large top screen, top screen only, or your own.
+- **Ponpoko, its own graphics engine.** Draws the 3DS's graphics on the phone's GPU, keeping what it learns about each game so
+  that it runs smoother the next time. It is based on picanative.
 - **Graphics settings:** internal resolution, anti-aliasing, FPS counter and more, for all games or for just one.
 
 ## Requirements
@@ -50,7 +52,7 @@ process to the phone, with a menu, touch controls and controller support.
 | | |
 |---|---|
 | Android | 10 or later |
-| Processor | 64-bit ARM. With the official engine, ARMv8.2-A or later; built with `ENGINE=own`, ARMv8.0 cores too (Cortex-A53, A72, A73): [what was tested](#older-processors) |
+| Processor | 64-bit ARM. Older ones (Cortex-A53, A72, A73) should work, but are [not tested on a phone](#older-processors) |
 | Graphics | Vulkan 1.1 |
 | Storage | about 1 GB, plus the game |
 | Game | a **decrypted** `.3ds` or `.cci`, dumped from a cartridge you own |
@@ -75,16 +77,18 @@ More memory makes converting a game faster. A phone short of it compiles one fil
 
 | Library in the APK | What it is |
 |---|---|
-| `libmain.so`, `libpicanative_engine.so`, `libSDL3.so` | the engine and SDL are the official APK's; the host (`libmain.so`) is built from ctrnative's source plus `patches/` (a crash at startup, frame rate, known pipelines, controllers, fast cores) |
+| `libpicanative_engine.so` | Ponpoko, the graphics engine, built from `engine/` |
+| `libmain.so` | the host, built from ctrnative's source plus `patches/` (a crash at startup, frame rate, known pipelines, controllers, fast cores) |
+| `libSDL3.so` | SDL, the official APK's |
 | `lib3dsrecomp.so` | [3dsrecomp](https://github.com/zeranemesis/3dsrecomp), branch `multi-jeux` plus `patches/`, built for ARM64 |
 | `libclang.so`, `liblld.so`, `libzig.so` | clang and lld 21, as bundled in Zig 0.16, called through `native/launcher.c` |
 | `libpython.so` | CPython 3.14 for Android (Chaquopy) |
 | `libpn_shaders.so` | shader translator that calls the one already inside the engine |
 | `libpreparation.so` | a tar.gz: ctrnative's scripts, Python's library, NDK r29 headers, a system font |
 
-- Graphics engine: `engine/` is [picanative](https://github.com/zeranemesis/picanative)'s published source (MIT, by
-  zeranemesis) with our changes. `ENGINE=own ./build.sh` puts it in the APK; the official APK's engine stays the default
-  until ours is proven on phones.
+- Graphics engine: Ponpoko (`engine/`) is [picanative](https://github.com/zeranemesis/picanative)'s published source (MIT, by
+  zeranemesis) with our changes. It keeps the library name and the interface that ctrnative expects.
+  `ENGINE=official ./build.sh` puts the official APK's engine in instead, to compare.
 - Package: `io.github.natandiasm.trinuki`; it installs beside the official app instead of replacing it.
 - Games, saves and logs: `Android/data/io.github.natandiasm.trinuki/files` (`host.log`, and `host.log.1` for the previous run).
 - A game stopped? On its page, **More > Save problem report** makes a zip to attach to an issue: logs and phone details, no
@@ -93,7 +97,7 @@ More memory makes converting a game faster. A phone short of it compiles one fil
 
 ### Older processors
 
-What keeps phones without ARMv8.2 out is the official APK's engine. An `ENGINE=own` build has no instruction past ARMv8.0
+The app has no instruction past ARMv8.0
 without a check of the processor first. On an emulated Cortex-A53 (`qemu-aarch64`, no graphics), the whole conversion of
 a game ran, then the host and the converted game, the engine being a stand-in; the real one started there, up to the
 search for a graphics driver. Drawing, and the speed, are not tested on such a phone yet.
@@ -120,7 +124,8 @@ commits. I am a developer, and I review the changes before publishing them.
 
 ## Credits
 
-- [ctrnative](https://github.com/zeranemesis/ctrnative), picanative and
+- [ctrnative](https://github.com/zeranemesis/ctrnative), [picanative](https://github.com/zeranemesis/picanative) (which
+  Ponpoko is based on) and
   [3dsrecomp](https://github.com/zeranemesis/3dsrecomp), by zeranemesis (MIT). Trinuki is not affiliated with or endorsed
   by their author.
 - The APK also carries [Zig](https://ziglang.org) (MIT) with LLVM's clang and lld (Apache 2.0 with LLVM exceptions),

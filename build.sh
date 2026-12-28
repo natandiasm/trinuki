@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
 # build.sh: the APK that prepares games on the device itself. The official APK (engine and menu, whose sources are
 # only partly published) plus the tools its preparation script expects beside it, which it does not carry.
-# ENGINE=own: with the graphics engine built here, from engine/ (picanative's published source with our changes), in
-# place of the official APK's (the default, until ours is proven on phones).
+# The graphics engine is Ponpoko, built from engine/ (picanative's published source with our changes).
+# ENGINE=official: the official APK's instead, to compare.
 # Needs: Linux x86-64, git, curl, unzip, python3, cmake, ninja, a JDK 17+, cargo with the aarch64-linux-android target. Output: out/.
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")" && pwd); W=$ROOT/work; DL=$W/dl; OUT=$ROOT/out
 CTRN_TAG=v2026.12.18                                       # the official APK's release, and its tools/ and sysdata/
 RECOMP=f12caa7361279225a78737e27f88e6dc3e505d1e            # zeranemesis/3dsrecomp, multi-jeux: ABI 6, as that engine's
-ENGINE=${ENGINE:-official}; case $ENGINE in official|own) ;; *) echo "ENGINE is official or own, not $ENGINE" >&2; exit 1 ;; esac
+ENGINE=${ENGINE:-ponpoko}; case $ENGINE in ponpoko|official) ;; *) echo "ENGINE is ponpoko or official, not $ENGINE" >&2; exit 1 ;; esac
 mkdir -p "$DL" "$OUT"
 get() { # name url sha256
   [ -f "$DL/$1" ] || { echo "== $1"; curl -fsSL --retry 3 -o "$DL/$1.part" "$2"; mv "$DL/$1.part" "$DL/$1"; }
@@ -46,11 +46,11 @@ echo "== native tools"
 L=$STAGE/lib/arm64-v8a; mkdir -p "$L"; cp "$W"/base/lib/arm64-v8a/*.so "$L"
 # the host (libmain.so: the 3DS's kernel and services, the frame rate) built from its published source with our changes,
 # against the engine chosen. For any 64-bit ARM, tuned for small cores: phones without ARMv8.2 are still kept out by the
-# official engine alone
+# official APK's engine alone
 H=$STAGE/host; mkdir -p "$H/src" "$H/engine/SDL3"
 git -C "$W/ctrnative" archive HEAD | tar x -C "$H/src"
 for p in class-loader frame-rate device-script touch-controls fast-cores guard-maperr close-application wait-shaders game-menu new-3ds; do patch -s -d "$H/src" -p1 < "$ROOT/patches/ctrnative-$p.patch"; done
-if [ $ENGINE = own ]; then
+if [ $ENGINE = ponpoko ]; then
   # for any 64-bit ARM (the NDK's own calls take the newer atomics where the processor has them), and linked to the
   # official APK's SDL, which stays: its Java side is in that APK's classes
   E=$STAGE/engine; mkdir -p "$E/dawn"; tar xzf "$DL/dawn.tgz" -C "$E/dawn"
@@ -118,6 +118,10 @@ BUILD=${BUILD:-6}; VERSION=${VERSION:-v0.1.$BUILD} # the workflow gives a higher
 CODE=${VERSION_CODE:-$(( $(tr -dc 0-9 <<< "$CTRN_TAG") * 100 + BUILD ))} # Android only installs a higher code over an app
 sed "s/VERSION_CODE/$CODE/;s/VERSION_NAME/$VERSION/" "$ROOT/AndroidManifest.xml" > "$A/AndroidManifest.xml"
 cp "$W"/ctrnative/sysdata/*.romfs "$A/assets/sysdata/"
+mkdir "$A/assets/licenses"; cp "$ROOT/LICENSE" "$A/assets/licenses/trinuki.txt"
+if [ $ENGINE = ponpoko ]; then # Help names the engine by its license
+  cp "$ROOT/engine/LICENSE" "$A/assets/licenses/ponpoko.txt"; cp "$ROOT/engine/LICENSE-dawn" "$A/assets/licenses/dawn.txt"
+fi
 python3 "$ROOT/native/script.py" "$H/src/src/menu/menu.cpp" "$A/assets/prepare.sh" # the menu runs it
 # our Java; the official APK's activity is only seen by the compiler (stubs/), its code comes in classes.dex
 mkdir -p "$A/stubs"

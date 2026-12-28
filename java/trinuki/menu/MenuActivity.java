@@ -141,6 +141,15 @@ public final class MenuActivity extends Activity {
   String remember(String key, String fallback) { return notes().getString(key, fallback); }
   void keep(String key, String value) { notes().edit().putString(key, value).apply(); }
 
+  /** Whether the APK has our graphics engine: build.sh puts its license beside it. */
+  boolean ponpoko() {
+    try {
+      return java.util.Arrays.asList(getAssets().list("licenses")).contains("ponpoko.txt");
+    } catch (java.io.IOException e) {
+      return false;
+    }
+  }
+
   String version() {
     try {
       return getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
@@ -219,7 +228,7 @@ public final class MenuActivity extends Activity {
         String title = "Report saved", text = "Attach that zip when you report the problem. It has logs and details of this phone, not your ROM or saves.";
         try (OutputStream out = getContentResolver().openOutputStream(uri, "wt")) {
           if (out == null) throw new IOException("Android did not let us write there.");
-          Report.write(this, j, version(), out);
+          Report.write(this, j, version() + (ponpoko() ? ", Ponpoko" : ", the official engine"), out);
         } catch (IOException | RuntimeException e) {
           title = "The report was not saved";
           text = String.valueOf(e.getMessage());
