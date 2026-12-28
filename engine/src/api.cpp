@@ -27,7 +27,11 @@ pn_engine* pn_create_ex(pn_map_fn map, void* user, uint32_t flags, char* error, 
   }
   engine->renderer = std::make_unique<Renderer>(engine->gpu, engine->memory, (flags & PN_CACHE_SURFACES) != 0,
                                                 (flags & PN_TRUST_CPU_WRITES) != 0);
-  engine->renderer->set_async_pipelines((flags & PN_ASYNC_PIPELINES) != 0);
+  // CTRN_WAIT_SHADERS (the app's "New shaders"): the host asks for no PN_ASYNC_PIPELINES. Compiled on the threads all the
+  // same, for what they guard against, and each draw waits for its own
+  const char* wait = std::getenv("CTRN_WAIT_SHADERS");
+  const bool waiting = wait && *wait && !std::getenv("CTRN_FIXED_STEP");
+  engine->renderer->set_async_pipelines((flags & PN_ASYNC_PIPELINES) != 0 || waiting, waiting);
   return engine.release();
 }
 

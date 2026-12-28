@@ -10,6 +10,7 @@ import android.os.Bundle;
 import android.os.Handler;
 import android.os.HandlerThread;
 import android.os.Process;
+import android.os.SystemClock;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.KeyEvent;
@@ -29,15 +30,26 @@ import java.util.Locale;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
-// The engine's activity, in a process of its own (:game), with two things over the game: the frame rate, and a way out.
+// The engine's activity, in a process of its own (:game), with a few things over the game: the touch
+// controls, the frame rate, the shaders being compiled, and a way out.
 public final class GameActivity extends fr.portnatif.sm3dl.MainActivity {
-  // host.log, each second with CTRN_RATE_FRAMES=60: "[fps] shown 59.9/s, the game 29.9/s, asked 60, ..."
+  // host.log, each second with CTRN_SHOW_RATES: "[fps] shown 59.9/s, the game 29.9/s, asked 60, ..."
   private static final Pattern RATE = Pattern.compile("\\[fps\\] shown ([0-9.]+)/s");
-  private TextView fps;
+  // the shaders: those made before the game starts; one ready, with how many were compiling; one the game waited for
+  private static final Pattern AHEAD = Pattern.compile("\\] generic pipelines (\\d+)/([1-9]\\d*)");
+  private static final Pattern READY = Pattern.compile("pipeline ready after [0-9.]+ ms \\((\\d+) compiling\\)");
+  private static final Pattern MADE = Pattern.compile("\\[picanative\\] (?:specialised|generic) pipeline made in ");
+  private static final Pattern EARLIER = Pattern.compile("\\[host\\] ([1-9]\\d*) GPU pipelines of earlier runs");
+  private static final Pattern UNDER_WAY = Pattern.compile("\\[host\\] command list (under way|over)");
+  private static final int LOOK = 250, LINGER = 1500; // ms
+  private TextView fps, shaders;
   private TouchControls touch;
-  private FrameLayout paused;
+  private GameMenu paused;
+  private Settings settings;
   private HandlerThread reader;
-  private long readBytes;
+  private long readBytes, lastShader; // (the reader's thread's, as the next)
+  private int waitedFor;
+  private boolean compiling; // the game waits for one
 
   @Override protected void onCreate(Bundle saved) {
     File base = getExternalFilesDir(null);
@@ -52,9 +64,38 @@ public final class GameActivity extends fr.portnatif.sm3dl.MainActivity {
     String asked = asked(new File(base, "menu.txt")); // (the engine takes the file away)
     super.onCreate(saved);
     refresh(asked);
-    String controls = getIntent().getStringExtra("touch");
-    if (controls != null && !controls.equals("off")) touch = new TouchControls(this, controls, getIntent().getFloatExtra("touch_size", 1), getIntent().getFloatExtra("touch_seen", 1));
-    if (getIntent().getBooleanExtra("fps", false)) showFps(new File(base, "host.log"));
+    Settings.displayRate(getWindowManager().getDefaultDisplay());
+    settings = Settings.of(this, new File(base, String.valueOf(getIntent().getStringExtra("game"))));
+    fps = pill("– FPS", 0xFF3FEBAA, Gravity.TOP | Gravity.START);
+    draw();
+    shaders = pill("", 0xFF6FB6E8, Gravity.TOP | Gravity.CENTER_HORIZONTAL);
+    follow(new File(base, "host.log"));
+  }
+
+  /** What is over the game, as the settings are now. */
+  private void draw() {
+    fps.setVisibility(settings.value("show_fps").equals("on") ? View.VISIBLE : View.GONE);
+    if (touch != null) touch.close();
+    String controls = settings.value("touch");
+    touch = controls.equals("off") ? null : new TouchControls(this, new File(getExternalFilesDir(null), "touch.txt"), controls,
+        Integer.parseInt(settings.value("touch_size")) / 100f, Integer.parseInt(settings.value("touch_seen")) / 100f);
+    if (paused != null) paused.bringToFront();
+  }
+
+  /** The settings as menu.txt has them, for the engine to take during the game (patches/ctrnative-game-menu.patch). */
+  private static native void change(String variables);
+
+  private void changed(String key) {
+    if (key.equals("show_fps") || key.startsWith("touch")) {
+      draw();
+      return;
+    }
+    if (key.equals("fps")) refresh(settings.value("fps"));
+    try {
+      change(String.join("\n", settings.variables()));
+    } catch (UnsatisfiedLinkError e) { // the engine is not loaded yet
+      android.util.Log.w("Trinuki", "settings: " + e.getMessage());
+    }
   }
 
   // the engine asks for any orientation, once it runs (SDL): the game then turned upright in a phone held so, small and
@@ -93,9 +134,9 @@ public final class GameActivity extends fr.portnatif.sm3dl.MainActivity {
     return times > 0.97f && Math.abs(times - Math.round(times)) < 0.03f;
   }
 
-  private int dp(float n) { return Math.round(TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, n, getResources().getDisplayMetrics())); }
+  int dp(float n) { return Math.round(TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, n, getResources().getDisplayMetrics())); }
 
-  private static GradientDrawable backdrop(int color, int edge, float radius) {
+  static GradientDrawable backdrop(int color, int edge, float radius) {
     GradientDrawable g = new GradientDrawable();
     g.setColor(color);
     g.setCornerRadius(radius);
@@ -103,43 +144,83 @@ public final class GameActivity extends fr.portnatif.sm3dl.MainActivity {
     return g;
   }
 
-  private void showFps(File log) {
-    fps = new TextView(this);
-    fps.setText("– FPS");
-    fps.setTextColor(0xFF3A3B42);
-    fps.setTextSize(15);
-    fps.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
-    fps.setPadding(dp(11), dp(3), dp(11), dp(4));
-    fps.setBackground(backdrop(0xE6F4F4F7, 0xFF3FEBAA, dp(11)));
-    FrameLayout.LayoutParams where = new FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP | Gravity.START);
-    where.setMargins(dp(12), dp(10), 0, 0);
-    addContentView(fps, where);
-    reader = new HandlerThread("fps");
+  private TextView pill(String text, int edge, int place) {
+    TextView t = new TextView(this);
+    t.setText(text);
+    t.setTextColor(0xFF3A3B42);
+    t.setTextSize(15);
+    t.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+    t.setPadding(dp(11), dp(3), dp(11), dp(4));
+    t.setBackground(backdrop(0xE6F4F4F7, edge, dp(11)));
+    t.setVisibility(View.GONE);
+    FrameLayout.LayoutParams where = new FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, place);
+    where.setMargins(dp(12), dp(10), dp(12), 0);
+    addContentView(t, where);
+    return t;
+  }
+
+  private void follow(File log) {
+    reader = new HandlerThread("host.log");
     reader.start();
     Handler h = new Handler(reader.getLooper());
     h.post(new Runnable() {
       @Override public void run() {
-        String rate = latest(log);
-        if (rate != null) runOnUiThread(() -> fps.setText(rate + " FPS"));
-        h.postDelayed(this, 500);
+        look(written(log));
+        h.postDelayed(this, LOOK);
       }
     });
   }
 
-  private String latest(File log) { // what was written since the last look
+  private void look(String text) {
+    String rate = null, note = null;
+    for (String line : text.split("\n")) {
+      Matcher m;
+      if ((m = RATE.matcher(line)).find()) rate = String.format(Locale.ROOT, "%.0f FPS", Double.parseDouble(m.group(1)));
+      else if ((m = AHEAD.matcher(line)).find()) note = "Preparing shaders: " + m.group(1) + " of " + m.group(2);
+      else if ((m = EARLIER.matcher(line)).find()) note = "Loading shaders: " + m.group(1);
+      else if ((m = READY.matcher(line)).find()) {
+        int left = Integer.parseInt(m.group(1)) - 1; // (the one ready is still counted)
+        note = left > 0 ? "Compiling shaders: " + left + " left" : "Shaders compiled";
+      } else if (MADE.matcher(line).find()) {
+        ++waitedFor;
+        note = compilingNote();
+      } else if ((m = UNDER_WAY.matcher(line)).find()) {
+        compiling = !m.group(1).equals("over");
+        note = compilingNote();
+      }
+    }
+    long now = SystemClock.uptimeMillis();
+    boolean over = note == null && !compiling && lastShader != 0 && now - lastShader > LINGER;
+    if (note != null) lastShader = now;
+    if (over) {
+      lastShader = 0;
+      waitedFor = 0;
+    }
+    if (rate == null && note == null && !over) return;
+    String shownRate = rate, shownNote = note;
+    runOnUiThread(() -> {
+      if (shownRate != null && fps != null) fps.setText(shownRate);
+      if (shownNote != null) shaders.setText(shownNote);
+      if (shownNote != null || over) shaders.setVisibility(over ? View.GONE : View.VISIBLE);
+    });
+  }
+
+  private String compilingNote() { return waitedFor == 0 ? "Compiling shaders…" : "Compiling shaders… " + waitedFor + " ready"; }
+
+  /** The whole lines written since the last look; of a great many, the last ones. */
+  private String written(File log) {
     try (RandomAccessFile r = new RandomAccessFile(log, "r")) {
-      long tail = r.length();
-      if (tail <= readBytes) return null;
-      byte[] b = new byte[(int) Math.min(8192, tail - readBytes)];
-      r.seek(tail - b.length);
+      long end = r.length();
+      if (end <= readBytes) return "";
+      byte[] b = new byte[(int) Math.min(1 << 16, end - readBytes)];
+      r.seek(end - b.length);
       r.readFully(b);
-      Matcher m = RATE.matcher(new String(b, StandardCharsets.UTF_8));
-      String found = null;
-      while (m.find()) found = String.format(Locale.ROOT, "%.0f", Double.parseDouble(m.group(1)));
-      if (found != null) readBytes = tail; // (a line half written: looked at again)
-      return found;
+      int whole = b.length;
+      while (whole > 0 && b[whole - 1] != '\n') --whole;
+      readBytes = end - b.length + whole;
+      return new String(b, 0, whole, StandardCharsets.UTF_8);
     } catch (IOException e) {
-      return null; // not there yet
+      return ""; // not there yet
     }
   }
 
@@ -148,7 +229,8 @@ public final class GameActivity extends fr.portnatif.sm3dl.MainActivity {
   @Override public boolean dispatchKeyEvent(KeyEvent e) {
     if (e.getKeyCode() == KeyEvent.KEYCODE_BACK) {
       if (e.getAction() == KeyEvent.ACTION_UP && !e.isCanceled()) {
-        if (paused == null) ask();
+        if (touch != null && touch.arranging()) touch.arranged();
+        else if (paused == null) ask();
         else resumeGame();
       }
       return true;
@@ -165,38 +247,24 @@ public final class GameActivity extends fr.portnatif.sm3dl.MainActivity {
 
   private void ask() {
     if (touch != null) touch.release();
-    paused = new FrameLayout(this);
-    paused.setBackgroundColor(0x8C32333E);
-    paused.setClickable(true);
-    LinearLayout box = new LinearLayout(this);
-    box.setOrientation(LinearLayout.VERTICAL);
-    box.setPadding(dp(24), dp(18), dp(24), dp(18));
-    box.setBackground(backdrop(0xFFF6F6F9, 0, dp(18)));
-    TextView title = new TextView(this);
-    title.setText("Leave the game?");
-    title.setTextSize(19);
-    title.setTextColor(0xFF3A3B42);
-    title.setGravity(Gravity.CENTER);
-    title.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
-    box.addView(title);
-    TextView text = new TextView(this);
-    text.setText("Anything you did not save inside the game is lost.");
-    text.setTextSize(14);
-    text.setTextColor(0xFF62636C);
-    text.setGravity(Gravity.CENTER);
-    text.setPadding(0, dp(8), 0, dp(16));
-    box.addView(text);
-    LinearLayout buttons = new LinearLayout(this);
-    View stays = button("Continue", 0xFF0B7F59, this::resumeGame);
-    buttons.addView(stays);
-    buttons.addView(button("Leave to the menu", 0xFFDB4A3F, this::exit));
-    box.addView(buttons);
-    paused.addView(box, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER));
+    paused = new GameMenu(this, settings, this::changed);
     addContentView(paused, new ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-    stays.requestFocus();
+    paused.focus();
   }
 
-  private View button(String name, int color, Runnable does) {
+  void moveButtons() {
+    resumeGame();
+    touch.arrange();
+  }
+
+  static StateListDrawable rowBackdrop(float radius) {
+    StateListDrawable s = new StateListDrawable();
+    s.addState(new int[] {android.R.attr.state_focused}, backdrop(Color.WHITE, 0xFF3FEBAA, radius));
+    s.addState(new int[0], backdrop(Color.WHITE, 0xFFD9D9DE, radius));
+    return s;
+  }
+
+  View button(String name, int color, Runnable does) {
     Button b = new Button(this);
     b.setText(name);
     b.setAllCaps(false);
@@ -220,12 +288,12 @@ public final class GameActivity extends fr.portnatif.sm3dl.MainActivity {
     return b;
   }
 
-  private void resumeGame() {
+  void resumeGame() {
     if (paused != null) ((ViewGroup) paused.getParent()).removeView(paused);
     paused = null;
   }
 
-  private void exit() {
+  void exit() {
     MenuActivity.ended(this);
     finish(); // SDL asks the engine to stop, which ends the process and starts the menu again
   }

@@ -124,7 +124,7 @@ public:
   // Pipelines compile on other threads, and draws needing one that is not
   // ready yet are skipped (for a game: no stall; tools comparing pictures
   // keep the default, compiling as it goes).
-  void set_async_pipelines(bool on);
+  void set_async_pipelines(bool on, bool wait = false);
   // the run ends: pipelines still compiling are not taken for ones that ended it
   void ending();
 
@@ -203,6 +203,8 @@ private:
   Memory& memory_;
   bool cached_, trusted_;
   bool async_ = false;
+  bool wait_ = false; // the draws wait for their pipelines
+  std::set<std::string> given_up_; // those waited for in vain
   uint32_t scale_ = 1;
   int upscale_ = 1;
   std::set<std::string> compiling_;

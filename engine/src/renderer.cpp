@@ -992,8 +992,8 @@ void Renderer::ending() {
   making_.clear();
 }
 
-void Renderer::set_async_pipelines(bool on) {
-  async_ = on;
+void Renderer::set_async_pipelines(bool on, bool wait) {
+  async_ = on, wait_ = wait;
   if (!on) return;
   std::error_code error;
   std::filesystem::create_directories(gpu::cache_dir(), error);
@@ -1019,9 +1019,15 @@ void Renderer::start_pipeline(const Recipe& recipe) {
   wgpu::RenderPipelineDescriptor* pd = describe(recipe, d);
   const std::string id = recipe.id, source = recipe.vertex + recipe.fragment;
   const gpu::LowPriorityThreads low;
+  const auto since = std::chrono::steady_clock::now();
   warming_[id] = gpu_.device.CreateRenderPipelineAsync(
       pd, wgpu::CallbackMode::WaitAnyOnly,
-      [this, id, source, making](wgpu::CreatePipelineAsyncStatus status, wgpu::RenderPipeline ready, wgpu::StringView message) {
+      [this, id, source, making, since](wgpu::CreatePipelineAsyncStatus status, wgpu::RenderPipeline ready, wgpu::StringView message) {
+        // PN_LOG_SLOW: told as it is, this one among those compiling, for the app to show
+        static const bool log = std::getenv("PN_LOG_SLOW") != nullptr;
+        if (log)
+          std::fprintf(stderr, "[picanative] pipeline ready after %.0f ms (%zu compiling)\n",
+                       std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - since).count(), compiling_.size());
         compiling_.erase(id);
         std::error_code ignored;
         if (making_.erase(making)) std::filesystem::remove(making, ignored);
@@ -1128,12 +1134,14 @@ size_t Renderer::warm_some(size_t count) {
   return queued_.size();
 }
 
+constexpr uint64_t kLongestWait = 5000; // milliseconds a draw holds the game for its pipeline, when asked to wait
+
 // the draw's own pipeline, or the general one while it compiles (its state then goes in the uniforms)
 wgpu::RenderPipeline Renderer::pipeline_for(const draw::Config& c, const pica::ShaderUnit& vs, draw::DrawUniforms& uniforms) {
   // PN_GENERIC_ONLY=1: the general one only, for a driver that cannot compile the others; PN_NO_GENERIC=1: never
   static const auto set = [](const char* name) { const char* v = std::getenv(name); return v && *v && *v != '0'; };
   static const bool only = set("PN_GENERIC_ONLY"), never = set("PN_NO_GENERIC");
-  if (never || !c.can_be_general() || (!only && !async_)) return pipeline(c, vs, 20);
+  if (never || !c.can_be_general() || (!only && !async_)) return pipeline(c, vs, wait_ ? kLongestWait : 20);
   const draw::Config g = c.as_general();
   const auto id = [](const draw::Config& config) {
     const std::vector<uint32_t> key = config.key();
@@ -1144,7 +1152,9 @@ wgpu::RenderPipeline Renderer::pipeline_for(const draw::Config& c, const pica::S
     const std::string own_id = id(c);
     const auto found = pipelines_.find(own_id);
     if (found != pipelines_.end() && found->second) return found->second;
-    if (found == pipelines_.end()) {
+    if (found == pipelines_.end() && wait_) {
+      if (const wgpu::RenderPipeline own = pipeline(c, vs, kLongestWait)) return own; // else the general one
+    } else if (found == pipelines_.end()) {
       const std::string general_id = id(g);
       const bool started = compiling_.count(own_id) != 0;
       if (!pipelines_.count(general_id)) pipeline(g, vs, 0);
@@ -1157,7 +1167,7 @@ wgpu::RenderPipeline Renderer::pipeline_for(const draw::Config& c, const pica::S
     }
   }
   draw::fill_general(c, uniforms);
-  if (const wgpu::RenderPipeline general = pipeline(g, vs, only ? 50 : 0)) {
+  if (const wgpu::RenderPipeline general = pipeline(g, vs, wait_ ? kLongestWait : only ? 50 : 0)) {
     ++stats_.general;
     return general;
   }
@@ -1172,8 +1182,10 @@ wgpu::RenderPipeline Renderer::pipeline(const draw::Config& c, const pica::Shade
   std::string id(reinterpret_cast<const char*>(key.data()), key.size() * 4);
   auto found = pipelines_.find(id);
   if (found != pipelines_.end()) return found->second;
+  if (given_up_.count(id)) milliseconds = 0; // waited for once, as long as it is worth
   if (compiling_.count(id)) {
     if (wait_pipeline(id, async_ ? milliseconds * 1'000'000 : UINT64_MAX)) return pipelines_[id];
+    if (milliseconds >= kLongestWait) given_up_.insert(id);
     ++stats_.waiting;
     return nullptr;
   }
@@ -1265,6 +1277,7 @@ wgpu::RenderPipeline Renderer::pipeline(const draw::Config& c, const pica::Shade
   if (async_ && error.empty()) {
     // one the disk cache holds is ready in a few milliseconds (about 8 measured): waiting that long spares its draws
     if (wait_pipeline(id, milliseconds * 1'000'000)) return pipelines_[id];
+    if (milliseconds >= kLongestWait) given_up_.insert(id);
     ++stats_.waiting;
     return nullptr;
   }
