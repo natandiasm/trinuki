@@ -574,8 +574,9 @@ void Config::forget_inputs(uint32_t read) {
 }
 
 std::vector<uint32_t> Config::key() const {
-  std::vector<uint32_t> k = {static_cast<uint32_t>(program), static_cast<uint32_t>(program >> 32), entry, output_mask,
-                             output_total};
+  std::vector<uint32_t> k;
+  k.reserve(104 + fields.size() * 4);
+  k.insert(k.end(), {static_cast<uint32_t>(program), static_cast<uint32_t>(program >> 32), entry, output_mask, output_total});
   k.insert(k.end(), output_map, output_map + 7);
   k.push_back(loader_count);
   k.insert(k.end(), loader_fields, loader_fields + 12);

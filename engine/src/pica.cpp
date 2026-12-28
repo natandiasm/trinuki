@@ -18,6 +18,20 @@ constexpr uint32_t byte_mask(uint32_t mask) {
          (mask & 8 ? 0xFF000000u : 0);
 }
 
+// the registers that do something when written; the others only hold their value, and are most of a list
+constexpr auto kActs = [] {
+  std::array<bool, kRegisterCount> acts{};
+  for (uint32_t r = 0; r < kRegisterCount; ++r)
+    acts[r] = r == kRegNativeOperation || r == kRegDrawArrays || r == kRegDrawElements || r == kRegCmdBufJump0 ||
+              r == kRegCmdBufJump1 || (r >= kRegFixedAttributeIndex && r <= kRegFixedAttributeDataEnd) ||
+              (r >= kRegLightData && r <= kRegLightDataEnd) || (r >= kRegProcTexData && r <= kRegProcTexDataEnd) ||
+              (r >= kRegFogData && r <= kRegFogDataEnd) || (r >= kRegGsBlock && r < kRegGsBlock + kShaderBlockSize) ||
+              (r >= kRegVsBlock && r < kRegVsBlock + kShaderBlockSize);
+  return acts;
+}();
+
+constexpr bool within(uint32_t first, uint32_t last, uint32_t from, uint32_t to) { return first >= from && last <= to; }
+
 } // namespace
 
 float decode_float24(uint32_t raw) {
@@ -34,10 +48,13 @@ CommandProcessor::CommandProcessor(Memory& memory) : memory_(memory) {
 }
 
 void CommandProcessor::run(uint32_t address, uint32_t size) {
+  static const bool counted = std::getenv("PN_REG_STATS") != nullptr;
   std::vector<uint32_t> words;
+  words.swap(words_);
   auto load = [&](uint32_t at, uint32_t bytes) {
-    words.assign(bytes / 4, 0);
+    words.resize(bytes / 4);
     if (const uint8_t* data = memory_.map(at, bytes / 4 * 4)) std::memcpy(words.data(), data, bytes / 4 * 4);
+    else std::fill(words.begin(), words.end(), 0);
   };
   load(address, size);
   uint32_t base = address; // the list the words come from, for the statistics
@@ -59,8 +76,10 @@ void CommandProcessor::run(uint32_t address, uint32_t size) {
       i = std::min(i, words.size());
       continue;
     }
-    words_by_register[reg] += 1 + available;
-    if (reg == 0x200) ++attribute_lists[base];
+    if (counted) {
+      words_by_register[reg] += 1 + available;
+      if (reg == 0x200) ++attribute_lists[base];
+    }
     // PN_DUMP_LIST=n: the commands the n-th command list (and its jumps) still has, to stderr
     static const long dump_at = std::getenv("PN_DUMP_LIST") ? std::atol(std::getenv("PN_DUMP_LIST")) : -1;
     if (dump_at >= 0 && static_cast<long>(command_lists) >= dump_at && static_cast<long>(command_lists) < dump_at + 12 &&
@@ -68,22 +87,23 @@ void CommandProcessor::run(uint32_t address, uint32_t size) {
       std::fprintf(stderr, "[dump] %08x +%04zx  %03x mask %x x%zu  %08x\n", base, (i - 2) * 4, reg, mask,
                    available + 1, first);
     write(reg, first, mask);
-    for (size_t k = 0; k < available; ++k) write(consecutive ? reg + 1 + static_cast<uint32_t>(k) : reg, words[i + k], mask);
+    if (available < 4 || mask != 0xF || !write_many(consecutive ? reg + 1 : reg, words.data() + i, static_cast<uint32_t>(available), consecutive))
+      for (size_t k = 0; k < available; ++k) write(consecutive ? reg + 1 + static_cast<uint32_t>(k) : reg, words[i + k], mask);
     i += available;
     if (extra % 2) ++i; // commands are padded to an even number of words
     i = std::min(i, words.size());
     if (jump_) {
       jump_ = false;
       if (++jumps > 0x10000) break;
-      jump_words += jump_size_ / 4;
+      if (counted) jump_words += jump_size_ / 4, ++jump_targets[jump_address_];
       base = jump_address_;
-      ++jump_targets[jump_address_];
       load(jump_address_, jump_size_);
       i = 0;
     }
   }
   flush_immediate();
   ++command_lists;
+  words.swap(words_);
 }
 
 void CommandProcessor::print_register_stats() const {
@@ -122,6 +142,7 @@ void CommandProcessor::write(uint32_t reg, uint32_t value, uint32_t mask) {
   const uint32_t bits = byte_mask(mask);
   const uint32_t merged = (regs[reg] & ~bits) | (value & bits);
   regs[reg] = merged;
+  if (!kActs[reg]) return;
 
   if (reg == kRegNativeOperation) {
     if (on_native) on_native(merged);
@@ -162,8 +183,8 @@ void CommandProcessor::write(uint32_t reg, uint32_t value, uint32_t mask) {
     }
   } else if (reg >= kRegLightData && reg <= kRegLightDataEnd) {
     const uint32_t index = regs[kRegLightIndex], entry = index & 0xFF;
-    state_.light_tables[index >> 8 & 0x1F][entry] = merged;
-    ++tables_written;
+    uint32_t& kept = state_.light_tables[index >> 8 & 0x1F][entry];
+    if (kept != merged) kept = merged, ++tables_written;
     regs[kRegLightIndex] = (index & ~0xFFu) | ((entry + 1) & 0xFF);
   } else if (reg >= kRegProcTexData && reg <= kRegProcTexDataEnd) {
     const uint32_t index = regs[kRegProcTexIndex], entry = index & 0xFF;
@@ -171,8 +192,8 @@ void CommandProcessor::write(uint32_t reg, uint32_t value, uint32_t mask) {
     regs[kRegProcTexIndex] = (index & ~0xFFu) | ((entry + 1) & 0xFF);
   } else if (reg >= kRegFogData && reg <= kRegFogDataEnd) {
     const uint32_t index = regs[kRegFogIndex];
-    state_.fog_table[index % state_.fog_table.size()] = merged;
-    ++tables_written;
+    uint32_t& kept = state_.fog_table[index % state_.fog_table.size()];
+    if (kept != merged) kept = merged, ++tables_written;
     regs[kRegFogIndex] = index + 1;
   } else if (reg >= kRegGsBlock && reg < kRegGsBlock + kShaderBlockSize) {
     configure(state_.gs, reg - kRegGsBlock, merged);
@@ -185,6 +206,55 @@ void CommandProcessor::write(uint32_t reg, uint32_t value, uint32_t mask) {
                          (offset >= kShaderDescriptorIndex && offset <= kShaderDescriptorDataEnd);
     if (program && !(regs[kRegVsComMode] & 1)) configure(state_.gs, offset, merged);
   }
+}
+
+// What a command sends in one go to a shader's program, descriptors or uniforms, or to the lighting tables: the same as
+// a write() for each word, but told apart once. False: it is none of those, nothing was done. Follows a write() of the
+// command's first word, so that nothing is left to draw
+bool CommandProcessor::write_many(uint32_t reg, const uint32_t* values, uint32_t count, bool consecutive) {
+  const uint32_t last = consecutive ? reg + count - 1 : reg;
+  auto& regs = state_.regs;
+  const auto keep = [&] { // what the registers hold after it
+    if (consecutive) std::memcpy(&regs[reg], values, count * 4);
+    else regs[reg] = values[count - 1];
+  };
+  if (within(reg, last, kRegLightData, kRegLightDataEnd)) {
+    keep();
+    uint32_t index = regs[kRegLightIndex];
+    auto& table = state_.light_tables[index >> 8 & 0x1F];
+    bool changed = false;
+    for (uint32_t k = 0; k < count; ++k) {
+      uint32_t& kept = table[(index + k) & 0xFF];
+      changed |= kept != values[k];
+      kept = values[k];
+    }
+    if (changed) ++tables_written;
+    regs[kRegLightIndex] = (index & ~0xFFu) | ((index + count) & 0xFF);
+    return true;
+  }
+  const bool vertex = reg >= kRegVsBlock;
+  const uint32_t block = vertex ? kRegVsBlock : kRegGsBlock;
+  if (reg < block) return false;
+  const uint32_t from = reg - block, to = last - block;
+  ShaderUnit& unit = vertex ? state_.vs : state_.gs;
+  if (within(from, to, kShaderUniformData, kShaderUniformDataEnd)) {
+    keep();
+    for (uint32_t k = 0; k < count; ++k) upload_uniform(unit, values[k]);
+    return true;
+  }
+  const bool program = within(from, to, kShaderProgramData, kShaderProgramDataEnd);
+  if (!program && !within(from, to, kShaderDescriptorData, kShaderDescriptorDataEnd)) return false;
+  keep();
+  const auto send = [&](ShaderUnit& u) {
+    uint32_t* words = program ? u.program.data() : u.descriptors.data();
+    uint32_t& cursor = program ? u.program_cursor : u.descriptor_cursor;
+    const uint32_t size = program ? kProgramSize : kDescriptorSize, n = std::min(count, size - std::min(cursor, size));
+    if (std::memcmp(words + cursor, values, n * 4) != 0) u.key_stale = true, std::memcpy(words + cursor, values, n * 4);
+    cursor += n;
+  };
+  send(unit);
+  if (vertex && !(regs[kRegVsComMode] & 1)) send(state_.gs); // as in write()
+  return true;
 }
 
 void CommandProcessor::configure(ShaderUnit& unit, uint32_t offset, uint32_t value) {

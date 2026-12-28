@@ -514,10 +514,10 @@ uint32_t Renderer::arena_copy(uint32_t address, uint32_t size) {
   if (!added) return known->second + lead;
   const uint32_t at = static_cast<uint32_t>(arena_.size());
   known->second = at;
-  arena_.resize(arena_.size() + total, 0);
   if (const uint8_t* bytes = memory_.map(aligned, total)) {
-    std::memcpy(arena_.data() + at, bytes, total);
+    arena_.insert(arena_.end(), bytes, bytes + total);
   } else {
+    arena_.resize(arena_.size() + total, 0);
     for (uint32_t i = 0; i < total; ++i)
       if (const uint8_t* b = memory_.map(aligned + i, 1)) arena_[at + i] = *b;
   }
@@ -1391,21 +1391,28 @@ wgpu::RenderPipeline Renderer::pipeline_for(const draw::Config& c, const pica::S
   static const auto set = [](const char* name) { const char* v = std::getenv(name); return v && *v && *v != '0'; };
   static const bool only = set("PN_GENERIC_ONLY"), never = set("PN_NO_GENERIC");
   if (never || !c.can_be_general() || (!only && !async_)) return pipeline(c, vs, wait_ ? kLongestWait : 20);
-  const draw::Config g = c.as_general();
   const auto id = [](const draw::Config& config) {
     const std::vector<uint32_t> key = config.key();
     return std::string(reinterpret_cast<const char*>(key.data()), key.size() * 4);
   };
+  const std::string own_id = only ? std::string() : id(c);
+  const auto found = only ? pipelines_.end() : pipelines_.find(own_id);
+  if (found != pipelines_.end() && found->second.pipeline) return use(own_id, found->second);
+  const draw::Config g = c.as_general();
   if (!only) {
     // the general one asked for first: it serves many draws
-    const std::string own_id = id(c);
-    const auto found = pipelines_.find(own_id);
-    if (found != pipelines_.end() && found->second.pipeline) return use(own_id, found->second);
     if (found == pipelines_.end() && wait_) {
       if (const wgpu::RenderPipeline own = pipeline(c, vs, kLongestWait)) return own; // else the general one
     } else if (found == pipelines_.end()) {
       const std::string general_id = id(g);
       const bool started = compiling_.count(own_id) != 0;
+      // its own under way and the general one there: nothing to look into again for each of its draws, which can be
+      // hundreds a picture for the seconds it takes (command_list() sees to those that finished)
+      if (const auto there = pipelines_.find(general_id); started && there != pipelines_.end() && there->second.pipeline) {
+        ++stats_.waiting, ++stats_.general;
+        draw::fill_general(c, uniforms);
+        return use(general_id, there->second);
+      }
       if (!pipelines_.count(general_id)) pipeline(g, vs, 0);
       if (const wgpu::RenderPipeline own = pipeline(c, vs, 0)) return own;
       // whichever comes first: a short halt the first time rather than an object missing
@@ -1712,11 +1719,16 @@ void Renderer::record(const pica::State& state, bool indexed, const std::vector<
     du.loaders[0][2] = attributes * 16;
   }
   // vertices: the arrays from the lowest vertex named to the highest
-  const std::vector<uint32_t> names = immediate ? std::vector<uint32_t>{} : vertex::vertices(state, memory_, indexed);
-  uint32_t low = UINT32_MAX, high = 0;
-  for (uint32_t i = 0; i < std::min<uint32_t>(count, static_cast<uint32_t>(names.size())); ++i)
-    low = std::min(low, names[i]), high = std::max(high, names[i]);
-  if (low > high) low = high = 0;
+  const bool named = indexed && !immediate;
+  uint32_t low = 0, high = 0;
+  if (named) {
+    vertex::indices(state, memory_, names_);
+    low = UINT32_MAX;
+    for (const uint32_t name : names_) low = std::min(low, name), high = std::max(high, name);
+    if (low > high) low = high = 0;
+  } else if (!immediate) {
+    low = r[0x22A], high = low + count - 1;
+  }
   for (size_t l = 0; l < layout.loaders.size() && !immediate; ++l) {
     const auto& loader = layout.loaders[l];
     const uint32_t first = layout.base + loader.offset + low * loader.stride;
@@ -1729,8 +1741,8 @@ void Renderer::record(const pica::State& state, bool indexed, const std::vector<
   }
   // the vertices of each triangle, counted from the first one copied: a list in order needs none
   // flat shading takes the last vertex's color, WebGPU the first's: the last one put first
-  if (const bool strip = config.topology == 1, fan = config.topology == 2; strip || fan || config.flat || (indexed && !immediate)) {
-    const auto name = [&](uint32_t i) { return immediate ? i : i < names.size() ? names[i] - low : 0; };
+  if (const bool strip = config.topology == 1, fan = config.topology == 2; strip || fan || config.flat || named) {
+    const auto name = [&](uint32_t i) { return !named ? i : i < names_.size() ? names_[i] - low : 0; };
     d.wide = (immediate ? count : high - low) > 0xFFFF;
     d.first_index = static_cast<uint32_t>(arena_.size() / 4);
     arena_.resize(arena_.size() + align_up(corners * (d.wide ? 4 : 2), 4), 0);
@@ -1840,8 +1852,8 @@ void Renderer::record(const pica::State& state, bool indexed, const std::vector<
       d.vs_offset = last_vs_offset_;
     } else {
       d.vs_offset = last_vs_offset_ = static_cast<uint32_t>(uniforms_.size());
-      uniforms_.resize(uniforms_.size() + align_up(kVsUniformsSize, kUniformAlign), 0);
-      std::memcpy(uniforms_.data() + d.vs_offset, vsu, sizeof vsu);
+      uniforms_.insert(uniforms_.end(), vsu, vsu + sizeof vsu);
+      uniforms_.resize(d.vs_offset + align_up(kVsUniformsSize, kUniformAlign), 0);
     }
   }
   if (last_draw_offset_ != UINT32_MAX && std::memcmp(uniforms_.data() + last_draw_offset_, &du, sizeof du) == 0) {

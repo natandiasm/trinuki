@@ -368,6 +368,7 @@ private:
   // what the pending draws need, uploaded when they run
   std::vector<PendingDraw> pending_;
   std::vector<uint8_t> arena_;      // vertex arrays and indices, byte-addressed
+  std::vector<uint32_t> names_;     // record()'s: the vertices an index buffer names
   size_t arena_most_ = 0;           // the largest submit's since the last upkeep
   std::unordered_map<uint64_t, uint32_t> arena_known_; // (address << 32 | bytes) -> where it is in the arena
   std::vector<float> luts_;         // lookup tables, vec2 entries: those not sent yet

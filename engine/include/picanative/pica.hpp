@@ -96,7 +96,8 @@ public:
   // a native operation's mark (kRegNativeOperation), in the order the list has it
   std::function<void(uint32_t operation)> on_native;
   uint64_t draws = 0, immediate_vertices = 0, command_lists = 0;
-  uint64_t tables_written = 1; // changes with the light and fog tables
+  uint64_t tables_written = 1; // changes with what the light and fog tables hold
+  // counted with PN_REG_STATS set only
   std::array<uint64_t, kRegisterCount> words_by_register{};
   uint64_t jump_words = 0;
   std::map<uint32_t, uint64_t> jump_targets;
@@ -123,6 +124,7 @@ private:
   void flush_immediate();
   void configure(ShaderUnit& unit, uint32_t offset, uint32_t value);
   void upload_uniform(ShaderUnit& unit, uint32_t word);
+  bool write_many(uint32_t reg, const uint32_t* values, uint32_t count, bool consecutive);
 
   Memory& memory_;
   State state_;
@@ -130,6 +132,7 @@ private:
   uint32_t fixed_words_ = 0, immediate_next_ = 0;
   Vertex attributes_{};
   std::vector<Vertex> immediate_;
+  std::vector<uint32_t> words_; // the list being read, kept for its room
   bool jump_ = false;
   uint32_t jump_address_ = 0, jump_size_ = 0;
 };

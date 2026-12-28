@@ -1,5 +1,6 @@
 #include "picanative/vertex.hpp"
 
+#include <algorithm>
 #include <bit>
 #include <cstring>
 #include <optional>
@@ -86,20 +87,23 @@ Layout decode(const pica::State& state) {
 }
 
 std::vector<uint32_t> vertices(const pica::State& state, Memory& memory, bool indexed) {
+  std::vector<uint32_t> out;
+  if (indexed) return indices(state, memory, out), out;
+  out.resize(state.regs[kRegVertexCount]);
+  for (uint32_t i = 0; i < out.size(); ++i) out[i] = state.regs[kRegVertexOffset] + i;
+  return out;
+}
+
+void indices(const pica::State& state, Memory& memory, std::vector<uint32_t>& out) {
   const auto& regs = state.regs;
-  const uint32_t count = regs[kRegVertexCount];
-  std::vector<uint32_t> out(count);
-  if (!indexed) {
-    for (uint32_t i = 0; i < count; ++i) out[i] = regs[kRegVertexOffset] + i;
-    return out;
-  }
-  const uint32_t config = regs[kRegIndexArray];
+  const uint32_t count = regs[kRegVertexCount], config = regs[kRegIndexArray];
   const bool wide = config >> 31;
   const uint32_t address = ((regs[kRegAttributeBase] & 0x0FFFFFFF) << 3) + (config & 0x0FFFFFFF);
-  std::vector<uint8_t> bytes(size_t{count} * (wide ? 2 : 1));
-  read(memory, address, bytes.data(), static_cast<uint32_t>(bytes.size()));
-  for (uint32_t i = 0; i < count; ++i) out[i] = wide ? bytes[i * 2] | bytes[i * 2 + 1] << 8 : bytes[i];
-  return out;
+  out.resize(count);
+  const uint8_t* bytes = memory.map(address, static_cast<uint32_t>(size_t{count} * (wide ? 2 : 1)));
+  if (!bytes) return void(std::fill(out.begin(), out.end(), 0));
+  if (wide) for (uint32_t i = 0; i < count; ++i) out[i] = bytes[i * 2] | bytes[i * 2 + 1] << 8;
+  else for (uint32_t i = 0; i < count; ++i) out[i] = bytes[i];
 }
 
 void fetch(const Layout& layout, Memory& memory, const std::vector<uint32_t>& vertices, std::vector<Inputs>& out) {
