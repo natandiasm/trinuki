@@ -7,9 +7,14 @@
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <vector>
 
 #if defined(__linux__)
+#include <algorithm>
+#include <mutex>
 #include <pthread.h>
+#include <sched.h>
+#include <set>
 #include <sys/resource.h>
 #include <sys/syscall.h>
 #include <unistd.h>
@@ -181,8 +186,56 @@ std::vector<uint8_t> read_back(Context& context, const wgpu::Buffer& buffer, uin
   return out;
 }
 
+#ifndef PN_CPU_FOLDER
+#define PN_CPU_FOLDER "/sys/devices/system/cpu" // another for a test
+#endif
+
 namespace {
 thread_local bool low_priority = false;
+
+#if defined(__linux__)
+struct Compilers {
+  std::mutex lock;
+  std::set<pid_t> threads;
+  bool aside = false;
+  cpu_set_t every, slow;
+  bool both = false; // the processor has slow cores enough
+
+  Compilers() {
+    std::vector<long> speeds;
+    for (int core = 0; core < CPU_SETSIZE; ++core) {
+      std::ifstream in(PN_CPU_FOLDER "/cpu" + std::to_string(core) + "/cpufreq/cpuinfo_max_freq");
+      long speed = 0;
+      if (!(in >> speed)) break;
+      speeds.push_back(speed);
+    }
+    CPU_ZERO(&every);
+    CPU_ZERO(&slow);
+    if (speeds.empty()) return;
+    const auto [low, high] = std::minmax_element(speeds.begin(), speeds.end());
+    for (size_t core = 0; core < speeds.size(); ++core) {
+      CPU_SET(core, &every);
+      if (speeds[core] <= *low + (*high - *low) / 4) CPU_SET(core, &slow); // the host keeps the game to the others
+    }
+    both = CPU_COUNT(&slow) >= 3 && CPU_COUNT(&slow) < CPU_COUNT(&every);
+  }
+  void place(pid_t thread) const { sched_setaffinity(thread, sizeof every, aside ? &slow : &every); }
+};
+Compilers& compilers() {
+  static auto* all = new Compilers; // the threads may outlive the library's own end
+  return *all;
+}
+#endif
+} // namespace
+
+void compilers_aside(bool aside) {
+#if defined(__linux__)
+  Compilers& c = compilers();
+  const std::lock_guard held(c.lock);
+  if (!c.both || c.aside == aside) return;
+  c.aside = aside;
+  for (const pid_t thread : c.threads) c.place(thread);
+#endif
 }
 
 LowPriorityThreads::LowPriorityThreads() { low_priority = true; }
@@ -204,8 +257,20 @@ extern "C" int __wrap_pthread_create(pthread_t* thread, const pthread_attr_t* at
   const int result = __real_pthread_create(thread, attributes, [](void* given) -> void* {
     const Start s = *static_cast<Start*>(given);
     delete static_cast<Start*>(given);
-    setpriority(PRIO_PROCESS, static_cast<id_t>(syscall(SYS_gettid)), 10);
-    return s.run(s.user);
+    const auto self = static_cast<pid_t>(syscall(SYS_gettid));
+    setpriority(PRIO_PROCESS, static_cast<id_t>(self), 19);
+    auto& c = picanative::gpu::compilers();
+    if (c.both) {
+      const std::lock_guard held(c.lock);
+      c.threads.insert(self);
+      c.place(self);
+    }
+    void* result = s.run(s.user);
+    if (c.both) {
+      const std::lock_guard held(c.lock);
+      c.threads.erase(self);
+    }
+    return result;
   }, start);
   if (result != 0) delete start;
   return result;

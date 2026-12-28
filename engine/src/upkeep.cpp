@@ -389,13 +389,12 @@ size_t Renderer::warm_pipelines(const std::string& path) {
   // Before the first picture: the general ones of the programs drawn with soon after it, and the pipelines that were.
   // Then, a program's general one ahead of the others that draw with it, what recent runs used; then the general ones left
   std::vector<Order> order;
-  uint32_t others = 0;
   for (size_t i = 0; i < found.size(); ++i) {
     const bool general = first_needed(found[i].id);
     if (all) {
       order.push_back({0, 0, 0, i});
-    } else if (last.empty()) { // no record of what was used: the general ones, and the first that were met
-      if (general || others++ < 64) order.push_back({general ? 0u : 1u, 0, 0, i});
+    } else if (last.empty()) { // no record of what was used: the general ones, then the others as they were met
+      order.push_back({general ? 0u : 1u, 0, 0, i});
     } else if (general) {
       const auto p = programs.find(program_of(found[i].id));
       order.push_back(p == programs.end() ? Order{4, 0, 0, i} : Order{p->second < kFirstSeconds ? 0u : 2u, 0, p->second, i});

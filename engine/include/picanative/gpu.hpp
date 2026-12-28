@@ -28,6 +28,10 @@ bool create(Context& context, std::string& error, wgpu::BackendType backend = wg
 std::filesystem::path cache_dir();
 
 // While one lives, the threads this thread starts give way to the game's: phones have two to four fast cores.
+// The threads started so (the shader compilers) keep to the processor's slow cores while a game runs, where it has both
+// kinds: on the fast ones they slowed the game, which is not kept waiting for a shader. Everywhere before it starts
+void compilers_aside(bool aside);
+
 struct LowPriorityThreads {
   LowPriorityThreads();
   ~LowPriorityThreads();

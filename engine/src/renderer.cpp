@@ -1199,7 +1199,7 @@ void Renderer::timed_pipeline(size_t beside, double milliseconds) {
   const int before = pace_.at_once();
   pace_.took(static_cast<int>(beside), milliseconds);
   if (pace_.at_once() == before) return;
-  std::ofstream(gpu::cache_dir() / "pace", std::ios::trunc) << pace_.text();
+  std::ofstream(gpu::cache_dir() / "pace-aside", std::ios::trunc) << pace_.text();
   if (std::getenv("PN_LOG_SLOW")) {
     std::string text = pace_.text();
     std::replace(text.begin(), text.end(), '\n', ';');
@@ -1235,7 +1235,7 @@ void Renderer::set_async_pipelines(bool on, bool wait) {
   std::error_code error;
   std::filesystem::create_directories(gpu::cache_dir(), error);
   {
-    std::ifstream in(gpu::cache_dir() / "pace");
+    std::ifstream in(gpu::cache_dir() / "pace-aside");
     pace_.read(std::string(std::istreambuf_iterator<char>(in), {}));
     pace_.limits(static_cast<int>(pipeline_threads(false)) - 1, static_cast<int>(pipeline_threads(true)) - 1);
   }
@@ -1293,6 +1293,7 @@ void Renderer::start_pipeline(const Recipe& recipe, bool quiet) {
 }
 
 void Renderer::pump_pipelines() {
+  gpu::compilers_aside(!ahead_);
   for (auto it = warming_.begin(); it != warming_.end();)
     if (gpu_.instance.WaitAny(it->second, 0) == wgpu::WaitStatus::Success) it = warming_.erase(it);
     else ++it;

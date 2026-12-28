@@ -2,8 +2,12 @@ package trinuki.menu;
 
 import android.content.Context;
 import android.graphics.Canvas;
+import android.graphics.LinearGradient;
 import android.graphics.Paint;
 import android.graphics.Path;
+import android.graphics.RadialGradient;
+import android.graphics.RectF;
+import android.graphics.Shader;
 import android.graphics.Typeface;
 import android.hardware.input.InputManager;
 import android.util.TypedValue;
@@ -31,6 +35,8 @@ final class TouchControls implements InputManager.InputDeviceListener {
   // picanative/api.h, PN_*
   private static final int A = 1, B = 1 << 1, SELECT = 1 << 2, START = 1 << 3, RIGHT = 1 << 4, LEFT = 1 << 5, UP = 1 << 6,
       DOWN = 1 << 7, R = 1 << 8, L = 1 << 9, KEY_X = 1 << 10, KEY_Y = 1 << 11, ZL = 1 << 14, ZR = 1 << 15;
+
+  private static final int MINT = 0xFF18B884, WHITE = 0xF2FFFFFF;
 
   /** What the player holds, for the host (patches/ctrnative-touch-controls.patch): PN_* bits, the circle pad and the
    * New 3DS's C-stick, -1 to 1. */
@@ -231,13 +237,15 @@ final class TouchControls implements InputManager.InputDeviceListener {
 
   private abstract class Group extends View {
     final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    final Path path = new Path(), arm = new Path();
+    final RectF box = new RectF();
     String key;
     int down;
     private float fromX, fromY; // while it is moved: the finger, from its middle
 
     Group(Context c) {
       super(c);
-      paint.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+      paint.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
       paint.setTextAlign(Paint.Align.CENTER);
     }
 
@@ -286,20 +294,51 @@ final class TouchControls implements InputManager.InputDeviceListener {
       return true;
     }
 
-    void shape(Canvas c, float x, float y, float w, float h, float round, boolean on, String text, float size) {
-      paint.setStyle(Paint.Style.FILL);
-      paint.setColor(on ? 0xB33FEBAA : 0x66303138);
-      c.drawRoundRect(x, y, x + w, y + h, round, round, paint);
-      paint.setStyle(Paint.Style.STROKE);
-      paint.setStrokeWidth(dp(1.5f));
-      paint.setColor(0xA6FFFFFF);
-      c.drawRoundRect(x, y, x + w, y + h, round, round, paint);
-      if (text == null) return;
-      paint.setStyle(Paint.Style.FILL);
-      paint.setColor(0xF2FFFFFF);
-      paint.setTextSize(size);
-      c.drawText(text, x + w / 2, y + h / 2 - (paint.ascent() + paint.descent()) / 2, paint);
+    /** A button like glass: a soft shadow, light from above, a thin rim; pressed, lit in its color and a little smaller. */
+    void shape(Canvas c, float x, float y, float w, float h, float round, boolean on, int color) {
+      path.rewind();
+      box.set(x, y, x + w, y + h);
+      path.addRoundRect(box, round, round, Path.Direction.CW);
+      glass(c, on, color);
     }
+
+    void glass(Canvas c, boolean on, int color) { // what is in path; box: where it is
+      paint.setStyle(Paint.Style.FILL);
+      if (!on) {
+        paint.setColor(0x2E000000);
+        c.save();
+        c.translate(0, dp(2));
+        c.drawPath(path, paint);
+        c.restore();
+      }
+      paint.setColor(0xFF000000); // the shader's own colors, whole
+      paint.setShader(on ? new LinearGradient(0, box.top, 0, box.bottom, alpha(lighter(color), 0xE6), alpha(color, 0xD9), Shader.TileMode.CLAMP)
+          : new LinearGradient(0, box.top, 0, box.bottom, 0x9E50525E, 0x9E24252C, Shader.TileMode.CLAMP));
+      c.drawPath(path, paint);
+      paint.setStyle(Paint.Style.STROKE);
+      paint.setStrokeWidth(dp(1.4f));
+      paint.setShader(new LinearGradient(0, box.top, 0, box.bottom, on ? 0xF2FFFFFF : 0xA6FFFFFF, on ? 0x8CFFFFFF : 0x2EFFFFFF, Shader.TileMode.CLAMP));
+      c.drawPath(path, paint);
+      paint.setShader(null);
+      paint.setStyle(Paint.Style.FILL);
+    }
+
+    void letters(Canvas c, String text, float x, float y, float size, int color) {
+      paint.setStyle(Paint.Style.FILL);
+      paint.setTextSize(size);
+      y -= (paint.ascent() + paint.descent()) / 2;
+      paint.setColor(0x66000000); // to be read over a light picture too
+      c.drawText(text, x, y + dp(1), paint);
+      paint.setColor(color);
+      c.drawText(text, x, y, paint);
+    }
+  }
+
+  private static int alpha(int color, int a) { return color & 0xFFFFFF | a << 24; }
+  private static int lighter(int color) {
+    int out = 0xFF;
+    for (int at = 16; at >= 0; at -= 8) out = out << 8 | (color >> at & 0xFF) + (255 - (color >> at & 0xFF)) * 2 / 5;
+    return out;
   }
 
   private final class Key extends Group {
@@ -316,8 +355,11 @@ final class TouchControls implements InputManager.InputDeviceListener {
     @Override int at(float x, float y) { return bit; }
 
     @Override protected void onDraw(Canvas c) {
-      float m = dp(1);
-      shape(c, m, m, getWidth() - 2 * m, getHeight() - 2 * m, getHeight() / 2f, down != 0, name, dp((name.length() > 1 ? 12 : 18) * size));
+      boolean on = down != 0, small = name.length() > 2;
+      float m = dp(on ? 3.5f : 2.5f), w = getWidth(), h = getHeight();
+      shape(c, m, m, w - 2 * m, h - 2 * m, small ? h / 2 : h * .36f, on, MINT);
+      paint.setLetterSpacing(small ? .08f : 0);
+      letters(c, name, w / 2, h / 2, dp((small ? 10.5f : name.length() > 1 ? 16 : 19) * size), WHITE);
     }
   }
 
@@ -338,9 +380,11 @@ final class TouchControls implements InputManager.InputDeviceListener {
     }
 
     @Override protected void onDraw(Canvas c) { // an eye, struck through while the buttons are away
-      float w = getWidth(), m = dp(1), s = w * .27f, x = w / 2;
-      shape(c, m, m, w - 2 * m, w - 2 * m, w / 2, false, null, 0);
-      paint.setColor(0xF2FFFFFF);
+      float w = getWidth(), m = dp(4), s = w * .23f, x = w / 2;
+      shape(c, m, m, w - 2 * m, w - 2 * m, w / 2, false, MINT);
+      paint.setStyle(Paint.Style.STROKE);
+      paint.setStrokeCap(Paint.Cap.ROUND);
+      paint.setColor(WHITE);
       paint.setStrokeWidth(dp(2));
       Path eye = new Path();
       eye.moveTo(x - s, x);
@@ -358,6 +402,7 @@ final class TouchControls implements InputManager.InputDeviceListener {
   private final class Diamond extends Group {
     private final int[] bits = {A, B, KEY_X, KEY_Y};
     private final String[] names = {"A", "B", "X", "Y"};
+    private final int[] colors = {0xFFE5484D, 0xFFE8A317, 0xFF3B8BEB, 0xFF2FAE66}; // red, yellow, blue, green, as on the console
     private final float[] dx = {1, 0, 0, -1}, dy = {0, 1, -1, 0};
 
     Diamond(Context c) {
@@ -373,9 +418,13 @@ final class TouchControls implements InputManager.InputDeviceListener {
     }
 
     @Override protected void onDraw(Canvas c) {
-      float w = getWidth() / 2f, r = w * .34f;
-      for (int i = 0; i < 4; ++i)
-        shape(c, w + dx[i] * w * .64f - r, w + dy[i] * w * .64f - r, 2 * r, 2 * r, r, (down & bits[i]) != 0, names[i], r);
+      float w = getWidth() / 2f;
+      for (int i = 0; i < 4; ++i) {
+        boolean on = (down & bits[i]) != 0;
+        float r = w * (on ? .32f : .335f), x = w + dx[i] * w * .64f, y = w + dy[i] * w * .64f;
+        shape(c, x - r, y - r, 2 * r, 2 * r, r, on, colors[i]);
+        letters(c, names[i], x, y, w * .36f, on ? WHITE : lighter(colors[i]));
+      }
     }
   }
 
@@ -397,11 +446,39 @@ final class TouchControls implements InputManager.InputDeviceListener {
     }
 
     @Override protected void onDraw(Canvas c) {
-      float w = getWidth(), a = w / 3, m = dp(1), round = dp(5);
-      shape(c, a, m, a, a - m, round, (down & UP) != 0, null, 0);
-      shape(c, a, 2 * a, a, a - m, round, (down & DOWN) != 0, null, 0);
-      shape(c, m, a, a - m, a, round, (down & LEFT) != 0, null, 0);
-      shape(c, 2 * a, a, a - m, a, round, (down & RIGHT) != 0, null, 0);
+      // one cross, its arms lit alone
+      float w = getWidth(), a = w * .34f, b = w - a, m = dp(2.5f), round = dp(8), x = w / 2;
+      path.rewind();
+      box.set(a, m, b, w - m);
+      path.addRoundRect(box, round, round, Path.Direction.CW);
+      arm.rewind();
+      box.set(m, a, w - m, b);
+      arm.addRoundRect(box, round, round, Path.Direction.CW);
+      path.op(arm, Path.Op.UNION);
+      box.set(m, m, w - m, w - m);
+      glass(c, false, MINT);
+      int[] bits = {UP, RIGHT, DOWN, LEFT};
+      for (int i = 0; i < 4; ++i) {
+        boolean on = (down & bits[i]) != 0;
+        c.save();
+        c.rotate(90 * i, x, x);
+        if (on) {
+          float in = dp(3.5f);
+          paint.setStyle(Paint.Style.FILL);
+          paint.setColor(alpha(MINT, 0xD9));
+          c.drawRoundRect(a + in, m + in, b - in, a + in, round - in / 2, round - in / 2, paint);
+        }
+        float t = w * .052f, y = w * .165f; // an arrow
+        arm.rewind();
+        arm.moveTo(x, y - t);
+        arm.lineTo(x + t * 1.25f, y + t * .8f);
+        arm.lineTo(x - t * 1.25f, y + t * .8f);
+        arm.close();
+        paint.setStyle(Paint.Style.FILL);
+        paint.setColor(on ? WHITE : 0xB3FFFFFF);
+        c.drawPath(arm, paint);
+        c.restore();
+      }
     }
   }
 
@@ -436,9 +513,23 @@ final class TouchControls implements InputManager.InputDeviceListener {
     }
 
     @Override protected void onDraw(Canvas c) {
-      float w = getWidth() / 2f, m = dp(1), k = w * .5f, reach = w * .46f;
-      shape(c, m, m, 2 * (w - m), 2 * (w - m), w, false, null, 0);
-      shape(c, w + padX * reach - k, w - padY * reach - k, 2 * k, 2 * k, k, padX != 0 || padY != 0, null, 0);
+      float w = getWidth() / 2f, m = dp(2), k = w * .5f, reach = w * .44f, x = w + padX * reach, y = w - padY * reach;
+      boolean on = padX != 0 || padY != 0;
+      // a hollow, darker towards its edge, and the disc in it
+      paint.setStyle(Paint.Style.FILL);
+      paint.setColor(0xFF000000);
+      paint.setShader(new RadialGradient(w, w, w - m, new int[] {0x40303138, 0x59303138, 0x8C1C1D22}, new float[] {0, .7f, 1}, Shader.TileMode.CLAMP));
+      c.drawCircle(w, w, w - m, paint);
+      paint.setShader(null);
+      paint.setStyle(Paint.Style.STROKE);
+      paint.setStrokeWidth(dp(1.4f));
+      paint.setColor(on ? alpha(MINT, 0xCC) : 0x59FFFFFF);
+      c.drawCircle(w, w, w - m, paint);
+      shape(c, x - k, y - k, 2 * k, 2 * k, k, on, MINT);
+      paint.setStyle(Paint.Style.STROKE);
+      paint.setStrokeWidth(dp(1.2f));
+      paint.setColor(on ? 0x8CFFFFFF : 0x33FFFFFF); // the disc's dish
+      c.drawCircle(x, y, k * .66f, paint);
     }
   }
 }

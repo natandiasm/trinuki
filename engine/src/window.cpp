@@ -19,6 +19,7 @@
 #include <deque>
 #include <mutex>
 #include <string>
+#include <fstream>
 #include <thread>
 #include <vector>
 
@@ -214,6 +215,20 @@ constexpr int kAudioRate = 32728;          // the DSP's, the CPU clock over 8192
 
 } // namespace
 
+// how fast the processor's cores run now, of what they can: less than all of it under load is a phone that got hot
+static std::string processor_speed() {
+  std::string text;
+  for (int core = 0;; ++core) {
+    const std::string at = "/sys/devices/system/cpu/cpu" + std::to_string(core) + "/cpufreq/";
+    std::ifstream now(at + "scaling_cur_freq"), limit(at + "scaling_max_freq"), most(at + "cpuinfo_max_freq");
+    long n = 0, l = 0, m = 0;
+    if (!(now >> n) || !(most >> m)) break;
+    limit >> l;
+    text += (core ? " " : "") + std::to_string(n / 1000) + "/" + std::to_string((l ? l : m) / 1000) + "/" + std::to_string(m / 1000);
+  }
+  return text.empty() ? "a speed not told" : text + " MHz (now, allowed, most)";
+}
+
 struct pn_window {
   pn_engine* engine = nullptr;
   SDL_Window* window = nullptr;
@@ -261,15 +276,15 @@ struct pn_window {
   // where showing the pictures spends its time, in seconds
   struct Spent {
     int pictures = 0, behind = 0;
-    double since = 0, gpu = 0, window = 0, drawing = 0, handing = 0;
+    double since = 0, gpu = 0, longest = 0, window = 0, drawing = 0, handing = 0;
     void tell(double now) {
       if (now - since < 10) return;
       static const bool log = std::getenv("PN_LOG_SLOW") != nullptr;
-      const double waited = Hold::waited.exchange(0) / 1e6, longest = Hold::longest.exchange(0) / 1e6;
+      const double waited = Hold::waited.exchange(0) / 1e6, held = Hold::longest.exchange(0) / 1e6;
       if (log && since > 0 && pictures > 0)
-        std::fprintf(stderr, "[picanative] %.0f s, %d pictures shown: the GPU late for %d (%.0f ms), window %.0f ms, drawing %.0f ms, "
-                     "handing over %.0f ms; the others waited %.0f ms for the engine (longest %.0f)\n", now - since, pictures, behind,
-                     gpu * 1e3, window * 1e3, drawing * 1e3, handing * 1e3, waited, longest);
+        std::fprintf(stderr, "[picanative] %.0f s, %d pictures shown: the GPU late for %d (%.0f ms, longest %.0f), window %.0f ms, drawing %.0f ms, "
+                     "handing over %.0f ms; the others waited %.0f ms for the engine (longest %.0f); processor at %s\n", now - since, pictures, behind,
+                     gpu * 1e3, longest * 1e3, window * 1e3, drawing * 1e3, handing * 1e3, waited, held, processor_speed().c_str());
       *this = {}, since = now;
     }
   } spent;
@@ -683,9 +698,10 @@ float between(pn_window* w) {
 
 double seconds_now() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 
-// The GPU late on the picture before: the window has none to draw into, and asking it for one waits with the engine
-// held, the game with it. Waited for here first, the engine free but to look. Whether it was late
+// The GPU late on the picture before: the window has none to draw into, and asking it for one, or giving it one, waits
+// with the engine held, the game with it. Waited for here first, the engine free but to look. Whether it was late
 bool wait_for_gpu(pn_window* w) {
+  constexpr double kLongest = 0.25; // seconds: past it something is wrong, and the window is asked all the same
   Hold::showing = true;
   const double from = seconds_now();
   for (bool behind = false;; behind = true) {
@@ -693,8 +709,8 @@ bool wait_for_gpu(pn_window* w) {
       Hold hold(w->engine->lock);
       const double now = seconds_now();
       w->spent.tell(now);
-      if (!w->sent.id || now - from > 0.05 || w->engine->gpu.instance.WaitAny(w->sent, 0) == wgpu::WaitStatus::Success) {
-        if (behind) ++w->spent.behind, w->spent.gpu += now - from;
+      if (!w->sent.id || now - from > kLongest || w->engine->gpu.instance.WaitAny(w->sent, 0) == wgpu::WaitStatus::Success) {
+        if (behind) ++w->spent.behind, w->spent.gpu += now - from, w->spent.longest = std::max(w->spent.longest, now - from);
         return behind;
       }
     }
