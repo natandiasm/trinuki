@@ -46,7 +46,7 @@ L=$STAGE/lib/arm64-v8a; mkdir -p "$L"; cp "$W"/base/lib/arm64-v8a/*.so "$L"
 # the official engine alone
 H=$STAGE/host; mkdir -p "$H/src" "$H/pn" "$H/engine/SDL3"
 git -C "$W/ctrnative" archive HEAD | tar x -C "$H/src"
-for p in class-loader frame-rate device-script touch-controls fast-cores; do patch -s -d "$H/src" -p1 < "$ROOT/patches/ctrnative-$p.patch"; done
+for p in class-loader frame-rate device-script touch-controls fast-cores guard-maperr; do patch -s -d "$H/src" -p1 < "$ROOT/patches/ctrnative-$p.patch"; done
 git -C "$W/picanative" archive $PICANATIVE include | tar x -C "$H/pn"
 patch -s -d "$H/pn" -p1 < "$ROOT/patches/picanative-engine-api.patch"
 cp "$L/libpicanative_engine.so" "$H/engine/"; cp "$L/libSDL3.so" "$H/engine/SDL3/"
