@@ -2,6 +2,7 @@
 
 #include "picanative/pace.hpp"
 #include "picanative/draw.hpp"
+#include "picanative/geometry.hpp"
 #include "picanative/gpu.hpp"
 #include "picanative/memory.hpp"
 #include "picanative/pica.hpp"
@@ -147,8 +148,12 @@ private:
   struct Texture;
   struct PendingDraw;
 
-  // a draw; with immediate, of those vertices rather than the arrays
-  void record(const pica::State& state, bool indexed, const std::vector<pica::CommandProcessor::Vertex>* immediate = nullptr);
+  // a draw; with immediate, of those vertices rather than the arrays; with handed_on, they are a geometry shader's
+  void record(const pica::State& state, bool indexed, const std::vector<pica::CommandProcessor::Vertex>* immediate = nullptr,
+              bool handed_on = false);
+  // one with a geometry shader: that and the vertex shader on the CPU, then the triangles they made
+  void record_geometry(const pica::State& state, bool indexed, const std::vector<pica::CommandProcessor::Vertex>* immediate);
+  geometry::Unit geometry_;
   // runs the pending work; with write_back, every surface drawn goes back to memory
   void flush(bool write_back);
   // runs the pending work, and writes back the surfaces listed
@@ -193,8 +198,20 @@ private:
   void store(Surface& surface, const std::vector<uint8_t>& data);
   void remember(Surface& surface); // memory under a surface as drawing into it begins
   wgpu::TextureView texture(const pica::State& state, int unit, uint32_t uniforms[4], float border[4], float lod[4]);
+  wgpu::TextureView cube_texture(const pica::State& state, uint32_t uniforms[4], float border[4], float lod[4]);
+  wgpu::TextureView empty_cube_;
+  // what a pipeline's layout has beside the usual one's: unit 0's texture in layers, a shadow map's buffer
+  enum : uint32_t { kLayered = 1, kShadowMap = 2 };
+  const wgpu::PipelineLayout& pipeline_layout(uint32_t kind);
+  const wgpu::BindGroupLayout& texture_layout(bool layered);
+  const wgpu::BindGroupLayout& shadow_layout();
+  wgpu::PipelineLayout pipeline_layouts_[4];
+  wgpu::BindGroupLayout layered_layout_, shadow_layout_;
+  void open_shadow(const wgpu::CommandEncoder& encoder, Surface& s);
+  void close_shadow(const wgpu::CommandEncoder& encoder, Surface& s);
+  uint32_t linear_fog(const pica::State& state);
   wgpu::Sampler sampler(uint32_t config);
-  wgpu::BindGroup texture_group(const wgpu::TextureView views[3], const wgpu::Sampler samplers[3]);
+  wgpu::BindGroup texture_group(const wgpu::TextureView views[3], const wgpu::Sampler samplers[3], bool layered = false);
   wgpu::RenderPipeline pipeline_for(const draw::Config& config, const pica::ShaderUnit& vs, draw::DrawUniforms& uniforms);
   wgpu::RenderPipeline pipeline(const draw::Config& config, const pica::ShaderUnit& vs, uint64_t milliseconds);
   uint32_t arena_copy(uint32_t address, uint32_t size);

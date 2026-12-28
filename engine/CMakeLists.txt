@@ -14,6 +14,7 @@ set(CMAKE_POSITION_INDEPENDENT_CODE ON) # the static parts go into the shared li
 # Engine core: pure modules, no graphics API.
 add_library(picanative STATIC
   src/color.cpp
+  src/geometry.cpp
   src/pica.cpp
   src/shadergen_vertex.cpp
   src/shadergen_files.cpp
@@ -26,12 +27,14 @@ target_include_directories(picanative PUBLIC include)
 file(SHA256 "${CMAKE_CURRENT_SOURCE_DIR}/src/shadergen_vertex.cpp" PICANATIVE_TRANSLATOR)
 string(SUBSTRING "${PICANATIVE_TRANSLATOR}" 0 16 PICANATIVE_TRANSLATOR)
 set_source_files_properties(src/shadergen_vertex.cpp PROPERTIES COMPILE_DEFINITIONS "PICANATIVE_TRANSLATOR=\"own-${PICANATIVE_TRANSLATOR}\"")
-# and the pipelines a game made in its earlier runs: against all that writes their shaders
-file(SHA256 "${CMAKE_CURRENT_SOURCE_DIR}/src/draw.cpp" PICANATIVE_RECIPES)
+# and the pipelines a game made in its earlier runs: against all that writes their shaders. For src/draw.cpp a number set
+# by hand, so that additions there leave them valid: CHANGE IT with any change to the text or the key (draw::Config) of
+# draws that were possible before
+set(PICANATIVE_RECIPES "f936a639bcd1cdbc843ff3d9688329585128ecd8ed78972d504cd55487ba2033")
 string(SHA256 PICANATIVE_RECIPES "${PICANATIVE_RECIPES}${PICANATIVE_TRANSLATOR}")
 string(SUBSTRING "${PICANATIVE_RECIPES}" 0 16 PICANATIVE_RECIPES)
 set_source_files_properties(src/renderer.cpp PROPERTIES COMPILE_DEFINITIONS "PICANATIVE_RECIPES=\"${PICANATIVE_RECIPES}\"")
-set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS src/shadergen_vertex.cpp src/draw.cpp)
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS src/shadergen_vertex.cpp)
 if (MSVC)
   target_compile_options(picanative PRIVATE /W4 /permissive-)
 else ()

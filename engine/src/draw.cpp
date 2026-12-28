@@ -432,6 +432,7 @@ namespace {
 
 // how many of its three inputs a combiner reads
 constexpr uint32_t kCopy = 1 + 3; // Config::logic_mode of the operation that writes the color as it is
+constexpr uint32_t kInvertedCopy = 1 + 5, kInvert = 1 + 7; // its complement, the buffer's
 
 int inputs_read(uint32_t op) { return op == 0 ? 1 : (op == 4 || op == 8 || op == 9) ? 3 : 2; }
 
@@ -538,6 +539,7 @@ void forget_unread(Config& c) {
   }
 
   c.textures &= reads;
+  if (!(c.textures & 1)) c.texture0_type = 0;
   if (!(reads & 8)) c.proctex = c.proctex_coord = c.proctex_mode = c.proctex_lut = c.proctex_offset = 0;
   if (!(c.textures & 1)) c.texture0_projected = false;
   if (!(c.textures & 4)) c.texture2_coord1 = false;
@@ -548,7 +550,8 @@ void forget_unread(Config& c) {
     const uint32_t color = c.blend & 7, alpha = c.blend >> 8 & 7;
     c.blend &= 0xFFFF0707;
     if (color == 0 && alpha == 0 && c.blend >> 16 == 0x0101) c.logic_mode = kCopy;
-  } else if (c.logic_mode != 1 && c.logic_mode != 5 && c.logic_mode != 7) {
+  } else if (c.logic_mode != 1 && c.logic_mode != 5 && c.logic_mode != 7 && c.logic_mode != kInvertedCopy &&
+             c.logic_mode != kInvert) {
     c.logic_mode = kCopy;
   }
   if (c.color_mask == 0 && c.logic_mode != 7) c.logic_mode = kCopy;
@@ -583,7 +586,10 @@ std::vector<uint32_t> Config::key() const {
                      light_config1});
   k.insert(k.end(), light_flags, light_flags + 8);
   k.insert(k.end(), {lut_absolute, lut_input, lut_scale, logic_mode, blend, color_mask, depth_test, depth_write,
-                     stencil, stencil_test, stencil_op, cull, proctex, proctex_coord, proctex_mode, proctex_lut,
+                     stencil, stencil_test, stencil_op, cull});
+  // two words more, where no other key has the same length (a field is four)
+  if (const uint32_t more = features()) k.insert(k.end(), {0x4D4F5245u, more});
+  k.insert(k.end(), {proctex, proctex_coord, proctex_mode, proctex_lut,
                      proctex_offset, general});
   return k;
 }
@@ -608,6 +614,9 @@ Config configure(const pica::State& state, const vertex::Layout& layout) {
   c.anisotropy = texture_anisotropy > 1 ? static_cast<uint32_t>(std::min(texture_anisotropy, 16)) : 0u;
   c.texture0_projected = (r[0x083] >> 28 & 7) == 3;
   c.texture2_coord1 = r[0x080] >> 13 & 1;
+  const uint32_t type = r[0x083] >> 28 & 7;
+  if (type == 1 || type == 2 || type == 4) c.texture0_type = type;
+  if (type == 5) c.textures &= ~1u; // disabled
   if (r[0x080] >> 10 & 1) {
     c.proctex = 1, c.proctex_coord = r[0x080] >> 8 & 3;
     c.proctex_mode = r[0x0A8] & 0xFFFFF, c.proctex_lut = r[0x0AC] & 0x7F807, c.proctex_offset = r[0x0AD] & 0xFF;
@@ -621,7 +630,7 @@ Config configure(const pica::State& state, const vertex::Layout& layout) {
   }
   c.buffer_update = r[0x0E0] & 0xFF00;
   c.alpha_test = r[0x104] & 1 ? (r[0x104] >> 4 & 7) + 1 : 0;
-  c.fog = (r[0x0E0] & 7) == 5;
+  c.fog = (r[0x0E0] & 7) == 5 || (r[0x0E0] & 7) == 1; // 1: linear, a table of its own (Renderer::record)
   c.fog_flip = c.fog && (r[0x0E0] >> 16 & 1);
   c.lighting = (r[0x08F] & 1) && !(r[0x1C6] & 1) && reads_lighting(c);
   if (c.lighting) {
@@ -645,7 +654,16 @@ Config configure(const pica::State& state, const vertex::Layout& layout) {
   }
   const bool blending = r[0x100] >> 8 & 1;
   c.logic_mode = blending ? 0 : (r[0x102] & 0xF) + 1;
-  if (blending) c.blend = r[0x101];
+  if (blending) {
+    c.blend = r[0x101];
+    // WebGPU has one constant: a color blended by the constant color on one side and by the constant alpha on the
+    // other gets its source's factor in the shader
+    const auto constant = [](uint32_t factor) { return factor == 10 || factor == 11 ? 1 : factor == 12 || factor == 13 ? 2 : 0; };
+    const int source = constant(c.blend >> 16 & 0xF), destination = constant(c.blend >> 20 & 0xF);
+    const bool factors = (c.blend & 7) != 3 && (c.blend & 7) != 4; // minimum and maximum take none
+    if (factors && source && destination && source != destination)
+      c.premultiplied = true, c.blend = (c.blend & ~0xF0000u) | 0x10000u;
+  }
   c.color_mask = r[0x113] != 0 ? (r[0x107] >> 8 & 0xF) : 0;
   const bool writable = r[0x115] != 0;
   c.depth_test = r[0x107] & 1 ? (r[0x107] >> 4 & 7) + 1 : 0;
@@ -663,6 +681,25 @@ Config configure(const pica::State& state, const vertex::Layout& layout) {
     }
   }
   c.cull = r[0x040] & 3;
+  c.clip_plane = r[0x047] & 1;
+  c.flat = r[0x058] & 1;
+  if ((r[0x100] & 3) == 3) {
+    // a shadow map: the fragment's depth and green go in the color buffer by a rule of their own, the output stage's
+    // settings are not looked at
+    c.shadow_map = true, c.premultiplied = false;
+    c.alpha_test = 0, c.logic_mode = kCopy, c.blend = 0, c.color_mask = 0xF;
+    c.depth_test = 0, c.depth_write = false, c.stencil = false, c.stencil_test = c.stencil_op = 0;
+    c.plain_depth = true; // no depth buffer
+  }
+  if ((r[0x0E0] & 7) == 7) {
+    // shortcut: gas is not drawn (its shading is not documented): a transparent pixel in its place, which is stage 0
+    // handing on its constant, zero (Renderer::record)
+    for (int s = 0; s < 6; ++s) c.tev[s][0] = 0x000F000F, c.tev[s][1] = c.tev[s][2] = c.tev_scale[s] = 0;
+    c.tev[0][0] = 0x000E000E;
+    c.buffer_update = 0, c.alpha_test = 0, c.lighting = false;
+    c.light_count = c.light_slots = c.light_config0 = c.light_config1 = c.lut_absolute = c.lut_input = c.lut_scale = 0;
+    for (uint32_t& flags : c.light_flags) flags = 0;
+  }
   forget_unread(c);
   return c;
 }
@@ -704,16 +741,168 @@ const char* kVOut = R"(struct VOut {
 }
 )";
 
+// what features() add to both
+const char* kDrawExtra = R"(  clip_plane: vec4f,
+  shadow: vec4u,
+  shadow_fade: vec4f,
+  blend_source: vec4f,
+)";
+
+std::string draw_struct(const Config& c) {
+  std::string text = kDrawStruct;
+  if (c.features()) text.insert(text.find("}\n"), kDrawExtra);
+  return text;
+}
+
+std::string vout_struct(const Config& c) {
+  std::string text = kVOut;
+  if (c.clip_plane) text.insert(text.find("}\n"), "  @location(6) clip: f32,\n");
+  if (c.flat) text.insert(text.find("color:"), "@interpolate(flat, first) ");
+  return text;
+}
+
+// texture unit 0 by a direction: a face of the cube, as OpenGL chooses it and lays it out (the PICA has the rows of
+// its textures the other way up), then a 2D texture; no blending from one face to the next
+const char* kCubeFace = R"(
+fn on_face(v: vec3f, face: u32) -> vec3f { // along the face's s and t, and away from the center
+  switch face {
+    case 0u: { return vec3f(-v.z, -v.y, v.x); }
+    case 1u: { return vec3f(v.z, -v.y, -v.x); }
+    case 2u: { return vec3f(v.x, v.z, v.y); }
+    case 3u: { return vec3f(v.x, -v.z, -v.y); }
+    case 4u: { return vec3f(v.x, -v.y, v.z); }
+    default: { return vec3f(-v.x, -v.y, -v.z); }
+  }
+}
+fn face_of(v: vec3f) -> u32 {
+  let a = abs(v);
+  if (a.x > a.y && a.x > a.z) { return select(1u, 0u, v.x > 0.0); }
+  if (a.y > a.z) { return select(3u, 2u, v.y > 0.0); }
+  return select(5u, 4u, v.z > 0.0);
+}
+)";
+const char* kCubeUnit = R"(
+fn unit0(uvw: vec3f) -> vec4f {
+  let along_x = dpdx(uvw);
+  let along_y = dpdy(uvw);
+  let size = dr.texture_size[0];
+  let face = face_of(uvw);
+  let p = on_face(uvw, face);
+  let px = on_face(along_x, face);
+  let py = on_face(along_y, face);
+  let uv = p.xy / p.z * 0.5 + 0.5;
+  let st = vec2f(uv.x, 1.0 - uv.y);
+  let ws = (size.w >> 12u) & 7u;
+  let wt = (size.w >> 8u) & 7u;
+  if ((border(ws) && (st.x < 0.0 || st.x >= 1.0)) || (border(wt) && (st.y < 0.0 || st.y >= 1.0))) { return dr.texture_border[0]; }
+  var level = 0.0;
+  if (size.z > 1u) {
+    let texels = vec2f(f32(size.x), f32(size.y)) * 0.5 / (p.z * p.z);
+    let dx = (px.xy * p.z - p.xy * px.z) * texels;
+    let dy = (py.xy * p.z - p.xy * py.z) * texels;
+    let lod = dr.texture_lod[0];
+    let l = clamp(0.5 * log2(max(dot(dx, dx), dot(dy, dy))) + lod.x, lod.y, lod.z);
+    level = select(0.0, l, l > 0.0);
+  }
+  return textureSampleLevel(tex0, smp0, st, face, level);
+}
+)";
+// a shadow map read: each texel is a depth (alpha, blue, green: 24 bits) and a strength (red), which is what the
+// unit gives where the depth is no nearer than the coordinates' w; linear filtering mixes the results
+const char* kShadowTexel = R"(
+fn wrapped(mode: u32, at: i32, size: i32) -> i32 {
+  switch mode {
+    case 2u, 6u, 7u: { return ((at % size) + size) % size; }
+    case 3u: {
+      let m = ((at % (2 * size)) + 2 * size) % (2 * size);
+      return select(m, 2 * size - 1 - m, m >= size);
+    }
+    default: { return clamp(at, 0, size - 1); }
+  }
+}
+fn shadow_texel(at: vec2i, LAYER_ARGUMENT z: u32) -> f32 {
+  let size = vec2i(textureDimensions(tex0)); // at a resolution scale the map is larger than the console's
+  let ws = (dr.texture_size[0].w >> 12u) & 7u;
+  let wt = (dr.texture_size[0].w >> 8u) & 7u;
+  var texel = dr.texture_border[0];
+  if (!((border(ws) && (at.x < 0 || at.x >= size.x)) || (border(wt) && (at.y < 0 || at.y >= size.y)))) {
+    texel = textureLoad(tex0, vec2i(wrapped(ws, at.x, size.x), wrapped(wt, at.y, size.y)), LAYER 0);
+  }
+  let b = vec4u(round(texel * 255.0));
+  return select(0.0, texel.r, z <= ((b.a << 16u) | (b.b << 8u) | b.g));
+}
+fn shadow_at(uv: vec2f, LAYER_ARGUMENT depth: f32) -> vec4f {
+  let z = u32(max(i32(min(depth, 1.0) * 16777215.0) - i32(dr.shadow.x), 0));
+  let place = vec2f(uv.x, 1.0 - uv.y) * vec2f(textureDimensions(tex0));
+  if ((dr.texture_size[0].w & 2u) == 0u) { return vec4f(shadow_texel(vec2i(floor(place)), LAYER z)); }
+  let corner = floor(place - 0.5);
+  let part = place - 0.5 - corner;
+  let i = vec2i(corner);
+  return vec4f(mix(mix(shadow_texel(i, LAYER z), shadow_texel(i + vec2i(1, 0), LAYER z), part.x),
+                   mix(shadow_texel(i + vec2i(0, 1), LAYER z), shadow_texel(i + vec2i(1, 1), LAYER z), part.x), part.y));
+}
+)";
+const char* kShadowUnit = R"(
+fn unit0(uvw: vec3f) -> vec4f {
+  var uv = uvw.xy;
+  if (dr.shadow.y == 0u) { uv = uv / uvw.z; }
+  return shadow_at(uv, abs(uvw.z));
+}
+)";
+const char* kShadowCubeUnit = R"(
+fn unit0(uvw: vec3f) -> vec4f {
+  let face = face_of(uvw);
+  let p = on_face(uvw, face);
+  return shadow_at(p.xy / p.z * 0.5 + 0.5, face, p.z);
+}
+)";
+
+std::string unit0_functions(uint32_t type) {
+  std::string out = type == 2 ? "" : kCubeFace;
+  if (type == 1) return out + kCubeUnit;
+  std::string texel = kShadowTexel;
+  const auto fill = [&](const std::string& name, const std::string& text) {
+    for (size_t at = 0; (at = texel.find(name, at)) != std::string::npos; at += text.size()) texel.replace(at, name.size(), text);
+  };
+  fill("LAYER_ARGUMENT", type == 4 ? "layer: u32," : "");
+  fill("LAYER", type == 4 ? "layer," : "");
+  return out + texel + (type == 4 ? kShadowCubeUnit : kShadowUnit);
+}
+
+// a fragment into a shadow map, its words (depth << 8 | strength) in a buffer: where it is nearer than what is there,
+// one with no green puts its depth there, any other darkens (its green, more of it near what casts the shadow) and
+// leaves the depth
+const char* kShadowMap = R"(@group(2) @binding(0) var<storage, read_write> shadow_map: array<atomic<u32>>;
+fn cast_shadow(place: vec2u, d: u32, green: u32) {
+  let at = place.y * dr.shadow.z + place.x;
+  var known = atomicLoad(&shadow_map[at]);
+  loop {
+    let there = known >> 8u;
+    if (d >= there) { break; }
+    var word = (d << 8u) | (known & 0xFFu);
+    if (green != 0u) {
+      let fade = dr.shadow_fade.x + dr.shadow_fade.y * (f32(d) / f32(there));
+      let strength = select(255u, u32(clamp(f32(green) / fade, 0.0, 255.0)), fade != 0.0);
+      if (strength >= (known & 0xFFu)) { break; }
+      word = (known & 0xFFFFFF00u) | strength;
+    }
+    let put = atomicCompareExchangeWeak(&shadow_map[at], known, word);
+    if (put.exchanged) { break; }
+    known = put.old_value;
+  }
+}
+)";
+
 } // namespace
 
 std::string vertex_wgsl(const Config& c, const std::string& program) {
   std::ostringstream w;
   w << shadergen::kVertexUniformsWgsl;
-  w << kDrawStruct;
+  w << draw_struct(c);
   w << "@group(0) @binding(0) var<uniform> vsu: PicaVsUniforms;\n"
        "@group(0) @binding(2) var<storage, read> arena: array<u32>;\n";
   w << program;
-  w << kVOut;
+  w << vout_struct(c);
   // the four bytes from any address
   w << "fn word(a: u32) -> u32 {\n  let s = (a & 3u) * 8u;\n  let low = arena[a >> 2u];\n"
        "  if (s == 0u) { return low; }\n  return (low >> s) | (arena[(a >> 2u) + 1u] << (32u - s));\n}\n";
@@ -772,6 +961,7 @@ std::string vertex_wgsl(const Config& c, const std::string& program) {
   w << "  vout.quaternion = vec4f(" << pick(s.slots[4]) << ", " << pick(s.slots[5]) << ", " << pick(s.slots[6])
     << ", " << pick(s.slots[7]) << ");\n";
   w << "  vout.view = vec3f(" << pick(s.slots[18]) << ", " << pick(s.slots[19]) << ", " << pick(s.slots[20]) << ");\n";
+  if (c.clip_plane) w << "  vout.clip = dot(dr.clip_plane, pos);\n";
   w << "  return vout;\n}\n";
   return w.str();
 }
@@ -1016,9 +1206,12 @@ Config Config::as_general() const {
   std::copy(loader_fields, loader_fields + 12, g.loader_fields);
   g.fields = fields, g.aligned = aligned, g.topology = topology, g.plain_depth = plain_depth;
   g.upside_down = upside_down, g.anisotropy = anisotropy;
-  g.logic_mode = logic_mode == 0 || logic_mode == 7 ? logic_mode : 1; // what the fixed functions make of it
+  // what the fixed functions make of it
+  g.logic_mode = logic_mode == 0 || logic_mode == 7 || logic_mode == kInvertedCopy || logic_mode == kInvert ? logic_mode : 1;
   g.blend = blend, g.color_mask = color_mask, g.depth_test = depth_test, g.depth_write = depth_write;
   g.stencil = stencil, g.stencil_test = stencil_test, g.stencil_op = stencil_op, g.cull = cull;
+  g.clip_plane = clip_plane, g.texture0_type = texture0_type, g.shadow_map = shadow_map;
+  g.premultiplied = premultiplied, g.flat = flat;
   g.general = true;
   return g;
 }
@@ -1041,17 +1234,44 @@ void fill_general(const Config& c, DrawUniforms& du) {
   for (int i = 0; i < 8; ++i) du.general_flags[i / 4][i % 4] = c.light_flags[i];
 }
 
+namespace {
+
+// what is done to the color, px (0 to 255), on its way out
+std::string last_steps(const Config& c) {
+  std::string out;
+  if (c.logic_mode == kInvertedCopy) out += "  px = 255.0 - px;\n";
+  if (c.logic_mode == kInvert) out += "  px = vec4f(255.0);\n"; // times one minus the buffer's (Renderer::pipeline)
+  if (c.premultiplied) out += "  px = vec4f(px.rgb * dr.blend_source.rgb, px.a);\n";
+  if (c.shadow_map) out += "  cast_shadow(vec2u(inp.position.xy), u32(d * 16777215.0), u32(px.g));\n";
+  return out;
+}
+
+// the general fragment stage of a draw with features(): the same text, with them in it
+std::string general_wgsl(const Config& c) {
+  std::string text = kGeneralWgsl;
+  if (c.texture0_type) {
+    const size_t from = text.find("  if ((units & 1u) != 0u) {"), to = text.find("  if ((units & 2u) != 0u) {");
+    text.replace(from, to - from, "  if ((units & 1u) != 0u) { s_t0 = unit0(vec3f(inp.uv01.xy, inp.uv0w)); }\n");
+  }
+  text.insert(text.rfind("  var fout: FOut;"), last_steps(c));
+  const std::string start = "@fragment fn fs(inp: VOut) -> FOut {\n";
+  if (c.clip_plane) text.insert(text.find(start) + start.size(), "  if (inp.clip < 0.0) { discard; }\n");
+  return text;
+}
+
+} // namespace
+
 std::string fragment_wgsl(const Config& c) {
   std::ostringstream w;
-  w << kDrawStruct;
+  w << draw_struct(c);
   w << "@group(0) @binding(3) var<storage, read> lut_data: array<vec2f>;\n"
-       "@group(1) @binding(0) var tex0: texture_2d<f32>;\n"
+    << (c.layered() ? "@group(1) @binding(0) var tex0: texture_2d_array<f32>;\n" : "@group(1) @binding(0) var tex0: texture_2d<f32>;\n") <<
        "@group(1) @binding(1) var tex1: texture_2d<f32>;\n"
        "@group(1) @binding(2) var tex2: texture_2d<f32>;\n"
        "@group(1) @binding(3) var smp0: sampler;\n"
        "@group(1) @binding(4) var smp1: sampler;\n"
        "@group(1) @binding(5) var smp2: sampler;\n";
-  w << kVOut;
+  w << vout_struct(c);
   // fragment stage
   w << "fn border(mode: u32) -> bool { return mode == 1u || mode == 5u; }\n"
        "fn compare(function: u32, a: f32, b: f32) -> bool {\n"
@@ -1059,26 +1279,29 @@ std::string fragment_wgsl(const Config& c) {
        "    case 2u: { return a == b; }\n    case 3u: { return a != b; }\n    case 4u: { return a < b; }\n"
        "    case 5u: { return a <= b; }\n    case 6u: { return a > b; }\n    default: { return a >= b; }\n  }\n}\n";
   for (int unit = 0; unit < 3; ++unit)
-    if (c.general || c.textures >> unit & 1) w << texture_functions(unit, c.anisotropy != 0);
+    if ((c.general || c.textures >> unit & 1) && !(unit == 0 && c.texture0_type)) w << texture_functions(unit, c.anisotropy != 0);
+  if (c.texture0_type) w << unit0_functions(c.texture0_type);
+  if (c.shadow_map) w << kShadowMap;
   if (c.general) {
     w << "struct FOut {\n  @location(0) color: vec4f,\n" << (c.plain_depth ? "" : "  @builtin(frag_depth) depth: f32,\n")
       << "}\n"
          "fn rate(uv: vec2f, size: vec4u) -> f32 {\n  let scaled = uv * vec2f(f32(size.x), f32(size.y));\n"
          "  let dx = dpdx(scaled);\n  let dy = dpdy(scaled);\n"
          "  return 0.5 * log2(max(dot(dx, dx), dot(dy, dy)));\n}\n"
-      << kGeneralWgsl << (c.plain_depth ? "" : "  fout.depth = floor(d * 16777215.0) / 16777215.0;\n") << "  return fout;\n}\n";
+      << general_wgsl(c) << (c.plain_depth ? "" : "  fout.depth = floor(d * 16777215.0) / 16777215.0;\n") << "  return fout;\n}\n";
     return w.str();
   }
   if (c.lighting) w << lighting_function(c);
   if (c.proctex) w << proctex_function(c);
   w << "struct FOut {\n  @location(0) color: vec4f,\n" << (c.plain_depth ? "" : "  @builtin(frag_depth) depth: f32,\n") << "}\n";
   w << "@fragment fn fs(inp: VOut) -> FOut {\n";
+  if (c.clip_plane) w << "  if (inp.clip < 0.0) { discard; }\n";
   w << "  let color = clamp(inp.color, vec4f(0.0), vec4f(1.0));\n";
   w << "  var t0 = vec4f(0.0, 0.0, 0.0, 1.0);\n  var t1 = t0;\n  var t2 = t0;\n  let t3 = "
     << (c.proctex == 0 ? "t0" : c.proctex_coord == 0 ? "proctex(inp.uv01.xy)" : c.proctex_coord == 1 ? "proctex(inp.uv01.zw)" : "proctex(inp.uv2)") << ";\n";
   // the coordinates and their rates of change first, while control flow is uniform
   for (int unit = 0; unit < 3; ++unit) {
-    if (!(c.textures >> unit & 1)) continue;
+    if (!(c.textures >> unit & 1) || (unit == 0 && c.texture0_type)) continue;
     const std::string n = std::to_string(unit);
     std::string uv = unit == 0 ? "inp.uv01.xy" : unit == 1 ? "inp.uv01.zw" : (c.texture2_coord1 ? "inp.uv01.zw" : "inp.uv2");
     if (unit == 0 && c.texture0_projected) uv = "(inp.uv01.xy / inp.uv0w)";
@@ -1089,8 +1312,9 @@ std::string fragment_wgsl(const Config& c) {
     w << "  let rate" << n << " = 0.5 * log2(max(dot(dx" << n << ", dx" << n << "), dot(dy" << n << ", dy" << n
       << ")));\n";
   }
+  if (c.texture0_type) w << "  t0 = unit0(vec3f(inp.uv01.xy, inp.uv0w));\n";
   for (int unit = 0; unit < 3; ++unit)
-    if (c.textures >> unit & 1)
+    if ((c.textures >> unit & 1) && !(unit == 0 && c.texture0_type))
       // the slope in the texture's [0, 1] (t runs down: its sign flips)
       w << "  t" << unit << " = sample" << unit << "(uv" << unit << ", rate" << unit << ", vec2f(1.0, -1.0) * dpdx(uv"
         << unit << "), vec2f(1.0, -1.0) * dpdy(uv" << unit << "));\n";
@@ -1131,7 +1355,7 @@ std::string fragment_wgsl(const Config& c) {
   // what the combiners hand on is 8-bit
   w << "  var px = floor(prev * 255.0);\n";
   if (c.alpha_test) w << "  if (!compare(" << u(c.alpha_test - 1) << ", px.a, f32(dr.alpha_reference.x))) { discard; }\n";
-  if (!c.plain_depth || c.fog) {
+  if (!c.plain_depth || c.fog || c.shadow_map) {
     w << "  var d = dr.depth.y - inp.position.z * dr.depth.x;\n  if (dr.depth.z != 0.0) { d = d / inp.position.w; }\n";
     w << "  d = clamp(d, 0.0, 1.0);\n";
   }
@@ -1147,6 +1371,7 @@ std::string fragment_wgsl(const Config& c) {
   case 5: w << "  px = vec4f(255.0);\n"; break; // set
   default: break;
   }
+  w << last_steps(c);
   w << "  var fout: FOut;\n  fout.color = px / 255.0;\n";
   if (!c.plain_depth) w << "  fout.depth = floor(d * 16777215.0) / 16777215.0;\n";
   w << "  return fout;\n}\n";
