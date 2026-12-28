@@ -88,7 +88,7 @@ public:
 
   struct Stats {
     uint64_t draws = 0, skipped = 0, passes = 0, pipelines = 0, textures_decoded = 0, flushes = 0;
-    uint64_t shader_errors = 0, vertex_modules = 0, waiting = 0, gpu_transfers = 0; // waiting: draws skipped while their pipeline compiles
+    uint64_t shader_errors = 0, vertex_modules = 0, waiting = 0, gpu_transfers = 0, pictures_fetched = 0, textures_dropped = 0; // waiting: draws skipped while their pipeline compiles
     // vertex programs: translations loaded (load_translations), programs translated while running
     uint64_t programs_ahead = 0, programs_translated = 0;
     double translating = 0; // seconds, part of pipelines_time
@@ -147,11 +147,18 @@ private:
   wgpu::ComputePipeline tiled_pipeline_;
   wgpu::ComputePipeline depth_color_pipeline_;
   wgpu::TextureView depth_as_color(Surface& s);
+  // output_bytes: what it writes there, in all
   bool gpu_transfer(uint32_t input, uint32_t output, uint32_t input_dimensions, uint32_t output_dimensions,
-                    uint32_t flags);
+                    uint32_t flags, uint32_t output_bytes);
   // memory gets the GPU transfers on their way into a range (all of them with
   // the defaults), the oldest first
   void deliver(uint32_t address = 0, uint32_t size = UINT32_MAX);
+  // those wholly inside a range about to be written over, forgotten; whether one was that very range (on_pending
+  // still holds for it)
+  bool drop(uint32_t address, uint32_t size);
+  // a copy of a buffer the CPU can map, once the encoder's commands have run
+  wgpu::Buffer read_back_buffer(const wgpu::CommandEncoder& encoder, const wgpu::Buffer& from, uint64_t size);
+  wgpu::Future start_reading(const wgpu::Buffer& buffer, uint64_t size);
   // a color surface (in a color buffer format) or a depth one (D24S8)
   Surface& surface(uint32_t address, uint32_t width, uint32_t height, bool depth, uint32_t format = 0);
   void load(Surface& surface);
@@ -197,15 +204,17 @@ private:
   wgpu::BindGroupLayout depth_upload_layout_;
   wgpu::TextureView empty_texture_;
   wgpu::ComputePipeline transfer_pipeline_;
-  // GPU transfers whose bytes are on their way to memory: read back when
-  // something reaches their range, so the CPU never waits for them otherwise
+  // GPU transfers whose bytes memory does not have yet: read back when something reaches their range. A picture only
+  // shown never leaves the GPU; one the CPU read last time (pictures_read_) is on its way at once, not waited for
   struct Delivery {
     uint32_t address, size;
-    wgpu::Buffer buffer;
+    wgpu::Buffer picture;
+    wgpu::Buffer buffer; // the CPU's copy, null until asked for
     wgpu::Future mapped;
     std::vector<uint8_t> before; // memory when the transfer ran: bytes the game changed since are left to it
   };
   std::vector<Delivery> deliveries_;
+  std::set<uint32_t> pictures_read_;
   struct Picture {
     uint32_t address, size;
     wgpu::Buffer buffer;
@@ -220,6 +229,9 @@ private:
   std::set<uint64_t> checked_;           // PN_CHECK_SHADERS
   std::map<std::tuple<uint32_t, uint32_t, uint32_t, bool, uint32_t>, std::unique_ptr<Surface>> surfaces_;
   std::unordered_map<uint64_t, std::unique_ptr<Texture>> textures_;
+  static uint64_t texture_budget();
+  void forget_old_textures(); // past the budget, those unused for long
+  uint64_t texture_budget_ = texture_budget(), tick_ = 0; // tick: one more at each transfer
   // cached mode: the texture each (address, format, size, levels) decoded to,
   // while its memory is unchanged
   struct Known {
