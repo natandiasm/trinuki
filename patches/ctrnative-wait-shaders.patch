@@ -1,0 +1,13 @@
+--- a/src/host/main.cpp
++++ b/src/host/main.cpp
+@@ -572,7 +572,9 @@
+       // CTRN_TRUST_FLUSHES=1 (a game's game.env): decoded textures kept until the game flushes its cache over them (GSP's
+       // FlushDataCache, the kernel's Store/FlushProcessDataCache), as the console's GPU sees only what was flushed;
+       // otherwise forgotten at each command list and hashed again (Animal Crossing: Welcome amiibo, 0.25 ms an image)
+-      (std::getenv("CTRN_UNCACHED") ? 0 : PN_CACHE_SURFACES) | (std::getenv("CTRN_FIXED_STEP") ? 0 : PN_ASYNC_PIPELINES) |
++      // CTRN_WAIT_SHADERS=1: each pipeline waited for, instead of the draws that need it left out until it is made
++      (std::getenv("CTRN_UNCACHED") ? 0 : PN_CACHE_SURFACES) |
++          (std::getenv("CTRN_FIXED_STEP") || std::getenv("CTRN_WAIT_SHADERS") ? 0 : PN_ASYNC_PIPELINES) |
+           (std::getenv("CTRN_TRUST_FLUSHES") && !std::getenv("CTRN_UNCACHED") ? PN_TRUST_CPU_WRITES : 0),
+       message, sizeof message);
+   if (!engine) {

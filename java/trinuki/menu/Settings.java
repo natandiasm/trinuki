@@ -41,7 +41,7 @@ final class Settings {
     new Option("show_fps", "Show FPS", 0, NO_YES, OFF_ON,
         "A counter in the corner with the frames shown each second, those made in between by “Frame rate” included."),
     new Option("touch", "Touch controls", 0, v("auto", "on", "off"), v("Automatic", "On", "Off"),
-        "The console's buttons over the game. “Automatic” hides them while a gamepad is connected."),
+        "The console's buttons over the game. “Automatic” hides them while a gamepad is connected. To move them, press Back during a game."),
     new Option("touch_size", "Touch controls: size", 0, v("100", "85", "70"), v("Normal", "Smaller", "Smallest"),
         "How large the buttons over the game are."),
     new Option("touch_seen", "Touch controls: visibility", 0, v("100", "70", "45"), v("Normal", "Faint", "Very faint"),
@@ -58,6 +58,8 @@ final class Settings {
         "Above the game's own rate, the engine makes the frames in between; the game's speed never changes. “Automatic” starts at 60 and goes higher when this device holds it, lower when it does not. “Original” shows the game's own frames only."),
     new Option("compatible", "Compatible graphics", 0, NO_YES, OFF_ON,
         "Try it if a game closes when a 3D scene starts, which some phones' graphics drivers cause. Slower: the engine then uses one general shader in place of one for each material."),
+    new Option("shaders", "New shaders", 0, v("wait", "skip"), v("Wait for them", "Keep playing"),
+        "The first time a game shows something, this device compiles how to draw it. “Wait” holds the game for a moment; “Keep playing” does not, but the picture can flicker or miss objects meanwhile."),
     new Option("fast_cores", "Fast cores", 0, v("auto", "on", "off"), v("Automatic", "Always", "Never"),
         "Keeps the game and its drawing on the processor's fast cores. “Automatic” does so when Android cannot speed them up by itself."),
     new Option("texture_upscale", "Enhance textures", 0, v("1", "2", "4"), v("Off", "2×", "4×"),
@@ -207,6 +209,11 @@ final class Settings {
       if (value(e).equals("on")) effects.append(effects.length() == 0 ? "" : ",").append(e);
     l.add("CTRN_EFFECTS=" + effects);
     l.add("PN_GENERIC_ONLY=" + (value("compatible").equals("on") ? "1" : ""));
+    l.add("CTRN_WAIT_SHADERS=" + (value("shaders").equals("wait") ? "1" : ""));
+    // the engine's own touch buttons off (the app draws its own), and what it compiles told in host.log: GameActivity shows it
+    l.add("PN_TOUCH_PAD=0");
+    l.add("PN_LOG_SLOW=1");
+    l.add("PN_WARM_PART=1");
     l.add("CTRN_FAST_CORES=" + (value("fast_cores").equals("on") ? "1" : value("fast_cores").equals("off") ? "0" : ""));
     l.add("PN_ANISOTROPY=" + orElse(value("anisotropy"), "0"));
     l.add("CTRN_STEREO=" + orElse(value("stereo"), "off"));
