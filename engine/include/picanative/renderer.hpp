@@ -226,7 +226,10 @@ private:
   std::filesystem::path making_file(const Recipe& recipe) const;
   std::set<std::string> refused_;
   bool alone(const Recipe& recipe) const;
-  std::set<uint64_t> compiled_; // the fragment stages this driver has compiled, by the hash of their text
+  std::set<std::string> suspects_; // those compiling when an earlier run died: one of them is why, or none
+  // how long the draws may still hold the game for their pipelines, given back a little at a time
+  double patience_ = 0;
+  std::chrono::steady_clock::time_point patience_at_{};
   std::set<std::filesystem::path> making_; // the files of those compiling now
   std::string alone_;                       // the last that compiled with no other beside it, and since when
   std::chrono::steady_clock::time_point alone_since_{};

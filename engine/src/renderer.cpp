@@ -964,14 +964,17 @@ wgpu::RenderPipelineDescriptor* Renderer::describe(const Recipe& r, Described& d
 }
 
 // Nothing can stand in for it: a general one itself, or one with the procedural texture (Config::key ends with that
-// texture's 5 words, then whether it is a general one). Once the driver has compiled that fragment stage, which the
-// general pipelines nearly all share, the others with it are no longer a risk to take one at a time
-bool Renderer::alone(const Recipe& recipe) const {
+// texture's 5 words, then whether it is a general one)
+static bool first_needed(const std::string& id) {
   uint32_t end[6] = {};
-  if (recipe.id.size() < sizeof end) return false;
-  std::memcpy(end, recipe.id.data() + recipe.id.size() - sizeof end, sizeof end);
-  if (!end[0] && !end[5]) return false;
-  return !compiled_.count(fnv(reinterpret_cast<const uint8_t*>(recipe.fragment.data()), recipe.fragment.size()));
+  if (id.size() < sizeof end) return false;
+  std::memcpy(end, id.data() + id.size() - sizeof end, sizeof end);
+  return end[0] || end[5];
+}
+
+// with no other beside it: should this run die too, it is the one
+bool Renderer::alone(const Recipe& recipe) const {
+  return !suspects_.empty() && suspects_.count(making_file(recipe).filename().string());
 }
 
 size_t Renderer::pipeline_threads(bool ahead) {
@@ -988,12 +991,14 @@ size_t Renderer::pipeline_threads(bool ahead) {
     return size_t{6};
 #endif
   }();
-  return std::min({ahead ? cores - 1 : cores / 2, memory, size_t{6}});
+  // during the game, two cores are its own
+  return std::min({ahead ? cores - 1 : std::max<size_t>(cores - 2, 1), memory, size_t{6}});
 }
 
 // A driver may crash on a shader it cannot compile (Adreno ones on some lighting), or take all the memory. Each
-// pipeline has an empty file in the cache's folder while it compiles: one left there by a run that ended in the middle
-// is not compiled again on this device while its shaders stay the same, and its draws are the general one's, or none
+// pipeline has an empty file in the cache's folder while it compiles. Those left there by a run that ended in the middle
+// (a crash, or the app closed by force) are suspects: compiled again, one at a time. One left there again is not
+// compiled any more on this device while its shaders stay the same, and its draws are the general one's, or none
 std::filesystem::path Renderer::making_file(const Recipe& recipe) const {
   if (!async_) return {};
   const std::string all = recipe.id + recipe.vertex + recipe.fragment;
@@ -1017,7 +1022,15 @@ void Renderer::set_async_pipelines(bool on, bool wait) {
   std::error_code error;
   std::filesystem::create_directories(gpu::cache_dir(), error);
   for (const auto& entry : std::filesystem::directory_iterator(gpu::cache_dir(), error))
-    if (const std::string name = entry.path().filename().string(); name.starts_with("making-")) refused_.insert(name);
+    if (const std::string name = entry.path().filename().string(); name.starts_with("suspect-")) suspects_.insert(name.substr(8));
+    else if (name.starts_with("making-")) refused_.insert(name);
+  for (auto it = refused_.begin(); it != refused_.end();) {
+    if (suspects_.erase(*it)) { ++it; continue; } // for the second time
+    suspects_.insert(*it);
+    std::filesystem::rename(gpu::cache_dir() / *it, gpu::cache_dir() / ("suspect-" + *it), error);
+    it = refused_.erase(it);
+  }
+  if (!suspects_.empty()) std::fprintf(stderr, "[picanative] %zu pipelines were compiling when an earlier run ended: one at a time\n", suspects_.size());
   if (!refused_.empty())
     std::fprintf(stderr, "[picanative] %zu pipelines that an earlier run did not finish compiling are not tried again\n", refused_.size());
 }
@@ -1039,10 +1052,9 @@ void Renderer::start_pipeline(const Recipe& recipe) {
   const std::string id = recipe.id, source = recipe.vertex + recipe.fragment;
   const gpu::LowPriorityThreads low;
   const auto since = std::chrono::steady_clock::now();
-  const uint64_t fragment = fnv(reinterpret_cast<const uint8_t*>(recipe.fragment.data()), recipe.fragment.size());
   warming_[id] = gpu_.device.CreateRenderPipelineAsync(
       pd, wgpu::CallbackMode::WaitAnyOnly,
-      [this, id, source, making, since, fragment](wgpu::CreatePipelineAsyncStatus status, wgpu::RenderPipeline ready, wgpu::StringView message) {
+      [this, id, source, making, since](wgpu::CreatePipelineAsyncStatus status, wgpu::RenderPipeline ready, wgpu::StringView message) {
         // PN_LOG_SLOW: told as it is, this one among those compiling, for the app to show
         static const bool log = std::getenv("PN_LOG_SLOW") != nullptr;
         if (log)
@@ -1051,11 +1063,10 @@ void Renderer::start_pipeline(const Recipe& recipe) {
         compiling_.erase(id);
         std::error_code ignored;
         if (making_.erase(making)) std::filesystem::remove(making, ignored);
+        if (const std::string name = making.filename().string(); suspects_.erase(name)) std::filesystem::remove(gpu::cache_dir() / ("suspect-" + name), ignored);
         if (status != wgpu::CreatePipelineAsyncStatus::Success) {
           ++stats_.shader_errors;
           if (errors.size() < 3) errors.push_back(std::string(std::string_view(message)) + "\n--- WGSL ---\n" + source);
-        } else {
-          compiled_.insert(fragment);
         }
         pipelines_[id] = std::move(ready);
       });
@@ -1065,18 +1076,27 @@ void Renderer::pump_pipelines() {
   for (auto it = warming_.begin(); it != warming_.end();)
     if (gpu_.instance.WaitAny(it->second, 0) == wgpu::WaitStatus::Success) it = warming_.erase(it);
     else ++it;
-  // one that nothing can stand in for compiles with no other beside it, so that a crash is laid to the right one; a
-  // slow one holds the others back for a time only
+  // those that nothing can stand in for first: a general one is many objects on the screen. The suspects last, each with
+  // no other beside it; a slow one holds the others back for a time only
   const auto now = std::chrono::steady_clock::now();
+  if (warming_.count(alone_) && now - alone_since_ < std::chrono::seconds(5)) return;
   while (!queued_.empty() && warming_.size() < pipeline_threads(ahead_)) {
-    if (async_ && !warming_.empty()) {
-      if (warming_.count(alone_) && now - alone_since_ < std::chrono::seconds(5)) break;
-      if (alone(queued_.front())) break;
+    auto chosen = queued_.end();
+    for (auto it = queued_.begin(); it != queued_.end(); ++it) {
+      if (alone(*it)) continue;
+      if (chosen == queued_.end()) chosen = it;
+      if (ahead_ || first_needed(it->id)) { chosen = it; break; }
     }
-    if (alone(queued_.front())) alone_ = queued_.front().id, alone_since_ = now;
-    const Recipe next = std::move(queued_.front());
-    queued_.pop_front();
+    const bool suspect = chosen == queued_.end();
+    if (suspect) {
+      if (!warming_.empty()) return;
+      chosen = queued_.begin();
+      alone_ = chosen->id, alone_since_ = now;
+    }
+    const Recipe next = std::move(*chosen);
+    queued_.erase(chosen);
     start_pipeline(next);
+    if (suspect && !warming_.empty()) return;
   }
 }
 
@@ -1186,7 +1206,15 @@ wgpu::RenderPipeline Renderer::pipeline_for(const draw::Config& c, const pica::S
       // whichever comes first: a short halt the first time rather than an object missing
       const auto made = pipelines_.find(general_id);
       const bool general = made != pipelines_.end() && made->second;
-      if (!general || !started) wait_pipeline(own_id, (general ? 5 : 50) * 1'000'000, general ? nullptr : &general_id);
+      // (a fifth of the time at most, whatever the number of draws: a new scene has a hundred, and the game would stop)
+      const auto now = std::chrono::steady_clock::now();
+      patience_ = std::min(50.0, patience_ + 0.2 * std::chrono::duration<double, std::milli>(now - patience_at_).count());
+      patience_at_ = now;
+      if (const double most = std::min(patience_, general ? 5.0 : 50.0); (!general || !started) && most >= 1.0) {
+        wait_pipeline(own_id, static_cast<uint64_t>(most * 1e6), general ? nullptr : &general_id);
+        patience_at_ = std::chrono::steady_clock::now();
+        patience_ -= std::chrono::duration<double, std::milli>(patience_at_ - now).count();
+      }
       if (const auto own = pipelines_.find(own_id); own != pipelines_.end() && own->second) return own->second;
     }
   }
