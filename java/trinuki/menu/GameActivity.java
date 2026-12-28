@@ -41,14 +41,19 @@ public final class GameActivity extends fr.portnatif.sm3dl.MainActivity {
   private static final Pattern MADE = Pattern.compile("\\[picanative\\] (?:specialised|generic) pipeline made in ");
   private static final Pattern EARLIER = Pattern.compile("\\[host\\] ([1-9]\\d*) GPU pipelines of earlier runs");
   private static final Pattern LEFT = Pattern.compile("\\[host\\] earlier pipelines left (\\d+)");
+  private static final Pattern TOO_MUCH = Pattern.compile("\\[fps\\] 60 does not hold: the game's own rate is ([0-9]+)");
   private static final Pattern FIRST = Pattern.compile("\\[host\\] first picture after");
   private static final Pattern UNDER_WAY = Pattern.compile("\\[host\\] command list (under way|over)");
   static final String AGAIN = "again.txt"; // for the menu: the game to start again at once
+  private static final int CALM = 15000, ADVICE = 20000; // ms without a shader compiling before 60 FPS is judged; the advice on the screen
   private static final int NO_NEWS = 25000; // ms without a word from the engine once the shaders load: given up
   private static final int LOOK = 250, LINGER = 1500, STUCK = 15000, KEPT = 30; // ms; one ready sooner than KEPT was not compiled, only read
   private TextView fps, shaders;
   private TouchControls touch;
   private GameMenu paused;
+  private View advice; // to leave "Always 60 FPS"
+  private boolean advised; // once a game, and once more when the rate is chosen again
+  private long compiledAt; // (the reader's thread's)
   private volatile Loading loading; // until the first picture, when there are shaders to load
   private File underWay;
   private int toLoad, loadedOnes; // (the reader's thread's)
@@ -149,7 +154,11 @@ public final class GameActivity extends fr.portnatif.sm3dl.MainActivity {
       draw();
       return;
     }
-    if (key.equals("fps")) refresh(settings.value("fps"));
+    if (key.equals("fps")) {
+      refresh(settings.value("fps"));
+      advised = false;
+      closeAdvice();
+    }
     try {
       change(String.join("\n", settings.variables()));
     } catch (UnsatisfiedLinkError e) { // the engine is not loaded yet
@@ -235,14 +244,16 @@ public final class GameActivity extends fr.portnatif.sm3dl.MainActivity {
       look1(text);
       return;
     }
-    String rate = null, note = null;
+    String rate = null, note = null, own = null;
     for (String line : text.split("\n")) {
       Matcher m;
       if ((m = RATE.matcher(line)).find()) rate = String.format(Locale.ROOT, "%.0f FPS", Double.parseDouble(m.group(1)));
       else if ((m = AHEAD.matcher(line)).find()) note = "Preparing shaders: " + m.group(1) + " of " + m.group(2);
       else if ((m = EARLIER.matcher(line)).find()) note = "Loading shaders: " + m.group(1);
       else if ((m = LEFT.matcher(line)).find()) note = "Preparing shaders: " + m.group(1) + " left";
+      else if ((m = TOO_MUCH.matcher(line)).find()) own = m.group(1);
       else if ((m = READY.matcher(line)).find()) {
+        if (Double.parseDouble(m.group(1)) >= KEPT) compiledAt = SystemClock.uptimeMillis();
         left = Math.max(0, Integer.parseInt(m.group(2)) - 1); // (the one ready is still counted)
         if (Double.parseDouble(m.group(1)) >= KEPT) ++made;
         else if (lastShader == 0 && note == null) continue;
@@ -261,6 +272,10 @@ public final class GameActivity extends fr.portnatif.sm3dl.MainActivity {
     if (over) {
       lastShader = 0;
       waitedFor = made = left = 0;
+    }
+    if (own != null && now - compiledAt > CALM) { // (shaders compiling slow any rate down, for a time only)
+      String rateOfItsOwn = own;
+      runOnUiThread(() -> advise(rateOfItsOwn));
     }
     if (rate == null && note == null && !over) return;
     String shownRate = rate, shownNote = note;
@@ -290,6 +305,52 @@ public final class GameActivity extends fr.portnatif.sm3dl.MainActivity {
       if (over) loaded();
       else if (stuck) skipLoading();
     });
+  }
+
+  /** "Always 60 FPS" slows the game down here: says so, and offers the game's own rate. */
+  private void advise(String own) {
+    if (advised || paused != null || touch != null && touch.arranging()) return;
+    advised = true;
+    LinearLayout box = new LinearLayout(this);
+    box.setOrientation(LinearLayout.VERTICAL);
+    box.setPadding(dp(14), dp(10), dp(14), dp(12));
+    box.setBackground(backdrop(0xF5F6F6F9, 0xFF3FEBAA, dp(18)));
+    box.setClickable(true);
+    TextView said = new TextView(this);
+    said.setText("60 FPS is too much for this phone here, so the game is running slow. The original rate (" + own + " FPS) would play better.");
+    said.setTextColor(0xFF3A3B42);
+    said.setTextSize(15);
+    said.setGravity(Gravity.CENTER);
+    said.setPadding(dp(4), 0, dp(4), dp(8));
+    box.addView(said);
+    LinearLayout answers = new LinearLayout(this);
+    answers.setGravity(Gravity.CENTER);
+    answers.addView(button("Keep 60 FPS", 0xFF62636C, this::closeAdvice));
+    answers.addView(button("Use original", 0xFF0B7F59, this::originalRate));
+    box.addView(answers);
+    FrameLayout.LayoutParams where = new FrameLayout.LayoutParams(dp(420), ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP | Gravity.CENTER_HORIZONTAL);
+    where.setMargins(0, dp(10), 0, 0);
+    addContentView(box, where);
+    advice = box;
+    box.postDelayed(() -> {
+      if (advice == box) closeAdvice();
+    }, ADVICE);
+  }
+
+  private void closeAdvice() {
+    if (advice != null) ((ViewGroup) advice.getParent()).removeView(advice);
+    advice = null;
+  }
+
+  private void originalRate() {
+    closeAdvice();
+    try {
+      settings.put("fps", "original");
+    } catch (IOException e) {
+      android.widget.Toast.makeText(this, "Could not save: " + e.getMessage(), android.widget.Toast.LENGTH_LONG).show();
+      return;
+    }
+    changed("fps");
   }
 
   private String compilingNote() { return waitedFor == 0 ? "Compiling shaders…" : "Compiling shaders… " + waitedFor + " ready"; }
@@ -339,6 +400,7 @@ public final class GameActivity extends fr.portnatif.sm3dl.MainActivity {
 
   private void ask() {
     if (touch != null) touch.release();
+    closeAdvice(); // the menu has the same choice
     paused = new GameMenu(this, settings, this::changed);
     addContentView(paused, new ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
     paused.focus();
