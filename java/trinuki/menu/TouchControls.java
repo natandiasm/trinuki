@@ -30,10 +30,11 @@ import java.util.TreeMap;
 final class TouchControls implements InputManager.InputDeviceListener {
   // picanative/api.h, PN_*
   private static final int A = 1, B = 1 << 1, SELECT = 1 << 2, START = 1 << 3, RIGHT = 1 << 4, LEFT = 1 << 5, UP = 1 << 6,
-      DOWN = 1 << 7, R = 1 << 8, L = 1 << 9, KEY_X = 1 << 10, KEY_Y = 1 << 11;
+      DOWN = 1 << 7, R = 1 << 8, L = 1 << 9, KEY_X = 1 << 10, KEY_Y = 1 << 11, ZL = 1 << 14, ZR = 1 << 15;
 
-  /** What the player holds, for the host (patches/ctrnative-touch-controls.patch): PN_* bits, the circle pad, -1 to 1. */
-  private static native void hold(int buttons, float x, float y);
+  /** What the player holds, for the host (patches/ctrnative-touch-controls.patch): PN_* bits, the circle pad and the
+   * New 3DS's C-stick, -1 to 1. */
+  private static native void hold(int buttons, float x, float y, float cx, float cy);
 
   private final GameActivity activity;
   private final File places; // where the player moved them: "land.L=0.1,0.2", each one's middle as a part of the screen
@@ -41,15 +42,15 @@ final class TouchControls implements InputManager.InputDeviceListener {
   private final boolean always;
   private final float size, seen;
   private final List<Group> groups = new ArrayList<>();
-  private float padX, padY;
+  private final Stick circle, cStick; // the C-stick: null but in a New 3DS game
   private int held;
   private String pad = Pads.connected();
   private boolean hidden;       // by the player's button over the game
   private FrameLayout arranger; // while the player moves the buttons
   private final Map<String, float[]> moved = new TreeMap<>();
 
-  /** choice: "auto" (none while a gamepad is there) or "on". size, seen: 1 as they are, less for smaller and fainter ones. */
-  TouchControls(GameActivity activity, File places, String choice, float size, float seen) {
+  /** choice: "auto" (none while a gamepad is there) or "on". newOnly: a New 3DS game, which has more buttons. size, seen: 1 as they are, less for smaller and fainter ones. */
+  TouchControls(GameActivity activity, File places, String choice, boolean newOnly, float size, float seen) {
     this.activity = activity;
     this.places = places;
     this.size = size;
@@ -58,11 +59,18 @@ final class TouchControls implements InputManager.InputDeviceListener {
     devices = activity.getSystemService(InputManager.class);
     read();
     int bottom = Gravity.BOTTOM, left = Gravity.START, right = Gravity.END;
-    add("circle", new CirclePad(activity), 132, 132, bottom | left, 22, 20);
+    circle = new Stick(activity, "Circle pad");
+    cStick = newOnly ? new Stick(activity, "C-stick") : null;
+    add("circle", circle, 132, 132, bottom | left, 22, 20);
     add("cross", new Cross(activity), 108, 108, bottom | left, 34, 166);
     add("abxy", new Diamond(activity), 164, 164, bottom | right, 18, 20);
     add("l", new Key(activity, "L", L), 92, 44, Gravity.TOP | left, 22, 44);
     add("r", new Key(activity, "R", R), 92, 44, Gravity.TOP | right, 22, 44);
+    if (newOnly) { // ZL and ZR beside L and R, towards the middle; the C-stick over A, B, X, Y, as on the console
+      add("zl", new Key(activity, "ZL", ZL), 56, 44, Gravity.TOP | left, 122, 44);
+      add("zr", new Key(activity, "ZR", ZR), 56, 44, Gravity.TOP | right, 122, 44);
+      add("cstick", cStick, 76, 76, bottom | right, 62, 188);
+    }
     add("select", new Key(activity, "SELECT", SELECT), 72, 32, bottom | Gravity.CENTER_HORIZONTAL, -44, 8);
     add("start", new Key(activity, "START", START), 72, 32, bottom | Gravity.CENTER_HORIZONTAL, 44, 8);
     add("hide", new Hide(activity), 44, 44, bottom | Gravity.CENTER_HORIZONTAL, 0, 2); // away from what a finger looks for in a hurry
@@ -215,7 +223,7 @@ final class TouchControls implements InputManager.InputDeviceListener {
     if ((all & ~held) != 0) groups.get(0).performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
     held = all;
     try {
-      hold(all, padX, padY);
+      hold(all, circle.padX, circle.padY, cStick == null ? 0 : cStick.padX, cStick == null ? 0 : cStick.padY);
     } catch (UnsatisfiedLinkError e) { // the engine is not loaded yet
       android.util.Log.w("Trinuki", "touch controls: " + e.getMessage());
     }
@@ -397,10 +405,12 @@ final class TouchControls implements InputManager.InputDeviceListener {
     }
   }
 
-  private final class CirclePad extends Group {
-    CirclePad(Context c) {
+  private final class Stick extends Group {
+    float padX, padY;
+
+    Stick(Context c, String name) {
       super(c);
-      setContentDescription("Circle pad");
+      setContentDescription(name);
     }
 
     @Override int at(float x, float y) { return 0; }

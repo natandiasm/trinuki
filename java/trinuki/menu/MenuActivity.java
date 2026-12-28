@@ -298,7 +298,7 @@ public final class MenuActivity extends Activity {
     notes().edit().remove("learned").apply();
     File begun = new File(new File(Game.base(this), j.name), "begun.txt");
     if (begun.isFile()) {
-      run(j, Settings.of(this, j).variables());
+      play(j);
       return;
     }
     GameActivity.forgetShaders(new File(Game.base(this), j.name)); // an older version's, its shaders not kept: minutes to compile
@@ -309,8 +309,22 @@ public final class MenuActivity extends Activity {
       } catch (IOException e) {
         // told again the next time, nothing worse
       }
-      run(j, Settings.of(this, j).variables());
+      play(j);
     }));
+  }
+
+  // A game for the New 3DS alone may fill 178 MB of the console's memory, twice what the others have, besides its code and
+  // its pictures. An estimate, on the safe side: no such game was measured on a phone
+  private static final long NEW_ONLY_NEEDS = 1000L << 20;
+
+  private void play(Game j) {
+    ActivityManager.MemoryInfo m = new ActivityManager.MemoryInfo();
+    getSystemService(ActivityManager.class).getMemoryInfo(m);
+    Runnable go = () -> run(j, Settings.of(this, j).variables());
+    if (!j.rom.newOnly || m.availMem >= NEW_ONLY_NEEDS) go.run();
+    else view.ask(new Dialog(view, "Little memory left", "This game was made for the New Nintendo 3DS and needs more memory than the others. This phone has "
+        + SaveFiles.sizeText(m.availMem) + " free now, so Android may close the game. Close the other apps before you play.")
+        .button("Cancel", Art.GREY, null).button("Play anyway", 0xFF0B7F59, go));
   }
 
   private void run(Game j, List<String> variables) {
@@ -329,6 +343,7 @@ public final class MenuActivity extends Activity {
     keep("last", j.name);
     Intent i = new Intent().setClassName(this, "trinuki.menu.GameActivity");
     i.putExtra("game", j.name);
+    i.putExtra("newOnly", j.rom.newOnly);
     i.putExtra("turn", Settings.of(this, j).value("turn").equals("on"));
     startActivity(i);
   }

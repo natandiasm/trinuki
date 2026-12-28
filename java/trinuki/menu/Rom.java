@@ -18,6 +18,7 @@ final class Rom {
 
   long id;
   String title = "", description = "", publisher = "";
+  boolean newOnly; // made for the New 3DS alone: more memory, a C-stick, ZL and ZR
   Bitmap icon; // 48x48 drawn four times as large, pixel by pixel; null when the ROM has none
 
   static Rom read(FileChannel f) throws IOException {
@@ -33,6 +34,9 @@ final class Rom {
     if (ncch + u32(h, 0x104) * 0x200 > f.size()) throw new Refused("The file is incomplete. Copy the ROM again and retry.");
     Rom rom = new Rom();
     rom.id = h.getLong(0x108);
+    // the engine's own rule (src/host/main.cpp): the exheader's New 3DS memory mode, and a title id 000400000Fxxxxxx
+    ByteBuffer extended = chunk(f, ncch + 0x200, 0x400);
+    rom.newOnly = extended != null && (extended.get(0x20D) & 15) != 0 && extended.get(0x203) == 0x0F;
     long exefs = ncch + u32(h, 0x1A0) * 0x200;
     ByteBuffer table = chunk(f, exefs, 0x200);
     // decrypted: the NoCrypto flag, or an ExeFS that reads in clear (some tools decrypt and leave the flag)

@@ -148,7 +148,7 @@ public final class GameActivity extends fr.portnatif.sm3dl.MainActivity {
     fps.setVisibility(settings.value("show_fps").equals("on") ? View.VISIBLE : View.GONE);
     if (touch != null) touch.close();
     String controls = settings.value("touch");
-    touch = controls.equals("off") ? null : new TouchControls(this, new File(getExternalFilesDir(null), "touch.txt"), controls,
+    touch = controls.equals("off") ? null : new TouchControls(this, new File(getExternalFilesDir(null), "touch.txt"), controls, getIntent().getBooleanExtra("newOnly", false),
         Integer.parseInt(settings.value("touch_size")) / 100f, Integer.parseInt(settings.value("touch_seen")) / 100f);
     if (paused != null) paused.bringToFront();
   }
