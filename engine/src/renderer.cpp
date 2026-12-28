@@ -122,7 +122,7 @@ wgpu::BlendFactor blend_factor(uint32_t raw) {
   case 7: return wgpu::BlendFactor::OneMinusSrcAlpha;
   case 8: return wgpu::BlendFactor::DstAlpha;
   case 9: return wgpu::BlendFactor::OneMinusDstAlpha;
-  // shortcut: WebGPU has one constant: constant alpha reads the constant color, no game seen uses it yet
+  // WebGPU has one constant: for the constant alpha it is that in every channel (Renderer::record)
   case 10: case 12: return wgpu::BlendFactor::Constant;
   case 11: case 13: return wgpu::BlendFactor::OneMinusConstant;
   case 14: return wgpu::BlendFactor::SrcAlphaSaturated;
@@ -1685,6 +1685,16 @@ void Renderer::record(const pica::State& state, bool indexed, const std::vector<
   unpack(r[0x103], d.blend_constant);
 
   draw::DrawUniforms du{};
+  if (const uint32_t source = r[0x101] >> 16 & 0xF, destination = r[0x101] >> 20 & 0xF; (r[0x100] >> 8 & 1)) {
+    if (config.premultiplied)
+      for (int k = 0; k < 3; ++k) {
+        const float factor = d.blend_constant[source < 12 ? k : 3];
+        du.blend_source[k] = source & 1 ? 1.0f - factor : factor;
+      }
+    // the constant's alpha as a color's factor: the constant is that in every channel (alpha has no other)
+    if (destination == 12 || destination == 13 || (!config.premultiplied && (source == 12 || source == 13)))
+      for (int k = 0; k < 3; ++k) d.blend_constant[k] = d.blend_constant[3];
+  }
   // textures first: one drawn into in this command list writes the pending
   // draws back to memory, which starts the arenas over
   d.layered = config.layered();

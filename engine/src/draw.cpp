@@ -652,7 +652,16 @@ Config configure(const pica::State& state, const vertex::Layout& layout) {
   }
   const bool blending = r[0x100] >> 8 & 1;
   c.logic_mode = blending ? 0 : (r[0x102] & 0xF) + 1;
-  if (blending) c.blend = r[0x101];
+  if (blending) {
+    c.blend = r[0x101];
+    // WebGPU has one constant: a color blended by the constant color on one side and by the constant alpha on the
+    // other gets its source's factor in the shader
+    const auto constant = [](uint32_t factor) { return factor == 10 || factor == 11 ? 1 : factor == 12 || factor == 13 ? 2 : 0; };
+    const int source = constant(c.blend >> 16 & 0xF), destination = constant(c.blend >> 20 & 0xF);
+    const bool factors = (c.blend & 7) != 3 && (c.blend & 7) != 4; // minimum and maximum take none
+    if (factors && source && destination && source != destination)
+      c.premultiplied = true, c.blend = (c.blend & ~0xF0000u) | 0x10000u;
+  }
   c.color_mask = r[0x113] != 0 ? (r[0x107] >> 8 & 0xF) : 0;
   const bool writable = r[0x115] != 0;
   c.depth_test = r[0x107] & 1 ? (r[0x107] >> 4 & 7) + 1 : 0;
@@ -674,7 +683,7 @@ Config configure(const pica::State& state, const vertex::Layout& layout) {
   if ((r[0x100] & 3) == 3) {
     // a shadow map: the fragment's depth and green go in the color buffer by a rule of their own, the output stage's
     // settings are not looked at
-    c.shadow_map = true;
+    c.shadow_map = true, c.premultiplied = false;
     c.alpha_test = 0, c.logic_mode = kCopy, c.blend = 0, c.color_mask = 0xF;
     c.depth_test = 0, c.depth_write = false, c.stencil = false, c.stencil_test = c.stencil_op = 0;
     c.plain_depth = true; // no depth buffer
@@ -724,6 +733,7 @@ const char* kVOut = R"(struct VOut {
 const char* kDrawExtra = R"(  clip_plane: vec4f,
   shadow: vec4u,
   shadow_fade: vec4f,
+  blend_source: vec4f,
 )";
 
 std::string draw_struct(const Config& c) {
@@ -1187,6 +1197,7 @@ Config Config::as_general() const {
   g.blend = blend, g.color_mask = color_mask, g.depth_test = depth_test, g.depth_write = depth_write;
   g.stencil = stencil, g.stencil_test = stencil_test, g.stencil_op = stencil_op, g.cull = cull;
   g.clip_plane = clip_plane, g.texture0_type = texture0_type, g.shadow_map = shadow_map;
+  g.premultiplied = premultiplied;
   g.general = true;
   return g;
 }
@@ -1214,6 +1225,7 @@ namespace {
 // what is done to the color, px (0 to 255), on its way out
 std::string last_steps(const Config& c) {
   std::string out;
+  if (c.premultiplied) out += "  px = vec4f(px.rgb * dr.blend_source.rgb, px.a);\n";
   if (c.shadow_map) out += "  cast_shadow(vec2u(inp.position.xy), u32(d * 16777215.0), u32(px.g));\n";
   return out;
 }
