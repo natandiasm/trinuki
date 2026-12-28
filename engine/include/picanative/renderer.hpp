@@ -1,5 +1,6 @@
 #pragma once
 
+#include "picanative/pace.hpp"
 #include "picanative/draw.hpp"
 #include "picanative/gpu.hpp"
 #include "picanative/memory.hpp"
@@ -220,6 +221,9 @@ private:
   // Dawn makes one thread for each pipeline compiling and keeps it: at most this many at once, the others queued.
   // ahead: before the game starts, when nothing else needs the processor
   static size_t pipeline_threads(bool ahead);
+  size_t pipelines_at_once() const; // the same, as measured on this device
+  void timed_pipeline(size_t beside, double milliseconds);
+  Pace pace_;
   bool ahead_ = false;
   std::deque<Recipe> queued_; // the next one first
   bool wait_pipeline(const std::string& id, uint64_t nanoseconds, const std::string* other = nullptr); // whether it (or the other) is there

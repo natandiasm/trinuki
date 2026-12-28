@@ -991,8 +991,27 @@ size_t Renderer::pipeline_threads(bool ahead) {
     return size_t{6};
 #endif
   }();
-  // during the game half of the cores: with more, each takes so much longer that fewer are ready (measured on a phone)
+  // during the game half of the cores to begin with, then what is measured (pace.hpp)
   return std::min({ahead ? cores - 1 : cores / 2, memory, size_t{6}});
+}
+
+// one more than those that wait for nobody: a general one always finds its place
+size_t Renderer::pipelines_at_once() const {
+  static const bool asked = [] { const char* n = std::getenv("PN_DAWN_THREADS"); return n && std::atoi(n) > 0; }();
+  if (ahead_ || asked) return pipeline_threads(ahead_);
+  return std::min<size_t>(static_cast<size_t>(pace_.at_once()) + 1, pipeline_threads(true));
+}
+
+void Renderer::timed_pipeline(size_t beside, double milliseconds) {
+  const int before = pace_.at_once();
+  pace_.took(static_cast<int>(beside), milliseconds);
+  if (pace_.at_once() == before) return;
+  std::ofstream(gpu::cache_dir() / "pace", std::ios::trunc) << pace_.text();
+  if (std::getenv("PN_LOG_SLOW")) {
+    std::string text = pace_.text();
+    std::replace(text.begin(), text.end(), '\n', ';');
+    std::fprintf(stderr, "[picanative] %d pipelines at a time now (number, timed, ms each: %s)\n", pace_.at_once(), text.c_str());
+  }
 }
 
 // A driver may crash on a shader it cannot compile (Adreno ones on some lighting), or take all the memory. Each
@@ -1021,6 +1040,11 @@ void Renderer::set_async_pipelines(bool on, bool wait) {
   if (!on) return;
   std::error_code error;
   std::filesystem::create_directories(gpu::cache_dir(), error);
+  {
+    std::ifstream in(gpu::cache_dir() / "pace");
+    pace_.read(std::string(std::istreambuf_iterator<char>(in), {}));
+    pace_.limits(static_cast<int>(pipeline_threads(false)) - 1, static_cast<int>(pipeline_threads(true)) - 1);
+  }
   for (const auto& entry : std::filesystem::directory_iterator(gpu::cache_dir(), error))
     if (const std::string name = entry.path().filename().string(); name.starts_with("suspect-")) suspects_.insert(name.substr(8));
     else if (name.starts_with("making-")) refused_.insert(name);
@@ -1052,14 +1076,16 @@ void Renderer::start_pipeline(const Recipe& recipe) {
   const std::string id = recipe.id, source = recipe.vertex + recipe.fragment;
   const gpu::LowPriorityThreads low;
   const auto since = std::chrono::steady_clock::now();
+  const bool timed = !ahead_ && !first_needed(id); // the general ones are longer than the others
+  const size_t beside = warming_.size() + 1;
   warming_[id] = gpu_.device.CreateRenderPipelineAsync(
       pd, wgpu::CallbackMode::WaitAnyOnly,
-      [this, id, source, making, since](wgpu::CreatePipelineAsyncStatus status, wgpu::RenderPipeline ready, wgpu::StringView message) {
+      [this, id, source, making, since, timed, beside](wgpu::CreatePipelineAsyncStatus status, wgpu::RenderPipeline ready, wgpu::StringView message) {
         // PN_LOG_SLOW: told as it is, this one among those compiling, for the app to show
         static const bool log = std::getenv("PN_LOG_SLOW") != nullptr;
-        if (log)
-          std::fprintf(stderr, "[picanative] pipeline ready after %.0f ms (%zu compiling)\n",
-                       std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - since).count(), compiling_.size());
+        const double took = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - since).count();
+        if (log) std::fprintf(stderr, "[picanative] pipeline ready after %.0f ms (%zu compiling)\n", took, compiling_.size());
+        if (timed && !ahead_) timed_pipeline((beside + warming_.size() + 1) / 2, took);
         compiling_.erase(id);
         std::error_code ignored;
         if (making_.erase(making)) std::filesystem::remove(making, ignored);
@@ -1080,7 +1106,7 @@ void Renderer::pump_pipelines() {
   // no other beside it; a slow one holds the others back for a time only
   const auto now = std::chrono::steady_clock::now();
   if (warming_.count(alone_) && now - alone_since_ < std::chrono::seconds(5)) return;
-  while (!queued_.empty() && warming_.size() < pipeline_threads(ahead_)) {
+  while (!queued_.empty() && warming_.size() < pipelines_at_once()) {
     auto chosen = queued_.end();
     for (auto it = queued_.begin(); it != queued_.end(); ++it) {
       if (alone(*it)) continue;
@@ -1090,7 +1116,7 @@ void Renderer::pump_pipelines() {
     const bool suspect = chosen == queued_.end();
     // the others wait for the general ones that compile, and leave a thread for the next one of these
     if (!ahead_ && !suspect && !first_needed(chosen->id) && !warming_.empty() &&
-        (warming_.size() + 1 >= pipeline_threads(ahead_) ||
+        (warming_.size() + 1 >= pipelines_at_once() ||
          std::any_of(warming_.begin(), warming_.end(), [](const auto& w) { return first_needed(w.first); })))
       return;
     if (suspect) {
