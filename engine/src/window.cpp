@@ -19,6 +19,7 @@
 #include <deque>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 #if defined(__ANDROID__)
@@ -257,6 +258,21 @@ struct pn_window {
   // pictures between the game's give way to the game: none for a time where the GPU or this thread cannot keep up
   wgpu::Future sent{};                        // the GPU's work up to the last picture shown
   int extra = 0, rests = 0, late = 0, good = 0; // times it stopped; turns missed or before that work was done, less the others; in time since
+  // where showing the pictures spends its time, in seconds
+  struct Spent {
+    int pictures = 0, behind = 0;
+    double since = 0, gpu = 0, window = 0, drawing = 0, handing = 0;
+    void tell(double now) {
+      if (now - since < 10) return;
+      static const bool log = std::getenv("PN_LOG_SLOW") != nullptr;
+      const double waited = Hold::waited.exchange(0) / 1e6, longest = Hold::longest.exchange(0) / 1e6;
+      if (log && since > 0 && pictures > 0)
+        std::fprintf(stderr, "[picanative] %.0f s, %d pictures shown: the GPU late for %d (%.0f ms), window %.0f ms, drawing %.0f ms, "
+                     "handing over %.0f ms; the others waited %.0f ms for the engine (longest %.0f)\n", now - since, pictures, behind,
+                     gpu * 1e3, window * 1e3, drawing * 1e3, handing * 1e3, waited, longest);
+      *this = {}, since = now;
+    }
+  } spent;
   double rest = 2, resting_until = 0, asked_time = 0, shown_time = 0, own_time = -1; // own_time: the game's picture last shown as it is
   bool layout_chosen = false;
   // PN_LAYOUT_CUSTOM's, {x, y, width, height} in the console's pixels
@@ -693,10 +709,26 @@ void show(pn_window* w, const wgpu::Texture& texture) {
 extern "C" {
 
 void pn_window_present(pn_window* w, const pn_screen screens[2]) {
-  Hold hold(w->engine->lock);
   gpu::Context& g = w->engine->gpu;
   const auto clock = [] { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); };
+  // The GPU late on the picture before: the window has none to draw into, and asking it for one waits with the engine
+  // held, the game with it. Waited for here first, the engine free but to look
+  bool behind = false;
+  Hold::showing = true;
+  const double called = clock();
+  for (const double from = called;;) {
+    {
+      Hold hold(w->engine->lock);
+      if (!w->sent.id || g.instance.WaitAny(w->sent, 0) == wgpu::WaitStatus::Success) break;
+    }
+    behind = true;
+    if (clock() - from > 0.05) break;
+    std::this_thread::sleep_for(std::chrono::microseconds(500));
+  }
+  Hold hold(w->engine->lock);
   const double now = clock();
+  w->spent.tell(now);
+  if (behind) ++w->spent.behind, w->spent.gpu += now - called;
   if (const uint64_t picture = w->engine->renderer->frame_at(screens[0].address); picture != w->picture) {
     w->picture = picture, w->ticks = 0;
     w->picture_lasts = w->given_time - w->picture_time, w->picture_time = w->given_time;
@@ -706,10 +738,11 @@ void pn_window_present(pn_window* w, const pn_screen screens[2]) {
   if (w->interp_fps > 0 && (w->picture || !screens[0].address) && w->own_time == w->picture_time && !w->shot_asked && now - w->shown_time < 0.03) return;
   bool late = false;
   if (w->interp_fps > 0 && !rests && w->sent.id && w->extra > 0) // one of the last two was not the game's
-    late = now - w->asked_time > 1.6 / pn_window_present_hz(w) || g.instance.WaitAny(w->sent, 0) != wgpu::WaitStatus::Success;
+    late = now - w->asked_time > 1.6 / pn_window_present_hz(w) || behind;
   w->asked_time = now;
   wgpu::SurfaceTexture frame;
   if (!acquire(w, frame)) return;
+  const double acquired = clock();
   w->part = rests ? -1 : between(w);
   Renderer& renderer = *w->engine->renderer;
   if (w->part >= 0 && (w->stereo == 0 || !screens[0].right || screens[0].right == screens[0].address)) {
@@ -721,10 +754,12 @@ void pn_window_present(pn_window* w, const pn_screen screens[2]) {
   if (w->part < 0) w->own_time = w->picture_time;
   compose(w, screens, &frame.texture, true);
   renderer.stand_down();
+  const double drawn = clock();
   w->surface.Present();
+  ++w->spent.pictures, w->spent.window += acquired - now, w->spent.drawing += drawn - acquired, w->spent.handing += clock() - drawn;
+  w->sent = g.queue.OnSubmittedWorkDone(wgpu::CallbackMode::WaitAnyOnly, [](wgpu::QueueWorkDoneStatus, wgpu::StringView) {});
   if (w->interp_fps > 0) {
     w->shown_time = clock();
-    w->sent = g.queue.OnSubmittedWorkDone(wgpu::CallbackMode::WaitAnyOnly, [](wgpu::QueueWorkDoneStatus, wgpu::StringView) {});
     // more late than not
     w->late = std::max(w->late + (late ? 1 : -1), 0), w->good = late ? 0 : w->good + 1;
     if (w->good >= 600) w->rest = 2;

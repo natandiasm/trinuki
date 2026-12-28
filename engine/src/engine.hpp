@@ -6,6 +6,9 @@
 #include "picanative/renderer.hpp"
 
 #include <memory>
+#include <atomic>
+#include <chrono>
+#include <cstdint>
 #include <mutex>
 #include <vector>
 
@@ -39,5 +42,21 @@ struct pn_operation {
 };
 
 namespace picanative {
-using Hold = std::lock_guard<std::recursive_mutex>;
+
+// The engine held for a call. How long the others waited for the thread that shows the pictures is counted: the game
+// stands still meanwhile (told every ten seconds with PN_LOG_SLOW)
+struct Hold {
+  static inline std::atomic<int64_t> waited{0}, longest{0}; // nanoseconds
+  static inline thread_local bool showing = false;
+  explicit Hold(std::recursive_mutex& m) : lock(m, std::try_to_lock) {
+    if (lock.owns_lock()) return;
+    const auto from = std::chrono::steady_clock::now();
+    lock.lock();
+    if (showing) return;
+    const int64_t took = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - from).count();
+    waited.fetch_add(took, std::memory_order_relaxed);
+    if (took > longest.load(std::memory_order_relaxed)) longest.store(took, std::memory_order_relaxed);
+  }
+  std::unique_lock<std::recursive_mutex> lock;
+};
 }
