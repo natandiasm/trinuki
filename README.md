@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/logo.svg" width="160" alt="Trinuki logo: a tanuki holding a green handheld with two screens">
+  <img src="docs/logo.svg" width="160" alt="Trinuki logo: a tanuki's face in an orange tile">
 </p>
 
 <h1 align="center">Trinuki</h1>
