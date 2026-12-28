@@ -1,12 +1,15 @@
 #!/usr/bin/env bash
 # build.sh: the APK that prepares games on the device itself. The official APK (engine and menu, whose sources are
 # only partly published) plus the tools its preparation script expects beside it, which it does not carry.
+# ENGINE=own: with the graphics engine built here, from picanative's published source and patches/engine-*.patch, in
+# place of the official APK's (the default, until ours is proven on phones).
 # Needs: Linux x86-64, git, curl, unzip, python3, cmake, ninja, a JDK 17+, cargo with the aarch64-linux-android target. Output: out/.
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")" && pwd); W=$ROOT/work; DL=$W/dl; OUT=$ROOT/out
 CTRN_TAG=v2026.12.18                                       # the official APK's release, and its tools/ and sysdata/
 PICANATIVE=c6b31963f88fdfebd15327ce8db1508b70850202         # zeranemesis/picanative, main: the engine's C interface
 RECOMP=f12caa7361279225a78737e27f88e6dc3e505d1e            # zeranemesis/3dsrecomp, multi-jeux: ABI 6, as that engine's
+ENGINE=${ENGINE:-official}; case $ENGINE in official|own) ;; *) echo "ENGINE is official or own, not $ENGINE" >&2; exit 1 ;; esac
 mkdir -p "$DL" "$OUT"
 get() { # name url sha256
   [ -f "$DL/$1" ] || { echo "== $1"; curl -fsSL --retry 3 -o "$DL/$1.part" "$2"; mv "$DL/$1.part" "$DL/$1"; }
@@ -23,6 +26,8 @@ get py-std.zip $C-stdlib.zip ee75692740405f62f4d0ca54e3838d17cf663b76d7f617edaf3
 get NotoSansJP-Regular.otf https://raw.githubusercontent.com/notofonts/noto-cjk/Sans2.004/Sans/SubsetOTF/JP/NotoSansJP-Regular.otf dff723ba59d57d136764a04b9b2d03205544f7cd785a711442d6d2d085ac5073
 get OFL.txt https://raw.githubusercontent.com/notofonts/noto-cjk/Sans2.004/LICENSE 6a73f9541c2de74158c0e7cf6b0a58ef774f5a780bf191f2d7ec9cc53efe2bf2
 get sdl.tgz https://github.com/libsdl-org/SDL/archive/refs/tags/release-3.4.10.tar.gz 0dc11d980ba17250200718fa4e28011da293f27ed92f92203afffe396811f307
+# Dawn (WebGPU over Vulkan), a static library for Android: the build picanative names
+[ $ENGINE = official ] || get dawn.tgz https://github.com/encounter/dawn-build/releases/download/v20260603.191052/dawn-android-aarch64.tar.gz 27d910dee1201fd1e5b6ac567f0ba2306ebf2135e9f40b6929976c365d38b09b
 unpack() { # archive folder [members]: unpacked once; a stopped run starts it over
   local archive=$1 to=$W/$2; shift 2
   [ -f "$to/.whole" ] || { mkdir -p "$to"; unzip -qo "$DL/$archive" "$@" -d "$to"; touch "$to/.whole"; }
@@ -46,6 +51,18 @@ L=$STAGE/lib/arm64-v8a; mkdir -p "$L"; cp "$W"/base/lib/arm64-v8a/*.so "$L"
 H=$STAGE/host; mkdir -p "$H/src" "$H/pn" "$H/engine/SDL3"
 git -C "$W/ctrnative" archive HEAD | tar x -C "$H/src"
 for p in class-loader frame-rate device-script touch-controls; do patch -s -d "$H/src" -p1 < "$ROOT/patches/ctrnative-$p.patch"; done
+if [ $ENGINE = own ]; then
+  # linked to the official APK's SDL, which stays: its Java side is in that APK's classes
+  E=$STAGE/engine; mkdir -p "$E/src" "$E/dawn"
+  git -C "$W/picanative" archive $PICANATIVE | tar x -C "$E/src"; tar xzf "$DL/dawn.tgz" -C "$E/dawn"
+  for p in "$ROOT"/patches/picanative-engine-api.patch "$ROOT"/patches/engine-*.patch; do patch -s -d "$E/src" -p1 < "$p"; done
+  cmake -G Ninja -S "$E/src" -B "$E/build" -DCMAKE_BUILD_TYPE=Release -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-29 \
+    -DCMAKE_TOOLCHAIN_FILE="$W/ndk/android-ndk-r29/build/cmake/android.toolchain.cmake" -DPICANATIVE_TOOLS=OFF \
+    -DPICANATIVE_DAWN_ANDROID="$E/dawn" -DPICANATIVE_SDL3_LIBRARY="$L/libSDL3.so" \
+    -DPICANATIVE_SDL3_INCLUDE="$W/SDL-release-3.4.10/include" "-DCMAKE_CXX_FLAGS=-O3 -march=armv8.2-a -mtune=cortex-a710" > /dev/null
+  ninja -C "$E/build" --quiet picanative_api
+  "$NV/bin/llvm-strip" --strip-unneeded "$E/build/libpicanative_engine.so" -o "$L/libpicanative_engine.so"
+fi
 git -C "$W/picanative" archive $PICANATIVE include | tar x -C "$H/pn"
 patch -s -d "$H/pn" -p1 < "$ROOT/patches/picanative-engine-api.patch"
 cp "$L/libpicanative_engine.so" "$H/engine/"; cp "$L/libSDL3.so" "$H/engine/SDL3/"
