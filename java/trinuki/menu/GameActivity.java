@@ -75,7 +75,7 @@ public final class GameActivity extends fr.portnatif.sm3dl.MainActivity {
     }
     // the last run's output, set aside here rather than by the engine: what is read below is this run's
     new File(base, "host.log").renameTo(new File(base, "host.log.1"));
-    // The engine makes every pipeline of the earlier runs before its first picture: seconds from the cache, but minutes
+    // The engine makes pipelines of the earlier runs before its first picture: seconds from the cache, but minutes
     // when it has to compile them. A start that did not get to its end is not tried twice: the next one goes without the
     // list, each pipeline then made as the game meets it
     String name = String.valueOf(getIntent().getStringExtra("game"));

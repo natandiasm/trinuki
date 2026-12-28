@@ -1167,7 +1167,13 @@ size_t Renderer::warm_some(size_t count) {
     const std::string id = queued_.empty() ? warming_.begin()->first : queued_.front().id;
     wait_pipeline(id, UINT64_MAX);
     ++stats_.pipelines_warmed;
-    if (only_kept) pipelines_.clear(); // on the disk now, nothing draws with it
+    if (only_kept) { // on the disk now, nothing draws with it: gone once the GPU has some work done
+      pipelines_.clear();
+      const wgpu::CommandEncoder encoder = gpu_.device.CreateCommandEncoder();
+      const wgpu::CommandBuffer nothing = encoder.Finish();
+      gpu_.queue.Submit(1, &nothing);
+      gpu_.device.Tick();
+    }
   }
   ahead_ = false;
   if (queued_.empty() && warming_.empty()) give_back(true); // before the game starts

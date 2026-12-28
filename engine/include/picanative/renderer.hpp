@@ -265,7 +265,7 @@ private:
   std::vector<Use> uses_; // not written yet
   uint32_t run_ = 1;
   std::chrono::steady_clock::time_point first_use_{}, told_{}, given_back_{};
-  bool settled_ = true; // nothing compiled since the last give_back
+  bool settled_ = true; // nothing compiled or dropped since the last give_back
   pica::CommandProcessor processor_;
   Stats stats_;
 

@@ -143,6 +143,10 @@ uint64_t Renderer::patience() const { return forced() ? forced() : 1800; } // te
 void Renderer::upkeep() {
   ++tick_;
   if (tick_ % (forced() ? 1 : 64)) return;
+  if (queued_.empty() && warming_.empty()) {
+    modules_.clear();
+    if (!settled_ && std::chrono::steady_clock::now() - given_back_ > std::chrono::seconds(30)) give_back(false);
+  }
   forget_old_textures();
   forget_old_surfaces();
   forget_old_pipelines();
@@ -154,10 +158,6 @@ void Renderer::upkeep() {
   }
   arena_most_ = 0;
   write_uses();
-  if (queued_.empty() && warming_.empty()) {
-    modules_.clear();
-    if (!settled_ && std::chrono::steady_clock::now() - given_back_ > std::chrono::seconds(30)) give_back(false);
-  }
   tell_memory();
 }
 
@@ -265,6 +265,7 @@ void Renderer::forget_old_surfaces() {
       });
     if (between_) between_->loaded.erase(s);
     ++stats_.surfaces_dropped;
+    settled_ = false;
     surfaces_.erase({s->address, s->width, s->height, s->depth, s->depth ? s->depth_format : static_cast<uint32_t>(s->format)});
   }
 }
@@ -285,6 +286,7 @@ void Renderer::forget_old_pipelines() {
   old.resize(std::min(old.size(), pipelines_.size() - kept));
   for (const auto& [general, used, id] : old) pipelines_.erase(pipelines_.find(*id));
   stats_.pipelines_dropped += old.size();
+  if (!old.empty()) settled_ = false;
 }
 
 const wgpu::RenderPipeline& Renderer::use(const std::string& id, Made& made) {
@@ -392,9 +394,8 @@ size_t Renderer::warm_pipelines(const std::string& path) {
     const bool general = first_needed(found[i].id);
     if (all) {
       order.push_back({0, 0, 0, i});
-    } else if (last.empty()) { // no record of what was used: in the order they were met
-      order.push_back({general ? 0u : others < 64 ? 1u : 2u, 0, 0, i});
-      others += !general;
+    } else if (last.empty()) { // no record of what was used: the general ones, and the first that were met
+      if (general || others++ < 64) order.push_back({general ? 0u : 1u, 0, 0, i});
     } else if (general) {
       const auto p = programs.find(program_of(found[i].id));
       order.push_back(p == programs.end() ? Order{4, 0, 0, i} : Order{p->second < kFirstSeconds ? 0u : 2u, 0, p->second, i});
