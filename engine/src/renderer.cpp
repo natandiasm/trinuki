@@ -1432,20 +1432,28 @@ void Renderer::record(const pica::State& state, bool indexed, const std::vector<
   const float vx = static_cast<float>(static_cast<int32_t>((r[0x068] & 0x3FF) << 22) >> 22);
   const float vy = static_cast<float>(static_cast<int32_t>((r[0x068] >> 16 & 0x3FF) << 22) >> 22);
   const float vw = f24(r[0x041]) * 2.0f, vh = f24(r[0x043]) * 2.0f;
-  const int left = std::max(static_cast<int>(std::lround(vx)), 0);
-  const int right = std::min(static_cast<int>(std::lround(vx + vw)), static_cast<int>(width));
-  const int bottom = std::max(static_cast<int>(std::lround(vy)), 0);
-  const int top = std::min(static_cast<int>(std::lround(vy + vh)), static_cast<int>(height));
+  int left = std::max(static_cast<int>(std::lround(vx)), 0);
+  int right = std::min(static_cast<int>(std::lround(vx + vw)), static_cast<int>(width));
+  int bottom = std::max(static_cast<int>(std::lround(vy)), 0);
+  int top = std::min(static_cast<int>(std::lround(vy + vh)), static_cast<int>(height));
+  // the game's own scissor: 3 draws inside it, 1 outside, both corners being in it
+  const uint32_t scissor = r[0x065] & 3;
+  const int box[4] = {static_cast<int>(r[0x066] & 0x3FF), static_cast<int>(r[0x067] & 0x3FF) + 1,
+                      static_cast<int>(r[0x066] >> 16 & 0x3FF), static_cast<int>(r[0x067] >> 16 & 0x3FF) + 1};
+  if (scissor == 3) left = std::max(left, box[0]), right = std::min(right, box[1]), bottom = std::max(bottom, box[2]), top = std::min(top, box[3]);
   if (corners == 0 || !(vw > 0) || !(vh > 0) || left >= right || bottom >= top) {
     ++stats_.skipped;
     return;
   }
 
   PendingDraw d{};
-  d.scissor[0] = left * scale_;
-  d.scissor[1] = (config.upside_down ? bottom : height - top) * scale_;
-  d.scissor[2] = (right - left) * scale_;
-  d.scissor[3] = (top - bottom) * scale_;
+  const auto within = [&](int from, int to, int low, int high) {
+    d.scissor[0] = from * scale_;
+    d.scissor[1] = (config.upside_down ? low : height - high) * scale_;
+    d.scissor[2] = (to - from) * scale_;
+    d.scissor[3] = (high - low) * scale_;
+  };
+  within(left, right, bottom, top);
   d.vertex_count = corners;
   d.stencil_reference = r[0x105] >> 16 & 0xFF;
   unpack(r[0x103], d.blend_constant);
@@ -1613,7 +1621,19 @@ void Renderer::record(const pica::State& state, bool indexed, const std::vector<
   ++color.version, ++depth.version;
   d.color = &color;
   d.depth = &depth;
-  pending_.push_back(d);
+  if (scissor != 1) {
+    pending_.push_back(d);
+    return;
+  }
+  // outside the scissor: up to four draws, below it, above, and beside it between those
+  const auto part = [&](int from, int to, int down, int up) {
+    if (from < to && down < up) within(from, to, down, up), pending_.push_back(d);
+  };
+  const int under = std::clamp(box[2], bottom, top), over = std::clamp(box[3], under, top);
+  part(left, right, bottom, under);
+  part(left, right, over, top);
+  part(left, std::min(right, box[0]), under, over);
+  part(std::max(left, std::max(box[0], box[1])), right, under, over);
 }
 
 void Renderer::flush(bool write_back) {
