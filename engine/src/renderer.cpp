@@ -535,6 +535,8 @@ uint32_t Renderer::arena_copy(uint32_t address, uint32_t size) {
 
 uint32_t Renderer::lookup_tables(const pica::State& state) {
   // the same tables as the last draw's (the usual case): already uploaded
+  if (last_luts_at_ != UINT32_MAX && last_tables_ == processor_.tables_written) return last_luts_at_;
+  last_tables_ = processor_.tables_written;
   const uint32_t* lights_now = state.light_tables[0].data(); // 24 tables of 256, one after the other
   if (last_luts_at_ != UINT32_MAX && std::memcmp(last_light_tables_.data(), lights_now, 24 * 256 * 4) == 0 &&
       std::memcmp(last_fog_table_.data(), state.fog_table.data(), 128 * 4) == 0)
@@ -1664,6 +1666,7 @@ void Renderer::record(const pica::State& state, bool indexed, const std::vector<
   } else {
     layout = vertex::decode(state);
   }
+  program_keys_.find(state.vs);
   draw::Config config = draw::configure(state, layout);
   if (handed_on) {
     config.program = shadergen::program_key(vs), config.entry = vs.entry_point;

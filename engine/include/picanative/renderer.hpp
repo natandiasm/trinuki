@@ -6,6 +6,7 @@
 #include "picanative/gpu.hpp"
 #include "picanative/memory.hpp"
 #include "picanative/pica.hpp"
+#include "picanative/program_keys.hpp"
 #include "picanative/shadergen.hpp"
 
 #include <chrono>
@@ -259,6 +260,7 @@ private:
   std::string recipes_path_;
   std::set<std::string> recipes_known_;
   pica::CommandProcessor processor_;
+  shadergen::ProgramKeys program_keys_;
   Stats stats_;
 
   wgpu::BindGroupLayout layout_, texture_layout_;
@@ -335,6 +337,7 @@ private:
   std::unordered_map<uint64_t, std::pair<std::vector<uint32_t>, uint32_t>> luts_known_; // content -> place
   std::vector<uint8_t> uniforms_;   // vertex shader and draw uniform blocks, 256-aligned
   uint32_t last_vs_offset_ = UINT32_MAX, last_draw_offset_ = UINT32_MAX; // the last draw's blocks in it
+  uint64_t last_tables_ = 0; // processor_.tables_written then
   std::vector<uint32_t> last_light_tables_, last_fog_table_;
   uint32_t last_luts_at_ = UINT32_MAX;
 };

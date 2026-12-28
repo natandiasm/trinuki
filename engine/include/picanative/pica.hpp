@@ -96,6 +96,7 @@ public:
   // a native operation's mark (kRegNativeOperation), in the order the list has it
   std::function<void(uint32_t operation)> on_native;
   uint64_t draws = 0, immediate_vertices = 0, command_lists = 0;
+  uint64_t tables_written = 1; // changes with the light and fog tables
   std::array<uint64_t, kRegisterCount> words_by_register{};
   uint64_t jump_words = 0;
   std::map<uint32_t, uint64_t> jump_targets;

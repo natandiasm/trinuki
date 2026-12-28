@@ -163,6 +163,7 @@ void CommandProcessor::write(uint32_t reg, uint32_t value, uint32_t mask) {
   } else if (reg >= kRegLightData && reg <= kRegLightDataEnd) {
     const uint32_t index = regs[kRegLightIndex], entry = index & 0xFF;
     state_.light_tables[index >> 8 & 0x1F][entry] = merged;
+    ++tables_written;
     regs[kRegLightIndex] = (index & ~0xFFu) | ((entry + 1) & 0xFF);
   } else if (reg >= kRegProcTexData && reg <= kRegProcTexDataEnd) {
     const uint32_t index = regs[kRegProcTexIndex], entry = index & 0xFF;
@@ -171,6 +172,7 @@ void CommandProcessor::write(uint32_t reg, uint32_t value, uint32_t mask) {
   } else if (reg >= kRegFogData && reg <= kRegFogDataEnd) {
     const uint32_t index = regs[kRegFogIndex];
     state_.fog_table[index % state_.fog_table.size()] = merged;
+    ++tables_written;
     regs[kRegFogIndex] = index + 1;
   } else if (reg >= kRegGsBlock && reg < kRegGsBlock + kShaderBlockSize) {
     configure(state_.gs, reg - kRegGsBlock, merged);
@@ -312,6 +314,7 @@ bool CommandProcessor::load(const uint8_t* in, size_t size) {
   fixed_words_ = c.fixed_words, immediate_next_ = c.immediate_next, attributes_ = c.attributes;
   immediate_.clear();
   state_.vs.key_stale = state_.gs.key_stale = true;
+  ++tables_written;
   return true;
 }
 
