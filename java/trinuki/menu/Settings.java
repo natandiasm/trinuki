@@ -1,5 +1,6 @@
 package trinuki.menu;
 
+import android.app.ActivityManager;
 import android.content.Context;
 import android.view.Display;
 
@@ -53,6 +54,8 @@ final class Settings {
         "Above the game's own rate, the engine makes the frames in between; the game's speed never changes. “Automatic” starts at 60 and goes higher when this device holds it, lower when it does not. “Original” shows the game's own frames only."),
     new Option("compatible", "Compatible graphics", 0, NO_YES, OFF_ON,
         "Try it if a game closes when a 3D scene starts, which some phones' graphics drivers cause. Slower: the engine then uses one general shader in place of one for each material."),
+    new Option("fast_cores", "Fast cores", 0, v("auto", "on", "off"), v("Automatic", "Always", "Never"),
+        "Keeps the game and its drawing on the processor's fast cores. “Automatic” does so when Android cannot speed them up by itself."),
     new Option("texture_upscale", "Enhance textures", 0, v("1", "2", "4"), v("Off", "2×", "4×"),
         "Enlarges textures and text along their outlines instead of just stretching them."),
     new Option("anisotropy", "Anisotropic filter", 0, v("0", "2", "4", "8", "16"), v("Off", "2×", "4×", "8×", "16×"),
@@ -93,9 +96,16 @@ final class Settings {
     }
   }
 
-  static Settings shared(Context c) { return new Settings(new File(Game.base(c), FILE), null); }
+  static Settings shared(Context c) {
+    ActivityManager.MemoryInfo m = new ActivityManager.MemoryInfo();
+    c.getSystemService(ActivityManager.class).getMemoryInfo(m);
+    modest = m.totalMem < 5L << 30;
+    return new Settings(new File(Game.base(c), FILE), null);
+  }
   static Settings of(Context c, Game j) { return new Settings(new File(j.folder, FILE), shared(c)); }
 
+  // up to 4 GB of memory: a basic phone, whose graphics chip is one too. Games start at the 3DS's own resolution there
+  private static boolean modest;
   private static float displayRate = 60;
 
   /** The most refreshes a second of the device's display: no more frames than that are offered. */
@@ -117,6 +127,7 @@ final class Settings {
     String v = choices.get(o.key);
     for (int i = 0; v != null && i < o.values.length; ++i) if (o.values[i].equals(v) && offered(o, i)) return i;
     if (shared != null) return shared.index(o);
+    if (modest && o.key.equals("scale")) return 0;
     if (o.fallback != LANGUAGE) return o.fallback;
     // the device's own; English when the engine does not have it
     Locale device = Locale.getDefault();
@@ -190,6 +201,7 @@ final class Settings {
       if (value(e).equals("on")) effects.append(effects.length() == 0 ? "" : ",").append(e);
     l.add("CTRN_EFFECTS=" + effects);
     l.add("PN_GENERIC_ONLY=" + (value("compatible").equals("on") ? "1" : ""));
+    l.add("CTRN_FAST_CORES=" + (value("fast_cores").equals("on") ? "1" : value("fast_cores").equals("off") ? "0" : ""));
     l.add("PN_ANISOTROPY=" + orElse(value("anisotropy"), "0"));
     l.add("CTRN_STEREO=" + orElse(value("stereo"), "off"));
     l.add("PN_TEXTURE_UPSCALE=" + orElse(value("texture_upscale"), "1"));

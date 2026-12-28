@@ -43,7 +43,7 @@ process to the phone, with a menu, touch controls and controller support.
 | | |
 |---|---|
 | Android | 10 or later |
-| Processor | 64-bit ARM, ARMv8.2-A or later. Older cores (Cortex-A53, A72, A73) do not work |
+| Processor | 64-bit ARM, ARMv8.2-A or later for now. Support for older cores (Cortex-A53, A72, A73) is planned |
 | Graphics | Vulkan |
 | Storage | about 1 GB, plus the game |
 | Game | a **decrypted** `.3ds` or `.cci`, dumped from a cartridge you own |
@@ -68,7 +68,7 @@ More memory makes converting a game faster.
 
 | Library in the APK | What it is |
 |---|---|
-| `libmain.so`, `libpicanative_engine.so`, `libSDL3.so` | the engine and SDL are the official APK's; the host (`libmain.so`) is built from ctrnative's source plus `patches/` (a crash at startup, frame rate, known pipelines, controllers) |
+| `libmain.so`, `libpicanative_engine.so`, `libSDL3.so` | the engine and SDL are the official APK's; the host (`libmain.so`) is built from ctrnative's source plus `patches/` (a crash at startup, frame rate, known pipelines, controllers, fast cores) |
 | `lib3dsrecomp.so` | [3dsrecomp](https://github.com/zeranemesis/3dsrecomp), branch `multi-jeux` plus `patches/`, built for ARM64 |
 | `libclang.so`, `liblld.so`, `libzig.so` | clang and lld 21, as bundled in Zig 0.16, called through `native/launcher.c` |
 | `libpython.so` | CPython 3.14 for Android (Chaquopy) |
