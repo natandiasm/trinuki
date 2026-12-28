@@ -38,6 +38,8 @@ struct Layout {
   uint32_t base = 0;                 // physical address the arrays count from
   std::vector<Loader> loaders;       // only arrays feeding at least one input
   Inputs defaults{};                 // what each input holds before the arrays
+  std::array<int8_t, kInputRegisters> fixed; // the fixed attribute an input takes that from, or -1
+  Layout() { fixed.fill(-1); }
 };
 
 Layout decode(const pica::State& state);

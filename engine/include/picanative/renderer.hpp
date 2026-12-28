@@ -122,6 +122,7 @@ public:
     uint64_t textures_from_depth = 0; // depth buffers read as color textures, converted on the GPU // tiled to tiled transfers done on the GPU, into a color buffer
     uint64_t textures_from_buffers = 0, rtt_seen[5] = {}; // render to texture, read from the GPU (seen: by format) // made again at the start from the game's earlier runs
     uint64_t frames_kept = 0, frames_whole = 0, between = 0; // between.cpp: seen, those that can be drawn again, pictures made
+    uint64_t draws_alike = 0; // set up as an earlier one
     uint64_t surfaces_dropped = 0, pipelines_dropped = 0; // upkeep.cpp: unused for long
     uint64_t stores_merged = 0; // write-backs over bytes the game had changed since (kept)
   };
@@ -381,6 +382,19 @@ private:
   size_t luts_held() const { return luts_uploaded_ + luts_.size(); }
   std::unordered_map<uint64_t, uint32_t> luts_known_; // a hash of the content -> place
   std::vector<uint8_t> uniforms_;   // vertex shader and draw uniform blocks, 256-aligned
+  // what the registers of a draw came to, for the next ones with the same but for what they draw and where: a game
+  // draws much the same things from one picture to the next (idea from Pocket Native)
+  struct Kept {
+    vertex::Layout layout;
+    draw::Config config;
+    // the pipeline of its own it had, for a tick
+    uint64_t tick = 0;
+    uint32_t aligned = 0;
+    wgpu::RenderPipeline pipeline;
+  };
+  static constexpr size_t kKept = 2048;
+  static constexpr uint64_t kKeptTicks = 16;
+  std::unordered_map<uint64_t, Kept> kept_;
   uint32_t last_vs_offset_ = UINT32_MAX, last_draw_offset_ = UINT32_MAX; // the last draw's blocks in it
   uint64_t last_tables_ = 0; // processor_.tables_written then
   std::vector<uint32_t> last_light_tables_, last_fog_table_;

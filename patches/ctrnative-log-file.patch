@@ -1,0 +1,32 @@
+--- a/src/host/android.cpp	2026-12-28 20:59:21.828144710 +0000
++++ b/src/host/android.cpp	2026-12-28 20:59:21.840003139 +0000
+@@ -3,6 +3,11 @@
+ // rom.3ds (a decrypted dump), code.bin and exh.bin (from its ExeFS), user/ for
+ // the saves, cache/ for the shaders, host.log for what the host prints, and an
+ // optional env.txt of NAME=value lines (settings, automated runs).
++#include <android/log.h>
++#include <cerrno>
++#include <cstring>
++#include <fcntl.h>
++#include <unistd.h>
+ #include <SDL3/SDL.h>
+ #include <android/native_window_jni.h>
+ #include <jni.h>
+@@ -137,7 +142,16 @@
+   // the last run's output kept (host.log.1): a game's, once the menu that comes after it has started
+   std::rename((base + "/host.log").c_str(), (base + "/host.log.1").c_str());
+   umask(007); // what the game writes (saves, captures, logs) readable by adb too (their group), as what it pushed
+-  std::freopen((base + "/host.log").c_str(), "w", stdout);
++  // not freopen: where the storage refuses the file, it leaves the output closed, and its number to the next file opened
++  // (the console's memory). The storage may not be ready just after the phone starts: asked again for two seconds.
++  int log = -1, refused = 0;
++  for (int tries = 0; tries < 40 && log < 0; ++tries) {
++    if (tries) usleep(50000);
++    log = open((base + "/host.log").c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0660);
++    if (log < 0) refused = errno;
++  }
++  if (refused) __android_log_print(ANDROID_LOG_WARN, "trinuki", "host.log: %s%s", std::strerror(refused), log < 0 ? "" : ", then opened");
++  if (log >= 0) dup2(log, fileno(stdout)), close(log);
+   std::setvbuf(stdout, nullptr, _IOLBF, 0);
+   dup2(fileno(stdout), 2); // stderr too
+   const auto read_settings = [](const std::string& path) {

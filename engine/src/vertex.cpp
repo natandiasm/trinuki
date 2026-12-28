@@ -77,6 +77,7 @@ Layout decode(const pica::State& state) {
       all[s.loader].fields.push_back({s.offset, s.type, s.count, input});
     } else if (fixed >> id & 1) {
       layout.defaults[input] = state.fixed_attributes[id];
+      layout.fixed[input] = static_cast<int8_t>(id);
     } else {
       layout.defaults[input] = {0, 0, 0, 1};
     }

@@ -64,6 +64,8 @@ public final class GameActivity extends fr.portnatif.sm3dl.MainActivity {
   private long readBytes, lastShader; // (the reader's thread's, as the next)
   private int waitedFor, made, left; // (left: still compiling, as last told)
   private boolean compiling; // the game waits for one
+  private static final long SILENT = 45000;
+  private long followedSince;
 
   @Override protected void onCreate(Bundle saved) {
     File base = getExternalFilesDir(null);
@@ -235,6 +237,7 @@ public final class GameActivity extends fr.portnatif.sm3dl.MainActivity {
   }
 
   private void follow(File log) {
+    followedSince = SystemClock.uptimeMillis();
     reader = new HandlerThread("host.log");
     reader.start();
     Handler h = new Handler(reader.getLooper());
@@ -305,11 +308,12 @@ public final class GameActivity extends fr.portnatif.sm3dl.MainActivity {
     }
     if (!text.isEmpty() || toLoad == 0) lastNews = now; // before they start to load: the game's own start, long on some phones
     boolean over = first, stuck = now - lastNews > NO_NEWS;
+    boolean silent = readBytes == 0 && now - followedSince > SILENT; // no log to go by (refused by the storage): the game is under it
     int ready = loadedOnes, all = toLoad;
     runOnUiThread(() -> {
       if (loading == null) return;
       loading.progress(ready, all);
-      if (over) loaded();
+      if (over || silent) loaded();
       else if (stuck) skipLoading();
     });
   }

@@ -30,6 +30,37 @@ constexpr auto kActs = [] {
   return acts;
 }();
 
+// the registers draw::configure() and vertex::decode() do not look at (or, the arrays' addresses, that are read again
+// for each draw): what the others come to is kept by their hash (CommandProcessor::shape)
+constexpr auto kShapes = [] {
+  std::array<bool, kRegisterCount> shapes{};
+  shapes.fill(true);
+  const auto not_these = [&](uint32_t from, uint32_t to) {
+    for (uint32_t r = from; r <= to; ++r) shapes[r] = false;
+  };
+  not_these(0x000, 0x03F), not_these(0x041, 0x046), not_these(0x048, 0x04B), not_these(0x065, 0x068); // viewport, scissor
+  not_these(0x081, 0x082), not_these(0x084, 0x08E), not_these(0x090, 0x0A7), not_these(0x0AE, 0x0BF); // textures
+  for (const uint32_t stage : {0x0C0, 0x0C8, 0x0D0, 0x0D8, 0x0F0, 0x0F8}) not_these(stage + 3, stage + 3); // constants
+  not_these(0x0E1, 0x0EF), not_these(0x0FD, 0x0FD), not_these(0x103, 0x103), not_these(0x108, 0x112);
+  not_these(0x11C, 0x11D), not_these(0x130, 0x130);
+  for (uint32_t light = 0; light < 8; ++light) // all of a light but its settings
+    not_these(0x140 + light * 0x10, 0x148 + light * 0x10), not_these(0x14A + light * 0x10, 0x14F + light * 0x10);
+  not_these(0x1C0, 0x1C1), not_these(0x1C5, 0x1C5), not_these(0x1C7, 0x1CF);
+  not_these(0x200, 0x200), not_these(0x227, 0x228), not_these(0x22A, 0x22A), not_these(0x22E, 0x241), not_these(0x245, 0x245); // what to draw
+  for (uint32_t array = 0; array < 12; ++array) not_these(0x203 + array * 3, 0x203 + array * 3);
+  not_these(kRegGsBlock, kRegVsBlock + kShaderIntUniformsEnd); // (record() looks at the programs' own marks)
+  not_these(kRegVsBlock + kShaderUniformIndex, kRegisterCount - 1);
+  return shapes;
+}();
+
+// a register's part of the hash (splitmix64's mixing)
+inline uint64_t part(uint32_t reg, uint32_t value) {
+  uint64_t x = (uint64_t{reg} << 32 | value) + 0x9E3779B97F4A7C15ull;
+  x = (x ^ x >> 30) * 0xBF58476D1CE4E5B9ull;
+  x = (x ^ x >> 27) * 0x94D049BB133111EBull;
+  return x ^ x >> 31;
+}
+
 constexpr bool within(uint32_t first, uint32_t last, uint32_t from, uint32_t to) { return first >= from && last <= to; }
 
 } // namespace
@@ -141,6 +172,7 @@ void CommandProcessor::write(uint32_t reg, uint32_t value, uint32_t mask) {
   auto& regs = state_.regs;
   const uint32_t bits = byte_mask(mask);
   const uint32_t merged = (regs[reg] & ~bits) | (value & bits);
+  if (kShapes[reg] && regs[reg] != merged) shape ^= part(reg, regs[reg]) ^ part(reg, merged);
   regs[reg] = merged;
   if (!kActs[reg]) return;
 
@@ -385,6 +417,9 @@ bool CommandProcessor::load(const uint8_t* in, size_t size) {
   immediate_.clear();
   state_.vs.key_stale = state_.gs.key_stale = true;
   ++tables_written;
+  shape = 0;
+  for (uint32_t r = 0; r < kRegisterCount; ++r)
+    if (kShapes[r]) shape ^= part(r, 0) ^ part(r, state_.regs[r]);
   return true;
 }
 

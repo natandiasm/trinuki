@@ -97,6 +97,7 @@ public:
   std::function<void(uint32_t operation)> on_native;
   uint64_t draws = 0, immediate_vertices = 0, command_lists = 0;
   uint64_t tables_written = 1; // changes with what the light and fog tables hold
+  uint64_t shape = 0; // a hash of the registers that say how to draw, rather than what and where: back to what it was with them
   // counted with PN_REG_STATS set only
   std::array<uint64_t, kRegisterCount> words_by_register{};
   uint64_t jump_words = 0;

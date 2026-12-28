@@ -1657,24 +1657,44 @@ void Renderer::record(const pica::State& state, bool indexed, const std::vector<
   // immediate vertices: one array of their attributes as floats, each attribute
   // to the input the shader's permutation names, the others zero (as the reference)
   const uint32_t attributes = handed_on ? geometry::kOutputs : (r[0x242] & 0xF) + 1;
-  vertex::Layout layout;
+  vertex::Layout made;
   if (immediate) {
     vertex::Loader loader{0, 0, attributes * 16, attributes * 16, {}};
     const uint64_t map = handed_on ? 0xFEDCBA9876543210ull : r[pica::kRegVsBlock + 0x0B] | uint64_t{r[pica::kRegVsBlock + 0x0C]} << 32;
     for (uint32_t id = 0; id < attributes; ++id)
       loader.fields.push_back({id * 16, vertex::Float, 4, static_cast<uint32_t>(map >> (id * 4) & 0xF)});
-    layout.loaders.push_back(std::move(loader));
-    for (auto& input : layout.defaults) input = {0, 0, 0, 0};
-  } else {
-    layout = vertex::decode(state);
+    made.loaders.push_back(std::move(loader));
+    for (auto& input : made.defaults) input = {0, 0, 0, 0};
   }
   program_keys_.find(state.vs);
-  draw::Config config = draw::configure(state, layout);
+  Kept* kept = nullptr;
+  bool alike = false;
+  if (!immediate) {
+    if (kept_.size() >= kKept) kept_.clear();
+    const auto [at, added] = kept_.try_emplace(processor_.shape ^ state.vs.key * 0x9E3779B97F4A7C15ull);
+    kept = &at->second, alike = !added;
+    if (alike) {
+      ++stats_.draws_alike;
+      kept->layout.base = (r[0x200] & 0x0FFFFFFF) << 3;
+      for (vertex::Loader& loader : kept->layout.loaders) loader.offset = r[0x203 + loader.index * 3] & 0x0FFFFFFF;
+      for (uint32_t input = 0; input < vertex::kInputRegisters; ++input)
+        if (const int id = kept->layout.fixed[input]; id >= 0) kept->layout.defaults[input] = state.fixed_attributes[static_cast<size_t>(id)];
+    } else {
+      kept->layout = vertex::decode(state);
+      kept->config = draw::configure(state, kept->layout);
+      kept->config.forget_inputs(inputs_of(kept->config.program, vs));
+    }
+  }
+  const vertex::Layout& layout = kept ? kept->layout : made;
+  draw::Config fitted;
+  if (!kept) fitted = draw::configure(state, layout);
+  draw::Config& config = kept ? kept->config : fitted;
   if (handed_on) {
     config.program = shadergen::program_key(vs), config.entry = vs.entry_point;
     config.output_mask = (1u << geometry::kOutputs) - 1, config.topology = 0;
   }
-  config.forget_inputs(inputs_of(config.program, vs));
+  if (!kept) config.forget_inputs(inputs_of(config.program, vs));
+  config.aligned = 0;
   const uint32_t count = immediate ? static_cast<uint32_t>(immediate->size()) : r[0x228];
   uint32_t corners = 0;
   if (config.topology == 1 || config.topology == 2) corners = count >= 3 ? (count - 2) * 3 : 0;
@@ -1776,7 +1796,11 @@ void Renderer::record(const pica::State& state, bool indexed, const std::vector<
       if (const uint32_t n = name(i); d.wide) std::memcpy(to + size_t{corner} * 4, &n, 4);
       else if (const uint16_t s = static_cast<uint16_t>(n); true) std::memcpy(to + size_t{corner} * 2, &s, 2);
     };
-    if (!strip && !fan) {
+    if (!strip && !fan && !config.flat && named && !d.wide && corners <= names_.size()) { // most of them
+      const uint32_t* from = names_.data();
+      auto* out = reinterpret_cast<uint16_t*>(to);
+      for (uint32_t i = 0; i < corners; ++i) out[i] = static_cast<uint16_t>(from[i] - low);
+    } else if (!strip && !fan) {
       for (uint32_t i = 0; i < corners; ++i) put(i, i);
     } else {
       for (uint32_t t = 0; t < corners / 3; ++t) {
@@ -1857,7 +1881,14 @@ void Renderer::record(const pica::State& state, bool indexed, const std::vector<
 
   d.depth_used = config.depth_test != 0 || config.depth_write || config.stencil;
   d.shadow_map = shadow_map;
-  d.pipeline = pipeline_for(config, vs, du);
+  if (kept && kept->pipeline && kept->tick + kKeptTicks > tick_ && kept->aligned == config.aligned) {
+    d.pipeline = kept->pipeline;
+  } else {
+    const uint64_t general = stats_.general;
+    d.pipeline = pipeline_for(config, vs, du);
+    if (kept) // (the general one goes with settings of the draw's, and until its own is there only)
+      kept->pipeline = general == stats_.general ? d.pipeline : nullptr, kept->tick = tick_, kept->aligned = config.aligned;
+  }
   if (!d.pipeline) {
     ++stats_.skipped;
     return;
@@ -1868,7 +1899,7 @@ void Renderer::record(const pica::State& state, bool indexed, const std::vector<
   // all their constants): less to copy and to send
   {
     uint8_t vsu[kVsUniformsSize] = {};
-    for (int i = 0; i < 96; ++i) std::memcpy(vsu + i * 16, vs.float_uniforms[i].data(), 16);
+    std::memcpy(vsu, vs.float_uniforms.data(), 96 * 16);
     for (int i = 0; i < 4; ++i) std::memcpy(vsu + 96 * 16 + i * 4, vs.int_uniforms[i].data(), 4);
     const uint32_t bools = vs.bool_uniforms;
     std::memcpy(vsu + 96 * 16 + 16, &bools, 4);
@@ -2244,6 +2275,7 @@ void Renderer::set_scale(uint32_t scale) {
 void Renderer::set_texture_options(int anisotropy, bool mipmaps) {
   if (anisotropy == draw::texture_anisotropy && mipmaps == draw::texture_mipmaps) return;
   draw::texture_anisotropy = anisotropy, draw::texture_mipmaps = mipmaps;
+  kept_.clear();
   samplers_.clear(), texture_groups_.clear(), known_.clear(), previous_.clear(), textures_.clear();
 }
 
