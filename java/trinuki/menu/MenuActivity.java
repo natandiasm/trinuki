@@ -301,7 +301,7 @@ public final class MenuActivity extends Activity {
       run(j, Settings.of(this, j).variables());
       return;
     }
-    new File(new File(Game.base(this), j.name), "pipelines.pnpl").delete(); // an older version's, its shaders not kept: minutes to compile
+    GameActivity.forgetShaders(new File(Game.base(this), j.name)); // an older version's, its shaders not kept: minutes to compile
     view.ask(new Dialog(view, "First time playing", "This game's shaders are compiled while you play. Until they are ready it can be slow, and the picture "
         + "can flash or miss objects. They are kept, so it gets smoother as you play.").button("Play", 0xFF0B7F59, () -> {
       try {

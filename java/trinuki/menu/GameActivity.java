@@ -43,6 +43,7 @@ public final class GameActivity extends fr.portnatif.sm3dl.MainActivity {
   private static final Pattern LEFT = Pattern.compile("\\[host\\] earlier pipelines left (\\d+)");
   private static final Pattern FIRST = Pattern.compile("\\[host\\] first picture after");
   private static final Pattern UNDER_WAY = Pattern.compile("\\[host\\] command list (under way|over)");
+  private static final String[] LISTS = {"pipelines.pnpl", "pipelines.pnpl.own"}; // the official engine's, and that of engine/
   static final String AGAIN = "again.txt"; // for the menu: the game to start again at once
   private static final int NO_NEWS = 25000; // ms without a word from the engine once the shaders load: given up
   private static final int LOOK = 250, LINGER = 1500, STUCK = 15000, KEPT = 30; // ms; one ready sooner than KEPT was not compiled, only read
@@ -73,16 +74,17 @@ public final class GameActivity extends fr.portnatif.sm3dl.MainActivity {
     // when it has to compile them. A start that did not get to its end is not tried twice: the next one goes without the
     // list, each pipeline then made as the game meets it
     String name = String.valueOf(getIntent().getStringExtra("game"));
-    File game = new File(base, name), list = new File(game, "pipelines.pnpl");
+    File game = new File(base, name);
     underWay = new File(game, "loading.txt");
-    if (underWay.isFile()) list.delete();
+    if (underWay.isFile()) forgetShaders(game);
     underWay.delete();
-    boolean ahead = list.length() > 0;
+    boolean ahead = new File(game, LISTS[0]).length() > 0 || new File(game, LISTS[1]).length() > 0;
     if (ahead) {
       try {
         SaveFiles.write(underWay, "1\n");
       } catch (IOException e) {
-        ahead = !list.delete(); // no way to know it failed: without it, then
+        forgetShaders(game); // no way to know it failed: without it, then
+        ahead = false;
       }
     }
     String asked = asked(new File(base, "menu.txt")); // (the engine takes the file away)
@@ -110,6 +112,11 @@ public final class GameActivity extends fr.portnatif.sm3dl.MainActivity {
   @Override public void onWindowFocusChanged(boolean has) {
     super.onWindowFocusChanged(has);
     if (has && loading != null) wholeScreen();
+  }
+
+  /** The next start makes no shader ahead. Those compiled are kept. */
+  static void forgetShaders(File game) {
+    for (String list : LISTS) new File(game, list).delete();
   }
 
   private void loaded() {
