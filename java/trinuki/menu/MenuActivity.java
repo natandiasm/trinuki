@@ -42,7 +42,7 @@ import java.util.regex.Pattern;
 // The engine, at the game's end, starts the app again: this menu, on that game's page.
 public final class MenuActivity extends Activity {
   static final String GAME = "trinuki.menu.GAME"; // extra: the page of that game
-  private static final int OPEN_ROM = 1, WRITE_ZIP = 2, OPEN_ZIP = 3;
+  private static final int OPEN_ROM = 1, WRITE_ZIP = 2, OPEN_ZIP = 3, WRITE_REPORT = 4;
   private static final int LEARN_IN_A_ROW = 12; // stops learnt in a row before the player is asked
   private static final String RUNNING = "running.txt";
   private final Handler handler = new Handler();
@@ -214,6 +214,19 @@ public final class MenuActivity extends Activity {
         }
         return "The saves were exported.";
       });
+    else if (requestCode == WRITE_REPORT)
+      new Thread(() -> {
+        String title = "Report saved", text = "Attach that zip when you report the problem. It has logs and details of this phone, not your ROM or saves.";
+        try (OutputStream out = getContentResolver().openOutputStream(uri, "wt")) {
+          if (out == null) throw new IOException("Android did not let us write there.");
+          Report.write(this, j, version(), out);
+        } catch (IOException | RuntimeException e) {
+          title = "The report was not saved";
+          text = String.valueOf(e.getMessage());
+        }
+        String t = title, u = text;
+        runOnUiThread(() -> Dialog.notice(view, t, u));
+      }).start();
     else if (requestCode == OPEN_ZIP) importZip(j, () -> getContentResolver().openInputStream(uri));
   }
 
@@ -352,9 +365,19 @@ public final class MenuActivity extends Activity {
     Matcher m = Pattern.compile("\\[host\\] stopped after (\\d+) frames: (.*)").matcher(SaveFiles.tail(new File(Game.base(this), "host.log"), 16384));
     String reason = null;
     while (m.find()) reason = m.group(2);
-    if (reason == null) Dialog.notice(view, "The game closed suddenly", "The engine stopped without saying why. The log is in host.log, in the app's folder.");
+    if (reason == null) stopped(j, "The game closed suddenly", "The engine stopped without saying why. A report helps to find out.");
     else if (!reason.equals("the game exited") && !reason.equals("the window was closed"))
-      Dialog.notice(view, "The game stopped", "The engine said: “" + reason + "”. The full log is in host.log, in the app's folder.");
+      stopped(j, "The game stopped", "The engine said: “" + reason + "”. A report helps to find out why.");
+  }
+
+  private void stopped(Game j, String title, String text) {
+    view.ask(new Dialog(view, title, text).button("Close", Art.GREY, null).button("Save report", 0xFF0B7F59, () -> saveReport(j)));
+  }
+
+  void saveReport(Game j) {
+    pending = j.name;
+    request(new Intent(Intent.ACTION_CREATE_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("application/zip")
+        .putExtra(Intent.EXTRA_TITLE, "trinuki-report-" + new SimpleDateFormat("yyyy-MM-dd-HHmm", Locale.ROOT).format(new Date()) + ".zip"), WRITE_REPORT);
   }
 
   // the game reached code not translated yet: learnt, compiled, and the game on again with the same settings

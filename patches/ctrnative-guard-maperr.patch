@@ -1,0 +1,20 @@
+--- a/src/host/main.cpp	2026-12-28 02:51:38.604580503 +0000
++++ b/src/host/main.cpp	2026-12-28 02:51:38.615652244 +0000
+@@ -299,12 +299,14 @@
+ // Android, Linux: the same, from SIGSEGV; any other fault goes on to the handler that was there (Memory's report)
+ struct sigaction g_guard_previous;
+ void guard_writes(int signal, siginfo_t* info, void* context) {
+-  if (info->si_code == SEGV_ACCERR && g_guard.memory && guard_hit(reinterpret_cast<uintptr_t>(info->si_addr))) return;
++  // the code is not looked at: some phones' kernels (speculative page faults: Snapdragon 695, Android 14) say a write to a
++  // protected page as SEGV_MAPERR, "nothing mapped". What the page is comes from our own tables
++  if (g_guard.memory && guard_hit(reinterpret_cast<uintptr_t>(info->si_addr))) return;
+   if (g_guard.memory) { // released by another thread meanwhile: the page writable again, the write retried
+     const uintptr_t linear = reinterpret_cast<uintptr_t>(g_guard.memory->fastmem()) + g_guard.linear();
+     const uintptr_t at = reinterpret_cast<uintptr_t>(info->si_addr);
+-    if (info->si_code == SEGV_ACCERR && at - linear < host::Memory::fcram_size &&
+-        !g_guard.count[(at - linear) >> 12]) {
++    if (at - linear < host::Memory::fcram_size && !g_guard.count[(at - linear) >> 12] &&
++        g_guard.memory->write_pages()[(g_guard.linear() + (at - linear)) >> 12]) { // (truly not mapped: a crash, below)
+       guard_protect(static_cast<uint32_t>((at - linear) >> 12), false);
+       return;
+     }

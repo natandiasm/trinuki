@@ -60,6 +60,7 @@ final class GamePage extends Page {
     Dialog q = new Dialog(t, j.rom.title, "").list();
     q.button("Add shortcut to home screen", Art.INK, () -> t.owner.createShortcut(j));
     if (ready) q.button("Prepare again", Art.INK, () -> t.owner.prepare(j));
+    q.button("Save problem report", Art.INK, () -> t.owner.saveReport(j));
     q.button("Remove game from this device", Art.RED, () -> t.owner.removeGame(j));
     t.ask(q.button("Cancel", Art.GREY, null));
   }
