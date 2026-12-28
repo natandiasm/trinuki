@@ -41,11 +41,18 @@ public final class GameActivity extends fr.portnatif.sm3dl.MainActivity {
   private static final Pattern MADE = Pattern.compile("\\[picanative\\] (?:specialised|generic) pipeline made in ");
   private static final Pattern EARLIER = Pattern.compile("\\[host\\] ([1-9]\\d*) GPU pipelines of earlier runs");
   private static final Pattern LEFT = Pattern.compile("\\[host\\] earlier pipelines left (\\d+)");
+  private static final Pattern FIRST = Pattern.compile("\\[host\\] first picture after");
   private static final Pattern UNDER_WAY = Pattern.compile("\\[host\\] command list (under way|over)");
+  static final String AGAIN = "again.txt"; // for the menu: the game to start again at once
+  private static final int NO_NEWS = 25000; // ms without a word from the engine once the shaders load: given up
   private static final int LOOK = 250, LINGER = 1500, STUCK = 15000, KEPT = 30; // ms; one ready sooner than KEPT was not compiled, only read
   private TextView fps, shaders;
   private TouchControls touch;
   private GameMenu paused;
+  private volatile Loading loading; // until the first picture, when there are shaders to load
+  private File underWay;
+  private int toLoad, loadedOnes; // (the reader's thread's)
+  private long lastNews;
   private Settings settings;
   private HandlerThread reader;
   private long readBytes, lastShader; // (the reader's thread's, as the next)
@@ -62,11 +69,22 @@ public final class GameActivity extends fr.portnatif.sm3dl.MainActivity {
     }
     // the last run's output, set aside here rather than by the engine: what is read below is this run's
     new File(base, "host.log").renameTo(new File(base, "host.log.1"));
-    // The engine compiles every pipeline of the earlier runs before its first picture, and some drivers (Adreno 619) never
-    // end one of them: a black screen for ever. Without its list a run starts as the first one did, each compiled as it is
-    // met with the game going on; what the driver ended is kept in the cache's folder
-    File game = new File(base, String.valueOf(getIntent().getStringExtra("game")));
-    new File(game, "pipelines.pnpl").delete();
+    // The engine makes every pipeline of the earlier runs before its first picture: seconds from the cache, but minutes
+    // when it has to compile them. A start that did not get to its end is not tried twice: the next one goes without the
+    // list, each pipeline then made as the game meets it
+    String name = String.valueOf(getIntent().getStringExtra("game"));
+    File game = new File(base, name), list = new File(game, "pipelines.pnpl");
+    underWay = new File(game, "loading.txt");
+    if (underWay.isFile()) list.delete();
+    underWay.delete();
+    boolean ahead = list.length() > 0;
+    if (ahead) {
+      try {
+        SaveFiles.write(underWay, "1\n");
+      } catch (IOException e) {
+        ahead = !list.delete(); // no way to know it failed: without it, then
+      }
+    }
     String asked = asked(new File(base, "menu.txt")); // (the engine takes the file away)
     super.onCreate(saved);
     refresh(asked);
@@ -75,7 +93,42 @@ public final class GameActivity extends fr.portnatif.sm3dl.MainActivity {
     fps = pill("– FPS", 0xFF3FEBAA, Gravity.TOP | Gravity.START);
     draw();
     shaders = pill("", 0xFF6FB6E8, Gravity.TOP | Gravity.CENTER_HORIZONTAL);
+    if (ahead) {
+      loading = new Loading(this, name, this::skipLoading);
+      addContentView(loading, new ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+      wholeScreen();
+    }
     follow(new File(base, "host.log"));
+  }
+
+  /** The engine does it with its window, which comes after the loading. */
+  private void wholeScreen() {
+    getWindow().getDecorView().setSystemUiVisibility(View.SYSTEM_UI_FLAG_FULLSCREEN | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION | View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+        | View.SYSTEM_UI_FLAG_LAYOUT_STABLE | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION);
+  }
+
+  @Override public void onWindowFocusChanged(boolean has) {
+    super.onWindowFocusChanged(has);
+    if (has && loading != null) wholeScreen();
+  }
+
+  private void loaded() {
+    underWay.delete();
+    if (loading == null) return;
+    ((ViewGroup) loading.getParent()).removeView(loading);
+    loading = null;
+  }
+
+  /** The engine cannot be told to stop loading: started again, without the list (underWay is still there). */
+  private void skipLoading() {
+    if (loading == null) return;
+    try {
+      SaveFiles.write(new File(getExternalFilesDir(null), AGAIN), getIntent().getStringExtra("game") + "\n");
+    } catch (IOException e) {
+      return;
+    }
+    finish();
+    Process.killProcess(Process.myPid());
   }
 
   /** What is over the game, as the settings are now. */
@@ -178,6 +231,10 @@ public final class GameActivity extends fr.portnatif.sm3dl.MainActivity {
   }
 
   private void look(String text) {
+    if (loading != null) {
+      look1(text);
+      return;
+    }
     String rate = null, note = null;
     for (String line : text.split("\n")) {
       Matcher m;
@@ -214,6 +271,27 @@ public final class GameActivity extends fr.portnatif.sm3dl.MainActivity {
     });
   }
 
+  // while the shaders of the earlier runs load
+  private void look1(String text) {
+    long now = SystemClock.uptimeMillis();
+    boolean first = false;
+    for (String line : text.split("\n")) {
+      Matcher m;
+      if ((m = EARLIER.matcher(line)).find()) toLoad = Integer.parseInt(m.group(1));
+      else if (READY.matcher(line).find()) ++loadedOnes;
+      else if (FIRST.matcher(line).find()) first = true;
+    }
+    if (!text.isEmpty() || toLoad == 0) lastNews = now; // before they start to load: the game's own start, long on some phones
+    boolean over = first, stuck = now - lastNews > NO_NEWS;
+    int ready = loadedOnes, all = toLoad;
+    runOnUiThread(() -> {
+      if (loading == null) return;
+      loading.progress(ready, all);
+      if (over) loaded();
+      else if (stuck) skipLoading();
+    });
+  }
+
   private String compilingNote() { return waitedFor == 0 ? "Compiling shaders…" : "Compiling shaders… " + waitedFor + " ready"; }
 
   /** The whole lines written since the last look; of a great many, the last ones. */
@@ -238,10 +316,15 @@ public final class GameActivity extends fr.portnatif.sm3dl.MainActivity {
   @Override public boolean dispatchKeyEvent(KeyEvent e) {
     if (e.getKeyCode() == KeyEvent.KEYCODE_BACK) {
       if (e.getAction() == KeyEvent.ACTION_UP && !e.isCanceled()) {
-        if (touch != null && touch.arranging()) touch.arranged();
+        if (loading != null) exit();
+        else if (touch != null && touch.arranging()) touch.arranged();
         else if (paused == null) ask();
         else resumeGame();
       }
+      return true;
+    }
+    if (loading != null) {
+      if (e.getKeyCode() == KeyEvent.KEYCODE_BUTTON_A && e.getAction() == KeyEvent.ACTION_UP) skipLoading();
       return true;
     }
     if (paused != null) { // the gamepad's: A chooses (as the buttons know it), B goes on
