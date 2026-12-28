@@ -33,7 +33,7 @@ final class Report {
       for (String v : Settings.of(a, j).variables()) about.append(v).append('\n');
       if (Build.VERSION.SDK_INT >= 30) ends(a, about, zip);
       add(zip, "about.txt", about.toString());
-      for (String n : new String[] {"host.log", "host.log.1"}) add(zip, n, SaveFiles.tail(new File(base, n), LOG_BYTES));
+      for (String n : new String[] {"host.log", "host.log.1", "preparation.log"}) add(zip, n, SaveFiles.tail(new File(base, n), LOG_BYTES));
       File[] said = new File(base, "rapports-plantage").listFiles(File::isFile); // the host's own reports
       if (said != null) {
         java.util.Arrays.sort(said, (p, q) -> Long.compare(q.lastModified(), p.lastModified()));

@@ -1,0 +1,11 @@
+--- a/src/menu/menu.cpp
++++ b/src/menu/menu.cpp
+@@ -288,6 +288,8 @@
+     mkdir -p $D/modules; cp $G/modules/$C.cro $D/modules/;;
+   esac
+   rm -f $D/module.so # ctrn.py builds again a module that is not there (only the files that changed are compiled)
++else # asked for by the player, perhaps again: with this version's translator and flags, what is the same is kept
++  rm -f $D/module.so
+ fi
+ export CTRN_LINK_FLAGS="--ld-path=$P/bin/ld.lld -Wl,-Bsymbolic -nostdlib $X/lib/crtbegin_so.o $X/lib/clang/21/lib/linux/libclang_rt.builtins-aarch64-android.a /system/lib64/libc.so /system/lib64/libm.so /system/lib64/libdl.so $X/lib/crtend_so.o"
+ $P/py/bin/python3 -u $P/tools/ctrn.py "$G/rom.3ds" --build-only --cache $I/jeux --3dsrecomp $L/lib3dsrecomp.so --compiler $L/libclang.so --host $P/sans-hote 2>&1 | tee $P/derniere.txt
