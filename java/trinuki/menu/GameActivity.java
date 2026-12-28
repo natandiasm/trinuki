@@ -1,6 +1,7 @@
 package trinuki.menu;
 
 import android.content.Intent;
+import android.content.pm.ActivityInfo;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
@@ -52,8 +53,14 @@ public final class GameActivity extends fr.portnatif.sm3dl.MainActivity {
     super.onCreate(saved);
     refresh(asked);
     String controls = getIntent().getStringExtra("touch");
-    if (controls != null && !controls.equals("off")) touch = new TouchControls(this, controls);
+    if (controls != null && !controls.equals("off")) touch = new TouchControls(this, controls, getIntent().getFloatExtra("touch_size", 1), getIntent().getFloatExtra("touch_seen", 1));
     if (getIntent().getBooleanExtra("fps", false)) showFps(new File(base, "host.log"));
+  }
+
+  // the engine asks for any orientation, once it runs (SDL): the game then turned upright in a phone held so, small and
+  // under controls made for a wide screen
+  @Override public void setRequestedOrientation(int asked) {
+    super.setRequestedOrientation(getIntent().getBooleanExtra("turn", false) ? asked : ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE);
   }
 
   private static String asked(File menu) {
