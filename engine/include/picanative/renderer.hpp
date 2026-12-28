@@ -118,6 +118,7 @@ public:
     uint64_t textures_from_depth = 0; // depth buffers read as color textures, converted on the GPU // tiled to tiled transfers done on the GPU, into a color buffer
     uint64_t textures_from_buffers = 0, rtt_seen[5] = {}; // render to texture, read from the GPU (seen: by format) // made again at the start from the game's earlier runs
     uint64_t frames_kept = 0, frames_whole = 0, between = 0; // between.cpp: seen, those that can be drawn again, pictures made
+    uint64_t surfaces_dropped = 0, pipelines_dropped = 0; // upkeep.cpp: unused for long
     uint64_t stores_merged = 0; // write-backs over bytes the game had changed since (kept)
   };
   const Stats& stats() const { return stats_; }
@@ -134,7 +135,8 @@ public:
   bool load_translations(const std::string& path, std::string& error);
   // the pipelines a game made in its earlier runs (their recipes in this file), made again now on Dawn's threads
   // (from its disk cache: milliseconds each), and the new ones added to the file: a pipeline is never made in the
-  // middle of the game twice. Returns how many there are; warm_some makes them.
+  // middle of the game twice. Returns how many are wanted before the first picture; warm_some makes them, and the
+  // others that recent runs drew with are made as the game runs (upkeep.cpp).
   size_t warm_pipelines(const std::string& path);
   // up to count of them made now, a few at a time (pipeline_threads); returns how many are left
   size_t warm_some(size_t count);
@@ -214,10 +216,11 @@ private:
   struct Recipe {
     std::string id, vertex, fragment;
     std::vector<uint32_t> state; // cull, front, mask, blending (on, 6), depth (write, compare), stencil (on, 6)
+    uint64_t at = 0;             // where in the file, while the sources and the state are left there: 0, they are here
   };
   struct Described;
   wgpu::RenderPipelineDescriptor* describe(const Recipe& recipe, Described& out);
-  void start_pipeline(const Recipe& recipe);
+  void start_pipeline(const Recipe& recipe, bool quiet = false); // quiet: nothing waits for it
   // Dawn makes one thread for each pipeline compiling and keeps it: at most this many at once, the others queued.
   // ahead: before the game starts, when nothing else needs the processor
   static size_t pipeline_threads(bool ahead);
@@ -241,6 +244,28 @@ private:
   void pump_pipelines(); // finished ones taken in, queued ones started
   std::string recipes_path_;
   std::set<std::string> recipes_known_;
+  // upkeep.cpp: what the game has stopped using given back
+  static uint64_t device_memory(); // bytes
+  void upkeep();                   // at each transfer
+  void forget_old_surfaces();
+  void forget_old_pipelines();
+  void give_back(bool now); // what the allocators keep for later
+  void tell_memory();       // PN_LOG_SLOW: where it is, about every ten seconds
+  bool read_recipe(Recipe& recipe) const;
+  void start_later();
+  uint64_t patience() const; // transfers after which what is unused counts as old
+  std::deque<Recipe> later_; // of earlier runs, made one at a time when nothing else is: only their place in the file
+  // the pipelines drawn with, by run, beside the recipes: 16 bytes each, the pipeline (a hash), the run, the second
+  struct Use {
+    uint64_t pipeline;
+    uint32_t run, second;
+  };
+  void read_uses(std::unordered_map<uint64_t, Use>& last);
+  void write_uses();
+  std::vector<Use> uses_; // not written yet
+  uint32_t run_ = 1;
+  std::chrono::steady_clock::time_point first_use_{}, told_{}, given_back_{};
+  bool settled_ = true; // nothing compiled since the last give_back
   pica::CommandProcessor processor_;
   Stats stats_;
 
@@ -284,8 +309,21 @@ private:
   uint32_t inputs_of(uint64_t program, const pica::ShaderUnit& unit); // a bit for each of the 16 it reads
   const std::string& translated(uint64_t program, const pica::ShaderUnit& unit);
   std::unordered_map<uint32_t, wgpu::Sampler> samplers_;
-  std::unordered_map<std::string, wgpu::RenderPipeline> pipelines_;
-  std::unordered_map<std::string, wgpu::ShaderModule> modules_;
+  struct Made {
+    wgpu::RenderPipeline pipeline; // null: it failed, or is refused
+    uint64_t used = 0;             // tick_ of its last draw
+    bool drawn = false;            // in this run
+  };
+  std::unordered_map<std::string, Made> pipelines_;
+  const wgpu::RenderPipeline& use(const std::string& id, Made& made);
+  // by their text, while pipelines are made of them: Dawn keeps what it parsed of each as long as we hold it
+  struct Module {
+    wgpu::ShaderModule module;
+    uint64_t used = 0;
+  };
+  static constexpr size_t kModules = 16;
+  std::unordered_map<std::string, Module> modules_;
+  uint64_t module_uses_ = 0;
   shadergen::Translations translations_; // program_key -> vertex_function(.., "vsu")
   std::set<uint64_t> checked_;           // PN_CHECK_SHADERS
   std::map<std::tuple<uint32_t, uint32_t, uint32_t, bool, uint32_t>, std::unique_ptr<Surface>> surfaces_;
@@ -304,18 +342,21 @@ private:
   struct Previous {
     uint64_t key;
     std::vector<uint8_t> bytes;
+    uint64_t changed; // tick_
   };
   std::map<std::tuple<uint32_t, uint32_t, uint32_t, uint32_t>, Previous> previous_;
 
   // what the pending draws need, uploaded when they run
   std::vector<PendingDraw> pending_;
   std::vector<uint8_t> arena_;      // vertex arrays and indices, byte-addressed
+  size_t arena_most_ = 0;           // the largest submit's since the last upkeep
   std::unordered_map<uint64_t, uint32_t> arena_known_; // (address << 32 | bytes) -> where it is in the arena
-  std::vector<float> luts_;         // lookup tables, vec2 entries (kept across submits)
-  wgpu::Buffer luts_buffer_;        // them on the GPU (kLutCapacity floats), luts_uploaded_ of them sent
+  std::vector<float> luts_;         // lookup tables, vec2 entries: those not sent yet
+  wgpu::Buffer luts_buffer_;        // all of them on the GPU (kLutCapacity floats), luts_uploaded_ of them sent
   size_t luts_uploaded_ = 0;
   static constexpr size_t kLutCapacity = 1u << 21; // 8 MiB: about 160 sets of tables
-  std::unordered_map<uint64_t, std::pair<std::vector<uint32_t>, uint32_t>> luts_known_; // content -> place
+  size_t luts_held() const { return luts_uploaded_ + luts_.size(); }
+  std::unordered_map<uint64_t, uint32_t> luts_known_; // a hash of the content -> place
   std::vector<uint8_t> uniforms_;   // vertex shader and draw uniform blocks, 256-aligned
   uint32_t last_vs_offset_ = UINT32_MAX, last_draw_offset_ = UINT32_MAX; // the last draw's blocks in it
   std::vector<uint32_t> last_light_tables_, last_fog_table_;

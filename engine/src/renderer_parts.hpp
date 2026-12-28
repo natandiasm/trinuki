@@ -4,12 +4,16 @@
 #include "picanative/color.hpp"
 #include "picanative/renderer.hpp"
 
+#include <fstream>
+
 namespace picanative {
 
 constexpr uint32_t kVsUniformsSize = 96 * 16 + 32; // a vertex shader's: 96 vectors, 4 integers, the booleans
 constexpr uint32_t kUniformAlign = 256;
 
 inline uint32_t align_up(uint32_t value, uint32_t to) { return (value + to - 1) / to * to; }
+void put_string(std::ofstream& out, const std::string& s); // the recipes' file
+bool first_needed(const std::string& id);
 wgpu::Buffer make_buffer(gpu::Context& g, const void* data, size_t size, wgpu::BufferUsage usage);
 
 struct Renderer::Surface {
@@ -36,6 +40,11 @@ struct Renderer::Surface {
   wgpu::Texture as_color;
   wgpu::TextureView as_color_view;
   uint64_t as_color_version = ~0ull;
+  uint64_t held() const { // bytes on the GPU
+    const uint64_t pixels = texture ? uint64_t{texture.GetWidth()} * texture.GetHeight() : 0;
+    return pixels * (depth ? 8 : 4) + (as_color ? pixels * 4 : 0);
+  }
+  uint64_t used = 0; // the transfer it was last drawn into or read at (tick_)
 };
 
 struct Renderer::Texture {
