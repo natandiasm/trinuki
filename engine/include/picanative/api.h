@@ -93,7 +93,9 @@ PN_API void pn_set_texture_options(pn_engine* engine, int anisotropy, int mipmap
    file or one another build of picanative made. */
 PN_API int pn_load_shaders(pn_engine* engine, const char* path, char* error, uint32_t error_size);
 /* the pipelines the game made in its earlier runs, kept in this file, made again now on Dawn's threads (from its
-   disk cache); the new ones are added to it. Returns how many were started. */
+   disk cache); the new ones are added to it. Returns how many are wanted before the first picture: those that the last
+   runs drew with soon after it. The others they drew with are made while the game runs; any other when a draw asks.
+   What each run draws with is written beside the file. */
 PN_API uint32_t pn_warm_pipelines(pn_engine* engine, const char* path);
 /* to stdout: pipelines made ahead, textures read from color buffers on the GPU, write-backs merged */
 PN_API void pn_print_stats(pn_engine* engine);
@@ -221,7 +223,7 @@ PN_API void pn_operation_run(pn_engine* engine, pn_operation* operation);
 PN_API void pn_operation_run_nested(pn_engine* engine, pn_operation* operation);
 /* textures drawn at n times their size: 1 (off), 2, 4 */
 PN_API void pn_set_texture_upscale(pn_engine* engine, int factor);
-/* up to count of the pipelines earlier runs met compiled now; how many are left */
+/* up to count of the pipelines pn_warm_pipelines counted compiled now; how many are left */
 PN_API uint32_t pn_warm_some(pn_engine* engine, uint32_t count);
 /* the GPU's registers and tables, for a save state */
 PN_API uint32_t pn_state_size(void);

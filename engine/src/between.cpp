@@ -99,6 +99,7 @@ void Renderer::keep_frame(uint32_t address, uint32_t bytes, Surface& from, const
         slot->texture = gpu_.device.CreateTexture(&td);
         slot->view = slot->texture.CreateView();
       }
+      slot->used = tick_;
       return slot.get();
     };
     f.from = shadow(&from);

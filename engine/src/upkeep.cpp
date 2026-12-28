@@ -1,0 +1,452 @@
+// What the renderer holds, kept to what the game uses: a weak phone has 2 GB for everything. Told apart by when each
+// thing was last used, counted in display transfers (tick_, two or three a frame). How much may stay grows with the
+// device's memory; nothing here depends on which phone it is.
+//
+// The pipelines cost the most: the driver's code, and in Dawn a copy of their shaders. Of those that earlier runs made
+// only the ones that recent runs drew with are made again; any other is made when a draw asks, from the disk's cache,
+// the general one standing in meanwhile.
+#include "renderer_parts.hpp"
+
+#include <dawn/native/DawnNative.h>
+
+#include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <thread>
+
+#if defined(__unix__)
+#include <malloc.h>
+#include <unistd.h>
+#endif
+
+namespace picanative {
+
+namespace {
+
+constexpr uint32_t kRecentRuns = 3;    // whose pipelines are made again
+constexpr uint32_t kFirstSeconds = 60; // of play: those drawn with in them, before the first picture
+
+// PN_FORGET=n, for tests: whatever is unused for n transfers forgotten, however little is held, looked for at each one
+uint64_t forced() {
+  static const uint64_t n = [] { const char* v = std::getenv("PN_FORGET"); return v ? std::strtoull(v, nullptr, 10) : 0; }();
+  return n;
+}
+
+bool telling() {
+  static const bool log = std::getenv("PN_LOG_SLOW") != nullptr;
+  return log;
+}
+
+uint64_t hash_of(const std::string& id) {
+  uint64_t hash = 0xCBF29CE484222325ull;
+  for (const char c : id) hash = (hash ^ static_cast<uint8_t>(c)) * 0x100000001B3ull;
+  return hash;
+}
+
+uint64_t program_of(const std::string& id) { // draw::Config::key begins with it
+  uint64_t program = 0;
+  if (id.size() >= sizeof program) std::memcpy(&program, id.data(), sizeof program);
+  return program;
+}
+
+double megabytes(uint64_t bytes) { return static_cast<double>(bytes) / (1 << 20); }
+
+// the allocator's free pages to the system: after a compiler ran, it keeps a great many
+void purge() {
+#if defined(__ANDROID__)
+  mallopt(M_PURGE, 0);
+#elif defined(__GLIBC__)
+  malloc_trim(0);
+#endif
+}
+
+// the resident memory by what is mapped there, the largest first
+void tell_mappings() {
+#if defined(__linux__)
+  std::ifstream in("/proc/self/smaps");
+  std::map<std::string, uint64_t> held;
+  std::string line, name;
+  while (std::getline(in, line)) {
+    unsigned long from, to, kilobytes;
+    int at = 0;
+    if (std::sscanf(line.c_str(), "%lx-%lx %*s %*s %*s %*s %n", &from, &to, &at) == 2 && at) {
+      name = line.substr(static_cast<size_t>(at));
+      if (const size_t slash = name.rfind('/'); slash != std::string::npos) name.erase(0, slash + 1);
+      if (name.empty()) name = "unnamed";
+    } else if (std::sscanf(line.c_str(), "Rss: %lu kB", &kilobytes) == 1) {
+      held[name] += uint64_t{kilobytes} << 10;
+    }
+  }
+  std::vector<std::pair<uint64_t, std::string>> largest;
+  for (const auto& [what, bytes] : held) largest.push_back({bytes, what});
+  std::sort(largest.rbegin(), largest.rend());
+  std::string text;
+  for (size_t i = 0; i < std::min<size_t>(largest.size(), 12); ++i) {
+    char part[96];
+    std::snprintf(part, sizeof part, "%s %.60s %.0f", i ? "," : "", largest[i].second.c_str(), megabytes(largest[i].first));
+    text += part;
+  }
+  std::fprintf(stderr, "[picanative] memory by mapping, MB:%s\n", text.c_str());
+#endif
+}
+
+// one line: the process, then what the renderer said of itself
+void tell_process(const std::string& renderer) {
+  uint64_t resident = 0, own = 0, swapped = 0, in_use = 0, kept = 0;
+#if defined(__linux__)
+  std::ifstream in("/proc/self/status");
+  for (std::string line; std::getline(in, line);)
+    for (const auto& [name, to] : {std::pair{"VmRSS:", &resident}, {"RssAnon:", &own}, {"VmSwap:", &swapped}})
+      if (line.starts_with(name)) *to = std::strtoull(line.c_str() + std::strlen(name), nullptr, 10) << 10;
+#if defined(__ANDROID__)
+  const struct mallinfo m = mallinfo();
+  in_use = static_cast<uint64_t>(m.uordblks), kept = static_cast<uint64_t>(m.fordblks);
+#elif defined(__GLIBC__)
+  const struct mallinfo2 m = mallinfo2();
+  in_use = m.uordblks + m.hblkhd, kept = m.fordblks;
+#endif
+#endif
+  std::fprintf(stderr, "[picanative] memory: %.0f MB resident (%.0f its own, %.0f more swapped), malloc %.0f and %.0f kept free; %s\n",
+               megabytes(resident), megabytes(own), megabytes(swapped), megabytes(in_use), megabytes(kept), renderer.c_str());
+}
+
+bool get_string(std::ifstream& in, std::string& s) {
+  uint32_t n = 0;
+  if (!in.read(reinterpret_cast<char*>(&n), 4) || n > (64u << 20)) return false;
+  s.resize(n);
+  return static_cast<bool>(in.read(s.data(), n));
+}
+bool skip_string(std::ifstream& in) {
+  uint32_t n = 0;
+  return in.read(reinterpret_cast<char*>(&n), 4) && n <= (64u << 20) && in.seekg(n, std::ios::cur);
+}
+
+} // namespace
+
+// PN_DEVICE_MEMORY=megabytes: as on a device with that much
+uint64_t Renderer::device_memory() {
+  static const uint64_t bytes = [] {
+    if (const char* v = std::getenv("PN_DEVICE_MEMORY")) return std::strtoull(v, nullptr, 10) << 20;
+#if defined(_SC_PHYS_PAGES)
+    return static_cast<unsigned long long>(sysconf(_SC_PHYS_PAGES)) * static_cast<unsigned long long>(sysconf(_SC_PAGESIZE));
+#else
+    return 6ull << 30;
+#endif
+  }();
+  return bytes;
+}
+
+uint64_t Renderer::patience() const { return forced() ? forced() : 1800; } // ten seconds or more
+
+void Renderer::upkeep() {
+  ++tick_;
+  if (tick_ % (forced() ? 1 : 64)) return;
+  if (queued_.empty() && warming_.empty()) {
+    modules_.clear();
+    if (!settled_ && std::chrono::steady_clock::now() - given_back_ > std::chrono::seconds(30)) give_back(false);
+  }
+  forget_old_textures();
+  forget_old_surfaces();
+  forget_old_pipelines();
+  // the last content of large textures: one that has stopped changing is decoded whole if it ever does again
+  std::erase_if(previous_, [&](const auto& p) { return p.second.changed + patience() < tick_; });
+  if (arena_.empty() && arena_.capacity() > 2 * arena_most_ + (4u << 20)) {
+    arena_ = {};
+    arena_.reserve(arena_most_);
+  }
+  arena_most_ = 0;
+  write_uses();
+  tell_memory();
+}
+
+void Renderer::give_back(bool now) {
+  settled_ = true;
+  given_back_ = std::chrono::steady_clock::now();
+  modules_.clear();
+  dawn::native::ReduceMemoryUsage(gpu_.device.Get());
+  if (now) purge();
+  else {
+    const gpu::LowPriorityThreads low;
+    std::thread([] {
+      purge();
+      if (telling()) tell_mappings();
+    }).detach();
+  }
+}
+
+void Renderer::tell_memory() {
+  if (!telling()) return;
+  const auto now = std::chrono::steady_clock::now();
+  if (now - told_ < std::chrono::seconds(10) && !forced()) return;
+  told_ = now;
+  uint64_t surfaces = 0, shadows = 0, textures = 0, copies = 0;
+  for (const auto& [key, s] : surfaces_) surfaces += s->held();
+  if (between_)
+    for (const auto& [of, s] : between_->shadows) shadows += s->held();
+  for (const auto& [key, t] : textures_)
+    if (t) textures += t->bytes;
+  for (const auto& [place, p] : previous_) copies += p.bytes.size();
+  const auto dawn = dawn::native::ComputeEstimatedMemoryUsageInfo(gpu_.device.Get());
+  const auto heaps = dawn::native::GetAllocatorMemoryInfo(gpu_.device.Get());
+  char text[400];
+  std::snprintf(text, sizeof text, "%zu surfaces %.1f MB (%llu dropped), %zu for pictures between %.1f MB, %zu textures %.1f MB (%.1f MB "
+                "to compare), %zu pipelines (%zu later, %llu dropped); Dawn's textures %.1f MB, buffers %.1f MB, in heaps of %.1f MB",
+                surfaces_.size(), megabytes(surfaces), static_cast<unsigned long long>(stats_.surfaces_dropped),
+                between_ ? between_->shadows.size() : 0, megabytes(shadows), textures_.size(), megabytes(textures),
+                megabytes(copies), pipelines_.size(), later_.size(), static_cast<unsigned long long>(stats_.pipelines_dropped),
+                megabytes(dawn.texturesUsage), megabytes(dawn.buffersUsage), megabytes(heaps.totalAllocatedMemory));
+  // the process is looked at on a thread: the system takes its time over it
+  const gpu::LowPriorityThreads low;
+  std::thread([said = std::string(text)] { tell_process(said); }).detach();
+}
+
+// Surfaces the game has stopped drawing into and reading (a buffer freed, or another scene's). One whose pixels memory
+// would give back as they are goes at once; the others (drawn at a scale, or at more bits than memory's format keeps)
+// only when there are too many, as the game may still show them.
+void Renderer::forget_old_surfaces() {
+  const uint64_t budget = forced() ? 0 : std::clamp<uint64_t>(device_memory() / 64, 32u << 20, 128u << 20);
+  uint64_t all = 0;
+  std::vector<Surface*> old;
+  for (const auto& [key, s] : surfaces_) {
+    all += s->held();
+    if (s->used + patience() < tick_) old.push_back(s.get());
+  }
+  std::set<const Surface*> busy;
+  const auto drawn_by = [&](const std::vector<PendingDraw>& draws) {
+    for (const PendingDraw& d : draws) busy.insert(d.color), busy.insert(d.depth);
+  };
+  if (between_) {
+    // the shadows are drawn whole each time: only the kept frames still need theirs
+    for (const Between::Frame& f : between_->frames) {
+      busy.insert(f.from);
+      for (const Between::Batch& batch : f.batches) drawn_by(batch.draws);
+    }
+    std::erase_if(between_->shadows, [&](const auto& s) { return s.second->used + patience() < tick_ && !busy.count(s.second.get()); });
+    for (const Between::Batch& batch : between_->now) drawn_by(batch.draws);
+  }
+  if (old.empty()) return;
+  drawn_by(pending_);
+  std::sort(old.begin(), old.end(), [](const Surface* a, const Surface* b) { return a->used < b->used; });
+  bool waited = false;
+  for (Surface* s : old) {
+    if (busy.count(s)) continue;
+    if (between_)
+      if (const auto shadow = between_->shadows.find(s); shadow != between_->shadows.end()) {
+        if (busy.count(shadow->second.get())) continue;
+        between_->shadows.erase(shadow); // found by its address, which another surface may get
+      }
+    const bool exact = (!s->loaded && !s->drawn) || (scale_ == 1 && !s->depth && s->format == ColorFormat::RGBA8);
+    bool covered = false, crossed = false;
+    for (const auto& [key, o] : surfaces_) {
+      if (o.get() == s || !o->drawn || o->address >= s->address + s->bytes() || s->address >= o->address + o->bytes()) continue;
+      crossed = true;
+      if (o->used > s->used && o->address <= s->address && o->address + o->bytes() >= s->address + s->bytes()) covered = true;
+    }
+    if (s->drawn && covered) {
+      // drawn over since, all of it: on the console nothing of it is left
+      s->drawn = false;
+      if (s->pending && on_pending) on_pending(s->address, s->bytes(), false);
+    } else {
+      if (!exact && all <= budget) continue;
+      if (s->drawn) {
+        if (crossed || waited) continue; // which of the two is the newer is not known; one wait for the GPU at a time
+        submit({s});
+        if (s->drawn) continue;
+        waited = true;
+      }
+    }
+    all -= s->held();
+    if (s->view || s->as_color_view)
+      std::erase_if(texture_groups_, [&](const auto& g) {
+        return std::any_of(g.first.begin(), g.first.begin() + 3,
+                           [&](const void* v) { return v && (v == s->view.Get() || v == s->as_color_view.Get()); });
+      });
+    if (between_) between_->loaded.erase(s);
+    ++stats_.surfaces_dropped;
+    settled_ = false;
+    surfaces_.erase({s->address, s->width, s->height, s->depth, s->depth ? s->depth_format : static_cast<uint32_t>(s->format)});
+  }
+}
+
+// How many stay: as many as the game draws with, or one for each 16 MB the device has (128 with 2 GB). The general ones
+// go last, as they stand in for the others while those are made again.
+static size_t pipelines_kept(uint64_t memory) {
+  return forced() ? 0 : static_cast<size_t>(std::clamp<uint64_t>(memory >> 24, 96, 1024));
+}
+
+void Renderer::forget_old_pipelines() {
+  const size_t kept = pipelines_kept(device_memory());
+  if (pipelines_.size() <= kept) return;
+  std::vector<std::tuple<bool, uint64_t, const std::string*>> old; // general, last used
+  for (const auto& [id, made] : pipelines_)
+    if (made.pipeline && made.used + 2 * patience() < tick_) old.push_back({first_needed(id), made.used, &id});
+  std::sort(old.begin(), old.end());
+  old.resize(std::min(old.size(), pipelines_.size() - kept));
+  for (const auto& [general, used, id] : old) pipelines_.erase(pipelines_.find(*id));
+  stats_.pipelines_dropped += old.size();
+  if (!old.empty()) settled_ = false;
+}
+
+const wgpu::RenderPipeline& Renderer::use(const std::string& id, Made& made) {
+  made.used = tick_;
+  if (!made.drawn && made.pipeline) {
+    made.drawn = true;
+    if (!recipes_path_.empty()) {
+      const auto now = std::chrono::steady_clock::now();
+      if (first_use_ == decltype(first_use_){}) first_use_ = now;
+      uses_.push_back({hash_of(id), run_, static_cast<uint32_t>(std::chrono::duration_cast<std::chrono::seconds>(now - first_use_).count())});
+    }
+  }
+  return made.pipeline;
+}
+
+void Renderer::write_uses() {
+  if (uses_.empty()) return;
+  std::ofstream out(recipes_path_ + ".used", std::ios::binary | std::ios::app);
+  out.write(reinterpret_cast<const char*>(uses_.data()), static_cast<std::streamsize>(uses_.size() * sizeof uses_[0]));
+  uses_.clear();
+}
+
+// each pipeline's last run, and how soon it was drawn with in the recent ones
+void Renderer::read_uses(std::unordered_map<uint64_t, Use>& last) {
+  const std::string path = recipes_path_ + ".used";
+  std::ifstream in(path, std::ios::binary);
+  std::vector<Use> all;
+  for (Use u; in.read(reinterpret_cast<char*>(&u), sizeof u);) all.push_back(u);
+  const bool torn = in.gcount() != 0; // a run that ended while writing
+  in.close();
+  uint32_t newest = 0;
+  for (const Use& u : all) newest = std::max(newest, u.run);
+  run_ = newest + 1;
+  for (const Use& u : all) {
+    const auto [at, added] = last.try_emplace(u.pipeline, u);
+    if (added) continue;
+    Use& kept = at->second;
+    const bool both = kept.run + kRecentRuns >= run_ && u.run + kRecentRuns >= run_;
+    const uint32_t second = both ? std::min(kept.second, u.second) : u.run > kept.run ? u.second : kept.second;
+    kept.run = std::max(kept.run, u.run), kept.second = second;
+  }
+  if (!torn && all.size() <= 2 * last.size() + 256) return;
+  {
+    std::ofstream out(path + ".part", std::ios::binary | std::ios::trunc);
+    for (const auto& [pipeline, u] : last) out.write(reinterpret_cast<const char*>(&u), sizeof u);
+    if (!out) return;
+  }
+  std::error_code ignored;
+  std::filesystem::rename(path + ".part", path, ignored);
+}
+
+size_t Renderer::warm_pipelines(const std::string& path) {
+  // beside the official engine's, whose records are its own; from another version of this one: started over
+  recipes_path_ = path + ".own";
+  std::ifstream in(recipes_path_, std::ios::binary);
+  std::string version;
+  std::error_code error;
+  if (!get_string(in, version) || version != PICANATIVE_RECIPES) {
+    in.close();
+    std::ofstream out(recipes_path_, std::ios::binary | std::ios::trunc);
+    put_string(out, PICANATIVE_RECIPES);
+    std::filesystem::remove(recipes_path_ + ".used", error);
+    return 0;
+  }
+  // records: id, vertex, fragment, state count, state words. Only their places are kept: the texts are megabytes
+  const uint64_t size = std::filesystem::file_size(recipes_path_, error);
+  uint64_t whole = static_cast<uint64_t>(in.tellg());
+  std::vector<Recipe> found;
+  for (Recipe r; in;) {
+    uint32_t n = 0;
+    r.at = whole;
+    if (!get_string(in, r.id) || !skip_string(in) || !skip_string(in) || !in.read(reinterpret_cast<char*>(&n), 4) || n != 19 ||
+        !in.seekg(n * 4, std::ios::cur) || static_cast<uint64_t>(in.tellg()) > size)
+      break;
+    whole = static_cast<uint64_t>(in.tellg());
+    if (recipes_known_.insert(r.id).second && !pipelines_.count(r.id) && !compiling_.count(r.id)) found.push_back(r);
+  }
+  in.close();
+  // a torn last one (a run that crashed) is dropped: what is added after it could not be read
+  if (whole < size) std::filesystem::resize_file(recipes_path_, whole, error);
+
+  std::unordered_map<uint64_t, Use> last;
+  read_uses(last);
+  // CTRN_WARM_ONLY: the host makes them all for the disk's cache, the game does not run
+  const bool all = std::getenv("CTRN_WARM_ONLY") != nullptr;
+  struct Order {
+    uint32_t group, run, second; // how many runs ago
+    size_t at;
+  };
+  std::unordered_map<uint64_t, uint32_t> programs; // drawn with in the recent runs: how soon
+  const auto recent = [&](const Recipe& r) -> const Use* {
+    const auto u = last.find(hash_of(r.id));
+    return u != last.end() && u->second.run + kRecentRuns >= run_ ? &u->second : nullptr;
+  };
+  for (const Recipe& r : found)
+    if (const Use* u = recent(r)) {
+      const auto [p, added] = programs.try_emplace(program_of(r.id), u->second);
+      if (!added) p->second = std::min(p->second, u->second);
+    }
+  // Before the first picture: the general ones of the programs drawn with soon after it, and the pipelines that were.
+  // Then, a program's general one ahead of the others that draw with it, what recent runs used; then the general ones left
+  std::vector<Order> order;
+  uint32_t others = 0;
+  for (size_t i = 0; i < found.size(); ++i) {
+    const bool general = first_needed(found[i].id);
+    if (all) {
+      order.push_back({0, 0, 0, i});
+    } else if (last.empty()) { // no record of what was used: the general ones, and the first that were met
+      if (general || others++ < 64) order.push_back({general ? 0u : 1u, 0, 0, i});
+    } else if (general) {
+      const auto p = programs.find(program_of(found[i].id));
+      order.push_back(p == programs.end() ? Order{4, 0, 0, i} : Order{p->second < kFirstSeconds ? 0u : 2u, 0, p->second, i});
+    } else if (const Use* u = recent(found[i])) {
+      order.push_back({u->second < kFirstSeconds ? 1u : 3u, run_ - u->run, u->second, i});
+    }
+  }
+  std::sort(order.begin(), order.end(), [](const Order& a, const Order& b) {
+    return std::tie(a.group, a.run, a.second, a.at) < std::tie(b.group, b.run, b.second, b.at);
+  });
+  const size_t most = all ? SIZE_MAX : pipelines_kept(device_memory());
+  for (const Order& o : order) {
+    Recipe& r = found[o.at];
+    if (queued_.size() + later_.size() >= most) break;
+    if (o.group > 1) {
+      later_.push_back(std::move(r));
+      continue;
+    }
+    if (!suspects_.empty() && !read_recipe(r)) continue; // alone() looks at the texts
+    compiling_.insert(r.id);
+    queued_.push_back(std::move(r));
+  }
+  if (telling())
+    std::fprintf(stderr, "[picanative] of %zu pipelines of earlier runs, %zu now and %zu while the game runs\n", found.size(), queued_.size(), later_.size());
+  return queued_.size();
+}
+
+bool Renderer::read_recipe(Recipe& r) const {
+  if (!r.at) return true;
+  std::ifstream in(recipes_path_, std::ios::binary);
+  in.seekg(static_cast<std::streamoff>(r.at));
+  std::string id;
+  uint32_t n = 0;
+  if (!get_string(in, id) || id != r.id || !get_string(in, r.vertex) || !get_string(in, r.fragment) ||
+      !in.read(reinterpret_cast<char*>(&n), 4) || n != 19)
+    return false;
+  r.state.resize(n);
+  if (!in.read(reinterpret_cast<char*>(r.state.data()), n * 4)) return false;
+  r.at = 0;
+  return true;
+}
+
+void Renderer::start_later() {
+  while (!later_.empty()) {
+    Recipe r = std::move(later_.front());
+    later_.pop_front();
+    if (pipelines_.count(r.id) || compiling_.count(r.id)) continue;
+    if (pipelines_.size() >= pipelines_kept(device_memory()) || !read_recipe(r)) return later_.clear();
+    compiling_.insert(r.id);
+    return start_pipeline(r, true);
+  }
+}
+
+} // namespace picanative

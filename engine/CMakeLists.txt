@@ -33,7 +33,7 @@ set_source_files_properties(src/shadergen_vertex.cpp PROPERTIES COMPILE_DEFINITI
 set(PICANATIVE_RECIPES "f936a639bcd1cdbc843ff3d9688329585128ecd8ed78972d504cd55487ba2033")
 string(SHA256 PICANATIVE_RECIPES "${PICANATIVE_RECIPES}${PICANATIVE_TRANSLATOR}")
 string(SUBSTRING "${PICANATIVE_RECIPES}" 0 16 PICANATIVE_RECIPES)
-set_source_files_properties(src/renderer.cpp PROPERTIES COMPILE_DEFINITIONS "PICANATIVE_RECIPES=\"${PICANATIVE_RECIPES}\"")
+set_source_files_properties(src/upkeep.cpp PROPERTIES COMPILE_DEFINITIONS "PICANATIVE_RECIPES=\"${PICANATIVE_RECIPES}\"")
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS src/shadergen_vertex.cpp)
 if (MSVC)
   target_compile_options(picanative PRIVATE /W4 /permissive-)
@@ -56,7 +56,7 @@ else ()
   find_package(Threads REQUIRED) # what its targets name
   find_package(Dawn CONFIG REQUIRED)
 endif ()
-add_library(picanative_gpu STATIC src/gpu.cpp src/draw.cpp src/renderer.cpp src/between.cpp)
+add_library(picanative_gpu STATIC src/gpu.cpp src/draw.cpp src/renderer.cpp src/between.cpp src/upkeep.cpp)
 target_include_directories(picanative_gpu PUBLIC include)
 target_link_libraries(picanative_gpu PUBLIC picanative dawn::webgpu_dawn)
 

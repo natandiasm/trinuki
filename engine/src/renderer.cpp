@@ -2,10 +2,6 @@
 
 #include "renderer_parts.hpp"
 
-#if defined(__unix__)
-#include <unistd.h>
-#endif
-
 #include "picanative/color.hpp"
 #include "picanative/shadergen.hpp"
 #include "picanative/texture.hpp"
@@ -329,14 +325,8 @@ Renderer::Renderer(gpu::Context& gpu, Memory& memory, bool cache_surfaces, bool 
 
 Renderer::~Renderer() { deliver(); }
 
-// decoded textures kept: a sixteenth of the machine's memory, 96 MiB at least and 384 at most
-uint64_t Renderer::texture_budget() {
-  uint64_t memory = 0;
-#if defined(__unix__)
-  memory = static_cast<uint64_t>(sysconf(_SC_PHYS_PAGES)) * static_cast<uint64_t>(sysconf(_SC_PAGESIZE));
-#endif
-  return std::clamp<uint64_t>(memory / 16, 96u << 20, 384u << 20);
-}
+// decoded textures kept: a part of the machine's memory, 48 MiB at least and 384 at most
+uint64_t Renderer::texture_budget() { return std::clamp<uint64_t>(device_memory() / 32, 48u << 20, 384u << 20); }
 
 void Renderer::command_list(uint32_t address, uint32_t size) {
   if (async_) pump_pipelines(); // those that finished compiling since, without waiting for the others
@@ -383,6 +373,7 @@ Renderer::Surface& Renderer::surface(uint32_t address, uint32_t width, uint32_t 
     td.usage |= wgpu::TextureUsage::TextureBinding; // a depth one too: read as a color texture (depth_as_color)
     slot->texture = gpu_.device.CreateTexture(&td);
   }
+  slot->used = tick_;
   return *slot;
 }
 
@@ -544,14 +535,12 @@ uint32_t Renderer::lookup_tables(const pica::State& state) {
   last_light_tables_.assign(lights_now, lights_now + 24 * 256);
   last_fog_table_.assign(state.fog_table.begin(), state.fog_table.end());
   // the same tables met before (materials take turns): their place again
-  std::vector<uint32_t> content(last_light_tables_);
-  content.insert(content.end(), last_fog_table_.begin(), last_fog_table_.end());
-  const uint64_t hash = fnv(reinterpret_cast<const uint8_t*>(content.data()), content.size() * 4);
-  if (const auto seen = luts_known_.find(hash); seen != luts_known_.end() && seen->second.first == content)
-    return last_luts_at_ = seen->second.second;
+  const uint64_t hash = fnv(reinterpret_cast<const uint8_t*>(last_fog_table_.data()), last_fog_table_.size() * 4,
+                            fnv(reinterpret_cast<const uint8_t*>(last_light_tables_.data()), last_light_tables_.size() * 4));
+  if (const auto seen = luts_known_.find(hash); seen != luts_known_.end()) return last_luts_at_ = seen->second;
   const std::vector<uint32_t>& lights = last_light_tables_;
   const std::vector<uint32_t>& fog = last_fog_table_;
-  const uint32_t at = static_cast<uint32_t>(luts_.size() / 2);
+  const uint32_t at = static_cast<uint32_t>(luts_held() / 2);
   for (uint32_t w : lights) {
     const float step = static_cast<float>(w >> 12 & 0x7FF) / 2047.0f;
     luts_.push_back(static_cast<float>(w & 0xFFF) / 4095.0f);
@@ -562,7 +551,7 @@ uint32_t Renderer::lookup_tables(const pica::State& state) {
     luts_.push_back(static_cast<float>(static_cast<int32_t>((w & 0x1FFF) << 19) >> 19) / 2048.0f);
   }
   last_luts_at_ = at;
-  luts_known_[hash] = {std::move(content), at};
+  luts_known_[hash] = at;
   return at;
 }
 
@@ -683,14 +672,14 @@ void Renderer::close_shadow(const wgpu::CommandEncoder& encoder, Surface& s) {
 // Linear fog (0x0E2 a slope, 0x0E3 an offset, 11 bits of each after the point) as a table like the usual one's: its
 // 128 pieces are of one line, which the shader clamps after interpolating
 uint32_t Renderer::linear_fog(const pica::State& state) {
-  std::vector<uint32_t> content = {state.regs[0x0E2] & 0xFFFF, state.regs[0x0E3] & 0xFFFF};
-  const uint64_t hash = fnv(reinterpret_cast<const uint8_t*>(content.data()), content.size() * 4);
-  if (const auto seen = luts_known_.find(hash); seen != luts_known_.end() && seen->second.first == content) return seen->second.second;
+  const uint32_t content[2] = {state.regs[0x0E2] & 0xFFFF, state.regs[0x0E3] & 0xFFFF};
+  const uint64_t hash = fnv(reinterpret_cast<const uint8_t*>(content), sizeof content);
+  if (const auto seen = luts_known_.find(hash); seen != luts_known_.end()) return seen->second;
   const float slope = static_cast<float>(static_cast<int16_t>(content[0])) / 2048.0f;
   const float offset = static_cast<float>(static_cast<int16_t>(content[1])) / 2048.0f;
-  const uint32_t at = static_cast<uint32_t>(luts_.size() / 2);
+  const uint32_t at = static_cast<uint32_t>(luts_held() / 2);
   for (int i = 0; i < 128; ++i) luts_.push_back(slope * static_cast<float>(i) / 128.0f + offset), luts_.push_back(slope / 128.0f);
-  luts_known_[hash] = {std::move(content), at};
+  luts_known_[hash] = at;
   return at;
 }
 
@@ -810,6 +799,7 @@ wgpu::TextureView Renderer::texture(const pica::State& state, int unit, uint32_t
       if (format != 0 && !rtt_all) break;
       ++stats_.textures_from_buffers;
       if (!s->view) s->view = s->texture.CreateView();
+      s->used = tick_;
       return s->view;
     }
     // a D24S8 depth buffer read as RGBA8 (Pokemon's effects): its words made on the GPU as memory would hold them
@@ -818,6 +808,7 @@ wgpu::TextureView Renderer::texture(const pica::State& state, int unit, uint32_t
         if (s->depth && s->depth_format == 3 && s->address == address && s->width == width && s->height == height &&
             (s->drawn || s->loaded)) {
           ++stats_.textures_from_depth;
+          s->used = tick_;
           return depth_as_color(*s);
         }
   }
@@ -944,6 +935,7 @@ wgpu::TextureView Renderer::texture(const pica::State& state, int unit, uint32_t
           ++stats_.textures_updated;
           before->second.key = key;
           before->second.bytes.assign(data, data + bytes);
+          before->second.changed = tick_;
           known_[place] = {address, bytes, slot.get()};
           return slot->view;
         }
@@ -1004,7 +996,7 @@ wgpu::TextureView Renderer::texture(const pica::State& state, int unit, uint32_t
   }
   slot->view = slot->texture.CreateView();
   known_[{address, format, width | height << 16, levels}] = {address, bytes, slot.get()};
-  if (bytes >= kPartial && levels == 1) previous_[place] = {key, std::vector<uint8_t>(data, data + bytes)};
+  if (bytes >= kPartial && levels == 1) previous_[place] = {key, std::vector<uint8_t>(data, data + bytes), tick_};
   return slot->view;
 }
 
@@ -1119,10 +1111,16 @@ struct Renderer::Described {
 };
 
 wgpu::RenderPipelineDescriptor* Renderer::describe(const Recipe& r, Described& d) {
+  settled_ = false;
   auto shared = [&](const std::string& text) {
     auto& slot = modules_[text];
-    if (!slot) slot = module(gpu_, text);
-    return slot;
+    if (!slot.module) slot.module = module(gpu_, text);
+    slot.used = ++module_uses_;
+    const wgpu::ShaderModule made = slot.module;
+    if (modules_.size() > kModules)
+      modules_.erase(std::min_element(modules_.begin(), modules_.end(),
+                                      [](const auto& a, const auto& b) { return a.second.used < b.second.used; }));
+    return made;
   };
   const auto& s = r.state;
   const uint32_t kind = s[0] >> 8;
@@ -1167,7 +1165,7 @@ wgpu::RenderPipelineDescriptor* Renderer::describe(const Recipe& r, Described& d
 
 // Nothing can stand in for it: a general one itself, or one with the procedural texture (Config::key ends with that
 // texture's 5 words, then whether it is a general one)
-static bool first_needed(const std::string& id) {
+bool first_needed(const std::string& id) {
   uint32_t end[6] = {};
   if (id.size() < sizeof end) return false;
   std::memcpy(end, id.data() + id.size() - sizeof end, sizeof end);
@@ -1185,14 +1183,7 @@ size_t Renderer::pipeline_threads(bool ahead) {
   if (asked > 0) return static_cast<size_t>(std::min(asked, 16));
   static const size_t cores = std::max(std::thread::hardware_concurrency(), 2u);
   // a driver takes hundreds of megabytes for the largest shaders: no more of them than the device has gigabytes
-  static const size_t memory = [] {
-#if defined(_SC_PHYS_PAGES)
-    const uint64_t bytes = static_cast<uint64_t>(sysconf(_SC_PHYS_PAGES)) * static_cast<uint64_t>(sysconf(_SC_PAGESIZE));
-    return std::max<size_t>(static_cast<size_t>(bytes >> 30), 2);
-#else
-    return size_t{6};
-#endif
-  }();
+  static const size_t memory = std::max<size_t>(static_cast<size_t>(device_memory() >> 30), 2);
   // during the game half of the cores to begin with, then what is measured (pace.hpp)
   return std::min({ahead ? cores - 1 : cores / 2, memory, size_t{6}});
 }
@@ -1231,6 +1222,7 @@ std::filesystem::path Renderer::making_file(const Recipe& recipe) const {
 
 // the run ends as it should: what still compiles is not to blame for it
 void Renderer::ending() {
+  write_uses();
   ended_ = true;
   std::error_code ignored;
   for (const auto& making : making_) std::filesystem::remove(making, ignored);
@@ -1262,13 +1254,13 @@ void Renderer::set_async_pipelines(bool on, bool wait) {
 }
 
 // on Dawn's threads; the draws that need it wait for it (pipeline())
-void Renderer::start_pipeline(const Recipe& recipe) {
+void Renderer::start_pipeline(const Recipe& recipe, bool quiet) {
   if (warming_.count(recipe.id)) return;
   const std::filesystem::path making = making_file(recipe);
   if (!making.empty()) {
     if (refused_.count(making.filename().string())) {
       compiling_.erase(recipe.id);
-      pipelines_[recipe.id] = nullptr;
+      pipelines_[recipe.id] = {};
       return;
     }
     if (!ended_) std::ofstream{making}, making_.insert(making);
@@ -1278,15 +1270,15 @@ void Renderer::start_pipeline(const Recipe& recipe) {
   const std::string id = recipe.id, source = recipe.vertex + recipe.fragment;
   const gpu::LowPriorityThreads low;
   const auto since = std::chrono::steady_clock::now();
-  const bool timed = !ahead_ && !first_needed(id); // the general ones are longer than the others
+  const bool timed = !ahead_ && !quiet && !first_needed(id); // the general ones are longer than the others
   const size_t beside = warming_.size() + 1;
   warming_[id] = gpu_.device.CreateRenderPipelineAsync(
       pd, wgpu::CallbackMode::WaitAnyOnly,
-      [this, id, source, making, since, timed, beside](wgpu::CreatePipelineAsyncStatus status, wgpu::RenderPipeline ready, wgpu::StringView message) {
+      [this, id, source, making, since, timed, beside, quiet](wgpu::CreatePipelineAsyncStatus status, wgpu::RenderPipeline ready, wgpu::StringView message) {
         // PN_LOG_SLOW: told as it is, this one among those compiling, for the app to show
         static const bool log = std::getenv("PN_LOG_SLOW") != nullptr;
         const double took = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - since).count();
-        if (log) std::fprintf(stderr, "[picanative] pipeline ready after %.0f ms (%zu compiling)\n", took, compiling_.size());
+        if (log && !quiet) std::fprintf(stderr, "[picanative] pipeline ready after %.0f ms (%zu compiling)\n", took, compiling_.size());
         if (timed && !ahead_) timed_pipeline((beside + warming_.size() + 1) / 2, took);
         compiling_.erase(id);
         std::error_code ignored;
@@ -1296,7 +1288,7 @@ void Renderer::start_pipeline(const Recipe& recipe) {
           ++stats_.shader_errors;
           if (errors.size() < 3) errors.push_back(std::string(std::string_view(message)) + "\n--- WGSL ---\n" + source);
         }
-        pipelines_[id] = std::move(ready);
+        pipelines_[id] = {std::move(ready), tick_};
       });
 }
 
@@ -1326,11 +1318,16 @@ void Renderer::pump_pipelines() {
       chosen = queued_.begin();
       alone_ = chosen->id, alone_since_ = now;
     }
-    const Recipe next = std::move(*chosen);
+    Recipe next = std::move(*chosen);
     queued_.erase(chosen);
+    if (!read_recipe(next)) { // the file is gone: made when a draw asks
+      compiling_.erase(next.id);
+      continue;
+    }
     start_pipeline(next);
     if (suspect && !warming_.empty()) return;
   }
+  if (!ahead_ && queued_.empty() && warming_.empty()) start_later();
 }
 
 bool Renderer::wait_pipeline(const std::string& id, uint64_t nanoseconds, const std::string* other) {
@@ -1359,55 +1356,29 @@ bool Renderer::wait_pipeline(const std::string& id, uint64_t nanoseconds, const 
   }
 }
 
-namespace {
 void put_string(std::ofstream& out, const std::string& s) {
   const uint32_t n = static_cast<uint32_t>(s.size());
   out.write(reinterpret_cast<const char*>(&n), 4);
   out.write(s.data(), n);
 }
-bool get_string(std::ifstream& in, std::string& s) {
-  uint32_t n = 0;
-  if (!in.read(reinterpret_cast<char*>(&n), 4) || n > (64u << 20)) return false;
-  s.resize(n);
-  return static_cast<bool>(in.read(s.data(), n));
-}
-} // namespace
-
-size_t Renderer::warm_pipelines(const std::string& path) {
-  // beside the official engine's, whose records are its own; from another version of this one: started over
-  recipes_path_ = path + ".own";
-  std::ifstream in(recipes_path_, std::ios::binary);
-  std::string version;
-  if (!get_string(in, version) || version != PICANATIVE_RECIPES) {
-    in.close();
-    std::ofstream out(recipes_path_, std::ios::binary | std::ios::trunc);
-    put_string(out, PICANATIVE_RECIPES);
-    return 0;
-  }
-  size_t started = 0;
-  // records: id, vertex, fragment, state count, state words; a torn last one (a run that crashed) is dropped
-  for (Recipe r; in;) {
-    uint32_t n = 0;
-    if (!get_string(in, r.id) || !get_string(in, r.vertex) || !get_string(in, r.fragment) ||
-        !in.read(reinterpret_cast<char*>(&n), 4) || n != 19)
-      break;
-    r.state.resize(n);
-    if (!in.read(reinterpret_cast<char*>(r.state.data()), n * 4)) break;
-    if (!recipes_known_.insert(r.id).second || pipelines_.count(r.id) || !compiling_.insert(r.id).second) continue;
-    queued_.push_back(r);
-    ++started;
-  }
-  return started;
-}
 
 size_t Renderer::warm_some(size_t count) {
+  static const bool only_kept = std::getenv("CTRN_WARM_ONLY") != nullptr;
   ahead_ = true;
   for (size_t made = 0; made < count && !(queued_.empty() && warming_.empty()); ++made) {
     const std::string id = queued_.empty() ? warming_.begin()->first : queued_.front().id;
     wait_pipeline(id, UINT64_MAX);
     ++stats_.pipelines_warmed;
+    if (only_kept) { // on the disk now, nothing draws with it: gone once the GPU has some work done
+      pipelines_.clear();
+      const wgpu::CommandEncoder encoder = gpu_.device.CreateCommandEncoder();
+      const wgpu::CommandBuffer nothing = encoder.Finish();
+      gpu_.queue.Submit(1, &nothing);
+      gpu_.device.Tick();
+    }
   }
   ahead_ = false;
+  if (queued_.empty() && warming_.empty()) give_back(true); // before the game starts
   return queued_.size();
 }
 
@@ -1428,7 +1399,7 @@ wgpu::RenderPipeline Renderer::pipeline_for(const draw::Config& c, const pica::S
     // the general one asked for first: it serves many draws
     const std::string own_id = id(c);
     const auto found = pipelines_.find(own_id);
-    if (found != pipelines_.end() && found->second) return found->second;
+    if (found != pipelines_.end() && found->second.pipeline) return use(own_id, found->second);
     if (found == pipelines_.end() && wait_) {
       if (const wgpu::RenderPipeline own = pipeline(c, vs, kLongestWait)) return own; // else the general one
     } else if (found == pipelines_.end()) {
@@ -1438,7 +1409,7 @@ wgpu::RenderPipeline Renderer::pipeline_for(const draw::Config& c, const pica::S
       if (const wgpu::RenderPipeline own = pipeline(c, vs, 0)) return own;
       // whichever comes first: a short halt the first time rather than an object missing
       const auto made = pipelines_.find(general_id);
-      const bool general = made != pipelines_.end() && made->second;
+      const bool general = made != pipelines_.end() && made->second.pipeline;
       // (a third of the time at most, whatever the number of draws: a new scene has a hundred, and the game would stop)
       const auto now = std::chrono::steady_clock::now();
       patience_ = std::min(50.0, patience_ + 0.33 * std::chrono::duration<double, std::milli>(now - patience_at_).count());
@@ -1448,7 +1419,7 @@ wgpu::RenderPipeline Renderer::pipeline_for(const draw::Config& c, const pica::S
         patience_at_ = std::chrono::steady_clock::now();
         patience_ -= std::chrono::duration<double, std::milli>(patience_at_ - now).count();
       }
-      if (const auto own = pipelines_.find(own_id); own != pipelines_.end() && own->second) return own->second;
+      if (const auto own = pipelines_.find(own_id); own != pipelines_.end() && own->second.pipeline) return use(own_id, own->second);
     }
   }
   draw::fill_general(c, uniforms);
@@ -1489,10 +1460,10 @@ wgpu::RenderPipeline Renderer::pipeline(const draw::Config& c, const pica::Shade
   const std::vector<uint32_t> key = c.key();
   std::string id(reinterpret_cast<const char*>(key.data()), key.size() * 4);
   auto found = pipelines_.find(id);
-  if (found != pipelines_.end()) return found->second;
+  if (found != pipelines_.end()) return use(id, found->second);
   if (given_up_.count(id)) milliseconds = 0; // waited for once, as long as it is worth
   if (compiling_.count(id)) {
-    if (wait_pipeline(id, async_ ? milliseconds * 1'000'000 : UINT64_MAX)) return pipelines_[id];
+    if (wait_pipeline(id, async_ ? milliseconds * 1'000'000 : UINT64_MAX)) return use(id, pipelines_[id]);
     if (milliseconds >= kLongestWait) given_up_.insert(id);
     ++stats_.waiting;
     return nullptr;
@@ -1581,7 +1552,7 @@ wgpu::RenderPipeline Renderer::pipeline(const draw::Config& c, const pica::Shade
   });
   if (async_ && error.empty()) {
     // one the disk cache holds is ready in a few milliseconds (about 8 measured): waiting that long spares its draws
-    if (wait_pipeline(id, milliseconds * 1'000'000)) return pipelines_[id];
+    if (wait_pipeline(id, milliseconds * 1'000'000)) return use(id, pipelines_[id]);
     if (milliseconds >= kLongestWait) given_up_.insert(id);
     ++stats_.waiting;
     return nullptr;
@@ -1591,8 +1562,7 @@ wgpu::RenderPipeline Renderer::pipeline(const draw::Config& c, const pica::Shade
     if (errors.size() < 3) errors.push_back(error + "\n--- WGSL ---\n" + source);
     result = nullptr;
   }
-  pipelines_[id] = result;
-  return result;
+  return use(id, pipelines_[id] = {result});
 }
 
 
@@ -1633,7 +1603,7 @@ void Renderer::record(const pica::State& state, bool indexed, const std::vector<
   // the lookup tables' buffer could not take one more set: the draws so far sent with it, then it starts over
   // (checked here, before this draw puts anything in the submit: Koopa Cape added more sets in one submit than
   // the buffer holds, the write overflowed and the GPU device was lost)
-  if (luts_.size() + 2 * (24 * 256 + 2 * 128 + 5 * 256) > kLutCapacity) {
+  if (luts_held() + 2 * (24 * 256 + 2 * 128 + 5 * 256) > kLutCapacity) {
     if (!pending_.empty()) flush(false);
     restart_luts();
   }
@@ -1813,10 +1783,10 @@ void Renderer::record(const pica::State& state, bool indexed, const std::vector<
     for (int t = 2; t < 6; ++t) content.insert(content.end(), tables[t].begin(), tables[t].end());
     uint64_t hash = 0x9E3779B97F4A7C15ull;
     for (uint32_t w : content) hash = (hash ^ w) * 0x100000001B3ull;
-    if (const auto seen = luts_known_.find(hash); seen != luts_known_.end() && seen->second.first == content) {
-      du.lut[2] = seen->second.second;
+    if (const auto seen = luts_known_.find(hash); seen != luts_known_.end()) {
+      du.lut[2] = seen->second;
     } else {
-      du.lut[2] = static_cast<uint32_t>(luts_.size() / 2);
+      du.lut[2] = static_cast<uint32_t>(luts_held() / 2);
       for (int t = 2; t < 4; ++t)
         for (int i = 0; i < 128; ++i) {
           luts_.push_back(static_cast<float>(tables[t][i] & 0xFFF) / 4095.0f);
@@ -1827,7 +1797,7 @@ void Renderer::record(const pica::State& state, bool indexed, const std::vector<
           luts_.push_back(static_cast<float>(tables[4][i] >> (8 * k) & 0xFF) / 255.0f);
           luts_.push_back(static_cast<float>(static_cast<int8_t>(tables[5][i] >> (8 * k))) / 255.0f * 2.0f);
         }
-      luts_known_[hash] = {std::move(content), du.lut[2]};
+      luts_known_[hash] = du.lut[2];
     }
   }
   if (config.lighting) {
@@ -2106,7 +2076,7 @@ void Renderer::submit(const std::vector<Surface*>& back) {
   ++stats_.flushes;
   auto encode_start = std::chrono::steady_clock::now();
   // the lookup tables stay on the GPU from one submit to the next: sent again only when some were added
-  const size_t added_luts = luts_.size() - std::min(luts_uploaded_, luts_.size());
+  const size_t added_luts = luts_.size();
   stats_.submit_bytes += arena_.size() + added_luts * 4 + uniforms_.size();
   stats_.arena_bytes += arena_.size(), stats_.lut_bytes += added_luts * 4;
   wgpu::Buffer arena, luts, uniforms;
@@ -2118,18 +2088,18 @@ void Renderer::submit(const std::vector<Surface*>& back) {
       bd.size = kLutCapacity * 4;
       bd.usage = wgpu::BufferUsage::Storage | wgpu::BufferUsage::CopyDst;
       luts_buffer_ = gpu_.device.CreateBuffer(&bd);
-      luts_uploaded_ = 0;
     }
     if (added_luts)
-      gpu_.queue.WriteBuffer(luts_buffer_, luts_uploaded_ * 4, luts_.data() + luts_uploaded_, added_luts * 4);
-    luts_uploaded_ = luts_.size();
+      gpu_.queue.WriteBuffer(luts_buffer_, luts_uploaded_ * 4, luts_.data(), added_luts * 4);
+    luts_uploaded_ += added_luts;
+    luts_.clear();
     luts = luts_buffer_;
     uniforms = make_buffer(gpu_, uniforms_.data(), uniforms_.size(), wgpu::BufferUsage::Uniform);
   }
   const auto draws_start = std::chrono::steady_clock::now();
   const wgpu::CommandEncoder encoder = gpu_.device.CreateCommandEncoder();
 
-  encode_draws(encoder, pending_, {arena, luts, uniforms, arena_.size(), luts_.size() * 4});
+  encode_draws(encoder, pending_, {arena, luts, uniforms, arena_.size(), luts_held() * 4});
   stats_.submit_draws += std::chrono::duration<double>(std::chrono::steady_clock::now() - draws_start).count();
 
   // what was drawn goes back to memory
@@ -2187,12 +2157,13 @@ void Renderer::submit(const std::vector<Surface*>& back) {
     if (rb.surface->pending && on_pending) rb.surface->pending = false, on_pending(rb.surface->address, rb.surface->bytes(), false);
   }
 
-  if (between_ && !pending_.empty()) keep_draws({arena, luts, uniforms, arena_.size(), luts_.size() * 4});
+  if (between_ && !pending_.empty()) keep_draws({arena, luts, uniforms, arena_.size(), luts_held() * 4});
   pending_.clear();
+  arena_most_ = std::max(arena_most_, arena_.size());
   arena_.clear();
   // the tables are kept (and their place, last_luts_at_) unless they grew large
   // full: start over (the tables are added again as draws need them)
-  if (luts_.size() + 2 * (24 * 256 + 2 * 128 + 5 * 256) > kLutCapacity)
+  if (luts_held() + 2 * (24 * 256 + 2 * 128 + 5 * 256) > kLutCapacity)
     restart_luts();
   uniforms_.clear();
   last_vs_offset_ = last_draw_offset_ = UINT32_MAX;
@@ -2331,6 +2302,7 @@ void Renderer::memory_fill(uint32_t start, uint32_t end, uint32_t value, uint32_
       pending_.push_back(clear);
       if (!s->drawn) remember(*s);
       s->loaded = s->drawn = true;
+      s->used = tick_;
       ++s->version;
       forget_textures(start, end - start);
       return;
@@ -2367,7 +2339,7 @@ void Renderer::forget_old_textures() {
 
 void Renderer::display_transfer(uint32_t input, uint32_t output, uint32_t input_dimensions,
                                 uint32_t output_dimensions, uint32_t flags) {
-  if (++tick_ % 64 == 0) forget_old_textures();
+  upkeep();
   uint32_t input_bytes, output_bytes;
   transfer_ranges(input_dimensions, output_dimensions, flags, input_bytes, output_bytes);
   // tiled to tiled (a picture made smaller for an effect, then read as a texture): done on the GPU into a color
@@ -2482,6 +2454,7 @@ bool Renderer::gpu_tiled_transfer(uint32_t input, uint32_t output, uint32_t inpu
   if (!in) return false;
   Surface& out = surface(output, copy_width, copy_height, false, static_cast<uint32_t>(output_format));
   if (&out == in) return false;
+  in->used = tick_;
   if (!tiled_pipeline_) {
     static const char* source = R"(
 @group(0) @binding(0) var src: texture_2d<f32>;
@@ -2633,6 +2606,7 @@ bool Renderer::gpu_transfer(uint32_t input, uint32_t output, uint32_t input_dime
     return false;
   }
   Surface& s = *found;
+  s.used = tick_;
 
   const ColorFormat format = transfer_format(flags >> 12);
   const uint32_t bpp = bytes_per_pixel(format), bytes = copy_width * copy_height * bpp;
