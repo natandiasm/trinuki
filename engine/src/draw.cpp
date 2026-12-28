@@ -428,6 +428,148 @@ std::string proctex_function(const Config& c) {
 
 } // namespace
 
+namespace {
+
+// how many of its three inputs a combiner reads
+constexpr uint32_t kCopy = 1 + 3; // Config::logic_mode of the operation that writes the color as it is
+
+int inputs_read(uint32_t op) { return op == 0 ? 1 : (op == 4 || op == 8 || op == 9) ? 3 : 2; }
+
+// Games leave in the registers what no pixel depends on: the inputs a combiner does not read, stages that only hand on
+// the one before, texture units nothing reads, the settings of tables and lights that are off. Draws that differ by
+// these only have the same shaders once they are cleared, and each pipeline less is one a phone's driver does not
+// compile. Nothing here may change a picture.
+void forget_unread(Config& c) {
+  uint32_t reads = 0;        // texture units, a bit each (3: the procedural one)
+  uint32_t buffer_reads = 0; // stages that read the combiners' buffer, a bit each
+  for (int stage = 0; stage < 6; ++stage) {
+    uint32_t &source = c.tev[stage][0], &operand = c.tev[stage][1], &combiner = c.tev[stage][2], &scale = c.tev_scale[stage];
+    if (passthrough(c, stage)) {
+      source = 0x000F000F, operand = 0, combiner = 0, scale = 0;
+      continue;
+    }
+    // the operations past the last one hand on their first input
+    uint32_t color_op = combiner & 0xF, alpha_op = combiner >> 16 & 0xF;
+    if (color_op > 9) color_op = 0;
+    if (alpha_op > 9 || alpha_op == 6 || alpha_op == 7 || color_op == 7) alpha_op = 0;
+    uint32_t s = 0, o = 0;
+    const auto read = [&](int shift) {
+      uint32_t from = source >> shift & 0xF;
+      if (from >= 0x7 && from != 0xD && from != 0xE) from = 0xF; // the stage before
+      if (from == 1 && !c.lighting) from = 0;                    // without lights, the vertex color
+      if (from >= 3 && from <= 6) reads |= 1u << (from - 3);
+      if (from == 0xD) buffer_reads |= 1u << stage;
+      return from << shift;
+    };
+    for (int i = 0; i < 3; ++i) {
+      if (i < inputs_read(color_op)) {
+        const uint32_t way = operand >> (i * 4) & 0xF;
+        s |= read(i * 4);
+        o |= (way <= 5 || way == 8 || way == 9 || way == 0xC || way == 0xD ? way : 0) << (i * 4);
+      } else {
+        s |= 0xFu << (i * 4);
+      }
+      if (i < inputs_read(alpha_op) && color_op != 7) {
+        s |= read(16 + i * 4);
+        o |= (operand >> (12 + i * 4) & 7) << (12 + i * 4);
+      } else {
+        s |= 0xFu << (16 + i * 4);
+      }
+    }
+    // sums and products: their first two inputs in one order
+    const auto in_order = [&](uint32_t op, int from, int way, uint32_t bits) {
+      if (op == 0 || op == 4 || op == 5) return;
+      const uint32_t s0 = s >> from & 0xF, s1 = s >> (from + 4) & 0xF, o0 = o >> way & bits, o1 = o >> (way + 4) & bits;
+      if (s0 < s1 || (s0 == s1 && o0 <= o1)) return;
+      s = (s & ~(0xFFu << from)) | s1 << from | s0 << (from + 4);
+      o = (o & ~((bits | bits << 4) << way)) | o1 << way | o0 << (way + 4);
+    };
+    in_order(color_op, 0, 0, 0xF);
+    in_order(alpha_op, 16, 12, 7);
+    source = s, operand = o, combiner = color_op | alpha_op << 16;
+    if ((scale & 3) == 3) scale &= ~3u;
+    if ((scale >> 16 & 3) == 3) scale &= ~(3u << 16);
+    if (passthrough(c, stage)) source = 0x000F000F; // an operation past the last one, on the stage before
+  }
+  // what stage n puts in the buffer is there from stage n + 2 on
+  uint32_t updates = 0;
+  for (int stage = 0; stage < 4; ++stage)
+    if (buffer_reads >> (stage + 2)) updates |= c.buffer_update & (0x1100u << stage);
+  c.buffer_update = updates;
+
+  if (c.lighting) {
+    const uint32_t config = c.light_config0 >> 4 & 0xF;
+    const uint32_t bump = c.light_config0 >> 28 & 3;
+    uint32_t used = 0xF << 4 | 3u << 2 | 1u << 27; // the configuration, fresnel's two, clamped highlights
+    if (bump == 1 || bump == 2) {
+      const uint32_t unit = c.light_config0 >> 22 & 3;
+      reads |= 1u << unit;
+      used |= 3u << 28 | 3u << 22 | (bump == 1 ? 1u << 30 : 0u);
+    }
+    const bool shadow = c.light_config0 & 1;
+    if (shadow) {
+      const uint32_t unit = c.light_config0 >> 24 & 3;
+      reads |= 1u << unit;
+      used |= 1u | 3u << 24 | 0xFu << 16;
+    }
+    // the tables: 0 and 1 distributions, 2 spotlights, 3 fresnel, 4 to 6 reflections (blue, green, red)
+    static const int tables[7] = {kDistribution0, kDistribution1, kSpotlight, kFresnel, kReflectBlue, kReflectGreen, kReflectRed};
+    static const int disabled[7] = {16, 17, -1, 19, 22, 21, 20};
+    bool spots = false;
+    for (uint32_t slot = 0; slot < c.light_count; ++slot) spots |= (c.light_flags[slot] >> 5 & 1) != 0;
+    uint32_t off = 0, absolute = 0, input = 0, scale = 0;
+    for (int t = 0; t < 7; ++t) {
+      const bool on = t == 2 ? spots : (c.light_config1 >> disabled[t] & 1) == 0 && supported(config, tables[t]);
+      if (on) absolute |= 2u << (t * 4), input |= 7u << (t * 4), scale |= 7u << (t * 4);
+      else if (t != 2) off |= 1u << disabled[t];
+    }
+    // where fresnel goes also says whose alpha the shadow darkens
+    if ((off >> 19 & 1) && !(shadow && (c.light_config0 >> 19 & 1))) used &= ~(3u << 2);
+    c.light_config0 &= used;
+    c.light_config1 = off; // the rest of it is in light_flags
+    c.lut_absolute &= absolute, c.lut_input &= input, c.lut_scale &= scale;
+    uint32_t slots = 0; // a light's number chooses its spot and distance tables, no more
+    for (uint32_t slot = 0; slot < c.light_count; ++slot) {
+      uint32_t& flags = c.light_flags[slot];
+      if (!shadow) flags &= ~(1u << 6);
+      if (flags & (3u << 4)) slots |= c.light_slots & 7u << (slot * 4);
+    }
+    c.light_tables = slots;
+  }
+
+  c.textures &= reads;
+  if (!(reads & 8)) c.proctex = c.proctex_coord = c.proctex_mode = c.proctex_lut = c.proctex_offset = 0;
+  if (!(c.textures & 1)) c.texture0_projected = false;
+  if (!(c.textures & 4)) c.texture2_coord1 = false;
+  if (c.alpha_test == 2) c.alpha_test = 0; // always passes
+
+  // the operations on bits that no blending stands for are a plain copy, as is blending with the source alone
+  if (c.logic_mode == 0) {
+    const uint32_t color = c.blend & 7, alpha = c.blend >> 8 & 7;
+    c.blend &= 0xFFFF0707;
+    if (color == 0 && alpha == 0 && c.blend >> 16 == 0x0101) c.logic_mode = kCopy;
+  } else if (c.logic_mode != 1 && c.logic_mode != 5 && c.logic_mode != 7) {
+    c.logic_mode = kCopy;
+  }
+  if (c.color_mask == 0 && c.logic_mode != 7) c.logic_mode = kCopy;
+  if (c.logic_mode != 0) c.blend = 0;
+}
+
+} // namespace
+
+void Config::forget_inputs(uint32_t read) {
+  std::vector<Field> kept;
+  size_t at = 0;
+  for (uint32_t l = 0; l < loader_count; ++l) {
+    const uint32_t n = loader_fields[l];
+    loader_fields[l] = 0;
+    for (uint32_t i = 0; i < n; ++i, ++at)
+      if (read >> (fields[at].input & 0xF) & 1) kept.push_back(fields[at]), ++loader_fields[l];
+  }
+  fields = std::move(kept);
+  while (loader_count > 0 && loader_fields[loader_count - 1] == 0) --loader_count;
+}
+
 std::vector<uint32_t> Config::key() const {
   std::vector<uint32_t> k = {static_cast<uint32_t>(program), static_cast<uint32_t>(program >> 32), entry, output_mask,
                              output_total};
@@ -437,7 +579,7 @@ std::vector<uint32_t> Config::key() const {
   for (const Field& field : fields) k.insert(k.end(), {field.offset, field.type, field.count, field.input});
   k.insert(k.end(), {aligned, plain_depth, upside_down, textures, texture0_projected, texture2_coord1, anisotropy});
   for (int s = 0; s < 6; ++s) k.insert(k.end(), {tev[s][0], tev[s][1], tev[s][2], tev_scale[s]});
-  k.insert(k.end(), {buffer_update, alpha_test, fog, fog_flip, lighting, light_count, light_slots, light_config0,
+  k.insert(k.end(), {buffer_update, alpha_test, fog, fog_flip, lighting, light_count, light_tables, light_config0,
                      light_config1});
   k.insert(k.end(), light_flags, light_flags + 8);
   k.insert(k.end(), {lut_absolute, lut_input, lut_scale, logic_mode, blend, color_mask, depth_test, depth_write,
@@ -521,6 +663,7 @@ Config configure(const pica::State& state, const vertex::Layout& layout) {
     }
   }
   c.cull = r[0x040] & 3;
+  forget_unread(c);
   return c;
 }
 

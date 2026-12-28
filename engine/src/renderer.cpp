@@ -964,12 +964,31 @@ wgpu::RenderPipelineDescriptor* Renderer::describe(const Recipe& r, Described& d
 }
 
 // Nothing can stand in for it: a general one itself, or one with the procedural texture (Config::key ends with that
-// texture's 5 words, then whether it is a general one)
-bool Renderer::alone(const Recipe& recipe) {
+// texture's 5 words, then whether it is a general one). Once the driver has compiled that fragment stage, which the
+// general pipelines nearly all share, the others with it are no longer a risk to take one at a time
+bool Renderer::alone(const Recipe& recipe) const {
   uint32_t end[6] = {};
   if (recipe.id.size() < sizeof end) return false;
   std::memcpy(end, recipe.id.data() + recipe.id.size() - sizeof end, sizeof end);
-  return end[0] || end[5];
+  if (!end[0] && !end[5]) return false;
+  return !compiled_.count(fnv(reinterpret_cast<const uint8_t*>(recipe.fragment.data()), recipe.fragment.size()));
+}
+
+size_t Renderer::pipeline_threads(bool ahead) {
+  // PN_DAWN_THREADS=n: that many, as in the official engine
+  static const int asked = [] { const char* n = std::getenv("PN_DAWN_THREADS"); return n ? std::atoi(n) : 0; }();
+  if (asked > 0) return static_cast<size_t>(std::min(asked, 16));
+  static const size_t cores = std::max(std::thread::hardware_concurrency(), 2u);
+  // a driver takes hundreds of megabytes for the largest shaders: no more of them than the device has gigabytes
+  static const size_t memory = [] {
+#if defined(_SC_PHYS_PAGES)
+    const uint64_t bytes = static_cast<uint64_t>(sysconf(_SC_PHYS_PAGES)) * static_cast<uint64_t>(sysconf(_SC_PAGESIZE));
+    return std::max<size_t>(static_cast<size_t>(bytes >> 30), 2);
+#else
+    return size_t{6};
+#endif
+  }();
+  return std::min({ahead ? cores - 1 : cores / 2, memory, size_t{6}});
 }
 
 // A driver may crash on a shader it cannot compile (Adreno ones on some lighting), or take all the memory. Each
@@ -1020,9 +1039,10 @@ void Renderer::start_pipeline(const Recipe& recipe) {
   const std::string id = recipe.id, source = recipe.vertex + recipe.fragment;
   const gpu::LowPriorityThreads low;
   const auto since = std::chrono::steady_clock::now();
+  const uint64_t fragment = fnv(reinterpret_cast<const uint8_t*>(recipe.fragment.data()), recipe.fragment.size());
   warming_[id] = gpu_.device.CreateRenderPipelineAsync(
       pd, wgpu::CallbackMode::WaitAnyOnly,
-      [this, id, source, making, since](wgpu::CreatePipelineAsyncStatus status, wgpu::RenderPipeline ready, wgpu::StringView message) {
+      [this, id, source, making, since, fragment](wgpu::CreatePipelineAsyncStatus status, wgpu::RenderPipeline ready, wgpu::StringView message) {
         // PN_LOG_SLOW: told as it is, this one among those compiling, for the app to show
         static const bool log = std::getenv("PN_LOG_SLOW") != nullptr;
         if (log)
@@ -1034,6 +1054,8 @@ void Renderer::start_pipeline(const Recipe& recipe) {
         if (status != wgpu::CreatePipelineAsyncStatus::Success) {
           ++stats_.shader_errors;
           if (errors.size() < 3) errors.push_back(std::string(std::string_view(message)) + "\n--- WGSL ---\n" + source);
+        } else {
+          compiled_.insert(fragment);
         }
         pipelines_[id] = std::move(ready);
       });
@@ -1046,7 +1068,7 @@ void Renderer::pump_pipelines() {
   // one that nothing can stand in for compiles with no other beside it, so that a crash is laid to the right one; a
   // slow one holds the others back for a time only
   const auto now = std::chrono::steady_clock::now();
-  while (!queued_.empty() && warming_.size() < kPipelineThreads) {
+  while (!queued_.empty() && warming_.size() < pipeline_threads(ahead_)) {
     if (async_ && !warming_.empty()) {
       if (warming_.count(alone_) && now - alone_since_ < std::chrono::seconds(5)) break;
       if (alone(queued_.front())) break;
@@ -1126,11 +1148,13 @@ size_t Renderer::warm_pipelines(const std::string& path) {
 }
 
 size_t Renderer::warm_some(size_t count) {
+  ahead_ = true;
   for (size_t made = 0; made < count && !(queued_.empty() && warming_.empty()); ++made) {
     const std::string id = queued_.empty() ? warming_.begin()->first : queued_.front().id;
     wait_pipeline(id, UINT64_MAX);
     ++stats_.pipelines_warmed;
   }
+  ahead_ = false;
   return queued_.size();
 }
 
@@ -1176,6 +1200,29 @@ wgpu::RenderPipeline Renderer::pipeline_for(const draw::Config& c, const pica::S
   return made != pipelines_.end() ? pipeline(c, vs, 0) : nullptr;
 }
 
+const std::string& Renderer::translated(uint64_t program, const pica::ShaderUnit& unit) {
+  const auto known = translations_.find(program);
+  if (known != translations_.end()) return known->second;
+  Timed translating{stats_.translating};
+  ++stats_.programs_translated;
+  if (stats_.programs_ahead)
+    std::fprintf(stderr, "[picanative] vertex program %016llx (entry %u) not translated ahead: translating it\n",
+                 static_cast<unsigned long long>(program), unit.entry_point);
+  return translations_.emplace(program, shadergen::vertex_function(unit, "vsu")).first->second;
+}
+
+uint32_t Renderer::inputs_of(uint64_t program, const pica::ShaderUnit& unit) {
+  const auto [at, added] = inputs_.try_emplace(program, 0);
+  if (!added) return at->second;
+  const std::string& text = translated(program, unit);
+  for (size_t i = text.find("v["); i != std::string::npos; i = text.find("v[", i + 2)) {
+    char* end = nullptr;
+    const unsigned long n = std::strtoul(text.c_str() + i + 2, &end, 10);
+    if (end != text.c_str() + i + 2 && *end == ']' && n < 16) at->second |= 1u << n;
+  }
+  return at->second;
+}
+
 // milliseconds: how long to wait for one that is compiling
 wgpu::RenderPipeline Renderer::pipeline(const draw::Config& c, const pica::ShaderUnit& vs, uint64_t milliseconds) {
   const std::vector<uint32_t> key = c.key();
@@ -1191,7 +1238,7 @@ wgpu::RenderPipeline Renderer::pipeline(const draw::Config& c, const pica::Shade
   }
   ++stats_.pipelines;
   Timed timed{stats_.pipelines_time};
-  auto program = translations_.find(c.program);
+  const auto program = translations_.find(c.program);
   // PN_CHECK_SHADERS=1: each program translated ahead against its translation now, and against the
   // translation of the whole unit (what the engine translated before it kept only what is reachable)
   static const bool check = std::getenv("PN_CHECK_SHADERS") != nullptr;
@@ -1204,15 +1251,7 @@ wgpu::RenderPipeline Renderer::pipeline(const draw::Config& c, const pica::Shade
       for (const auto& [name, text] : {std::pair{"ahead", program->second}, std::pair{"whole", whole}})
         std::ofstream(std::to_string(c.program) + "-" + name + ".wgsl") << text;
   }
-  if (program == translations_.end()) {
-    Timed translating{stats_.translating};
-    ++stats_.programs_translated;
-    if (stats_.programs_ahead)
-      std::fprintf(stderr, "[picanative] vertex program %016llx (entry %u) not translated ahead: translating it\n",
-                   static_cast<unsigned long long>(c.program), vs.entry_point);
-    program = translations_.emplace(c.program, shadergen::vertex_function(vs, "vsu")).first;
-  }
-  const std::string vertex_source = draw::vertex_wgsl(c, program->second), fragment_source = draw::fragment_wgsl(c);
+  const std::string vertex_source = draw::vertex_wgsl(c, translated(c.program, vs)), fragment_source = draw::fragment_wgsl(c);
   const std::string source = vertex_source + fragment_source; // for error reports
   wgpu::RenderPipeline result;
   Recipe recipe{id, vertex_source, fragment_source, std::vector<uint32_t>(19, 0)};
@@ -1325,6 +1364,7 @@ void Renderer::record(const pica::State& state, bool indexed, const std::vector<
     layout = vertex::decode(state);
   }
   draw::Config config = draw::configure(state, layout);
+  config.forget_inputs(inputs_of(config.program, state.vs));
   const uint32_t count = immediate ? static_cast<uint32_t>(immediate->size()) : r[0x228];
   uint32_t corners = 0;
   if (config.topology == 1 || config.topology == 2) corners = count >= 3 ? (count - 2) * 3 : 0;
@@ -1384,7 +1424,7 @@ void Renderer::record(const pica::State& state, bool indexed, const std::vector<
     const uint32_t span = (high - low) * loader.stride + loader.size;
     const uint32_t at = arena_copy(first, span);
     du.loaders[l][0] = at;
-    if (at % 4 == 0 && loader.stride % 4 == 0) config.aligned |= 1u << l;
+    if (at % 4 == 0 && loader.stride % 4 == 0 && l < 12 && config.loader_fields[l]) config.aligned |= 1u << l;
     du.loaders[l][1] = loader.stride;
     du.loaders[l][2] = loader.size;
   }

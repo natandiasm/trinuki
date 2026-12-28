@@ -46,6 +46,7 @@ struct Config {
   uint32_t proctex = 0, proctex_coord = 0, proctex_mode = 0, proctex_lut = 0, proctex_offset = 0;
   bool lighting = false;
   uint32_t light_count = 0, light_slots = 0, light_config0 = 0, light_config1 = 0;
+  uint32_t light_tables = 0;               // light_slots, of the lights whose number the shader uses
   uint32_t light_flags[8] = {};            // directional, two-sided, geometric 0/1 per light slot
   uint32_t lut_absolute = 0, lut_input = 0, lut_scale = 0;
   uint32_t logic_mode = 0;                 // 0: blend, else 1 + logic op
@@ -64,6 +65,7 @@ struct Config {
   bool can_be_general() const { return proctex == 0; }
   Config as_general() const; // the draws the same general pipeline can do have the same one
   std::vector<uint32_t> key() const;
+  void forget_inputs(uint32_t read); // the arrays of the inputs the program does not read (a bit for each it does)
 };
 
 // Reads the configuration of a draw from the state. `layout` is the vertex

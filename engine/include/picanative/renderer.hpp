@@ -135,7 +135,7 @@ public:
   // (from its disk cache: milliseconds each), and the new ones added to the file: a pipeline is never made in the
   // middle of the game twice. Returns how many there are; warm_some makes them.
   size_t warm_pipelines(const std::string& path);
-  // up to count of them made now, a few at a time (kPipelineThreads); returns how many are left
+  // up to count of them made now, a few at a time (pipeline_threads); returns how many are left
   size_t warm_some(size_t count);
 
   // the first WGSL compile errors, for diagnosis
@@ -217,13 +217,16 @@ private:
   struct Described;
   wgpu::RenderPipelineDescriptor* describe(const Recipe& recipe, Described& out);
   void start_pipeline(const Recipe& recipe);
-  // Dawn makes one thread for each pipeline compiling and keeps it: at most this many at once, the others queued
-  static inline const size_t kPipelineThreads = std::clamp(std::thread::hardware_concurrency() / 2, 2u, 4u) - 1; // 1 to 3
+  // Dawn makes one thread for each pipeline compiling and keeps it: at most this many at once, the others queued.
+  // ahead: before the game starts, when nothing else needs the processor
+  static size_t pipeline_threads(bool ahead);
+  bool ahead_ = false;
   std::deque<Recipe> queued_; // the next one first
   bool wait_pipeline(const std::string& id, uint64_t nanoseconds, const std::string* other = nullptr); // whether it (or the other) is there
   std::filesystem::path making_file(const Recipe& recipe) const;
   std::set<std::string> refused_;
-  static bool alone(const Recipe& recipe);
+  bool alone(const Recipe& recipe) const;
+  std::set<uint64_t> compiled_; // the fragment stages this driver has compiled, by the hash of their text
   std::set<std::filesystem::path> making_; // the files of those compiling now
   std::string alone_;                       // the last that compiled with no other beside it, and since when
   std::chrono::steady_clock::time_point alone_since_{};
@@ -270,6 +273,9 @@ private:
   using Reads = std::array<uint8_t, 96>;
   std::unordered_map<uint64_t, Reads> reads_; // by program
   const Reads& reads_of(uint64_t program, const pica::ShaderUnit& unit);
+  std::unordered_map<uint64_t, uint32_t> inputs_; // by program
+  uint32_t inputs_of(uint64_t program, const pica::ShaderUnit& unit); // a bit for each of the 16 it reads
+  const std::string& translated(uint64_t program, const pica::ShaderUnit& unit);
   std::unordered_map<uint32_t, wgpu::Sampler> samplers_;
   std::unordered_map<std::string, wgpu::RenderPipeline> pipelines_;
   std::unordered_map<std::string, wgpu::ShaderModule> modules_;
