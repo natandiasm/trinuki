@@ -8,7 +8,25 @@
  #endif
  
  namespace {
-@@ -704,6 +705,31 @@
+@@ -599,7 +600,16 @@
+ #else
+     const bool warm = !std::getenv("CTRN_WARM_ONLY"); // that one makes them below, telling how many are left
+ #endif
+-    if (warm && !std::getenv("CTRN_FIXED_STEP")) pn_warm_some(engine, UINT32_MAX);
++    if (warm && !std::getenv("CTRN_FIXED_STEP") && !std::getenv("CTRN_WAIT_SHADERS")) pn_warm_some(engine, UINT32_MAX);
++    // CTRN_WAIT_SHADERS: the engine makes them one after the other then, minutes for some games on a phone, nothing on the
++    // screen. A part at a time, told to the app, for 15 s at most: the others are made as the game draws with them
++    if (warm && std::getenv("CTRN_WAIT_SHADERS")) {
++      const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(15);
++      for (uint32_t left = pn_warm_some(engine, 200000); left > 0 && std::chrono::steady_clock::now() < until; left = pn_warm_some(engine, 200000)) {
++        std::fprintf(stderr, "[host] earlier pipelines left %u\n", left);
++        std::this_thread::sleep_for(std::chrono::milliseconds(1));
++      }
++    }
+   }
+   // CTRN_WARM_ONLY=1 (tools/ctrn.py, once the game is built): the pipelines made, kept in the GPU's disk cache, and
+   // nothing run. The game's first launch then finds them there instead of compiling them (minutes for the games of
+@@ -704,6 +714,31 @@
                                   : name == "top"  ? PN_LAYOUT_TOP_ONLY : name == "auto" ? PN_LAYOUT_AUTO : PN_LAYOUT_STACKED);
    }
    apply_look(settings_look);
@@ -40,7 +58,7 @@
  
    host::Kernel kernel(memory, module);
  #if defined(_WIN32)
-@@ -1667,6 +1693,22 @@
+@@ -1667,6 +1702,22 @@
        default: break;
        }
      }
@@ -63,7 +81,7 @@
      // F1: the settings over the game, the game paused (its threads wait for the kernel's lock, the sound too)
      if (window && host::overlay_asked(input.buttons)) {
        stop_presenter();
-@@ -2003,7 +2045,7 @@
+@@ -2003,7 +2054,7 @@
          const int before = governor.fps();
          // a window over two seconds long: the app was in the background, or a menu was open
          const int fps = seconds < 2.0 ? governor.window(steps_hz, shown_hz, display_hz) : before;
