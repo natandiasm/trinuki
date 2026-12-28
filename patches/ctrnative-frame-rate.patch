@@ -1,0 +1,270 @@
+--- a/src/host/main.cpp
++++ b/src/host/main.cpp
+@@ -7,6 +7,7 @@
+ #include "dsp.hpp"
+ #include "csnd.hpp"
+ #include "engine_interp.hpp"
++#include "fps_governor.hpp"
+ #include "gfx_native.hpp"
+ #include "gsp.hpp"
+ #include "kernel.hpp"
+@@ -611,6 +612,7 @@
+     };
+     if (const char* fps_env = std::getenv("CTRN_FPS")) {
+       if (std::strcmp(fps_env, "original") == 0 || std::strcmp(fps_env, "Original") == 0) settings_look.target_fps = 0;
++      else if (std::strcmp(fps_env, "auto") == 0) settings_look.target_fps = 144; // as high as the display and the device go
+       else settings_look.target_fps = snap_fps(std::atof(fps_env));
+     } else if (const char* ehz = std::getenv("CTRN_ENGINE_HZ")) {
+       settings_look.target_fps = snap_fps(std::atof(ehz));
+@@ -749,6 +751,11 @@
+   //   decoupled sub-frames directly from the game engine.
+   // - All other 3DS games seamlessly use picanative's universal GPU frame interpolation via the presenter thread.
+   std::atomic<double> active_present_hz{0.0};
++  // the player's rate is a limit: the highest rate under it that holds is the one used (fps_governor.hpp).
++  // CTRN_FPS_HOLD=0: that rate itself, held or not
++  const bool governed = window && !fixed_step && (!std::getenv("CTRN_FPS_HOLD") || std::atoi(std::getenv("CTRN_FPS_HOLD")) != 0);
++  host::FpsGovernor governor(settings_look.target_fps);
++  std::atomic<uint64_t> pictures_given{0}; // to the display, by whichever thread shows them
+   host::StateUi state_ui(window); // what a save state shows over the game
+   std::mutex shown_mutex;
+   std::array<pn_screen, 2> shown_now{};
+@@ -844,6 +851,7 @@
+         }
+         uint64_t tag = 0;
+         const int rem = pn_window_present_queued_tagged(window, &tag);
++        if (rem >= 0) pictures_given.fetch_add(1, std::memory_order_relaxed);
+         std::optional<QueueNote> note; // the shown image's (the older ones' were given up with them)
+         {
+           std::lock_guard<std::mutex> lk(age_mu);
+@@ -1045,9 +1053,27 @@
+           picture_at = shown_at;
+         }
+         // The renderer can wait on the GPU. Publishing a newer picture only needs the snapshot lock.
++        // Android: the clock held on the display's own refreshes, each picture as many of them as the others and handed
++        // over at one place in them, as an exact game's are (ensure_engine_pacer says why there); by the host's clock
++        // alone the rate asked for and the display's drift past each other, a picture shown a refresh too long each
++        // time they do. CTRN_PRESENT_PULL=0: not
++        static const bool pulled = !std::getenv("CTRN_PRESENT_PULL") || std::atoi(std::getenv("CTRN_PRESENT_PULL")) != 0;
++        static const int64_t offset = (std::getenv("CTRN_PRESENT_OFFSET_US") ? std::atoll(std::getenv("CTRN_PRESENT_OFFSET_US")) : 5500) * 1000;
++        if (int64_t d_at = 0, d_lasts = 0; pulled && pn_display_refresh(&d_at, &d_lasts)) {
++          const double refreshes = 1e9 / static_cast<double>(d_lasts) / hz;
++          if (const auto whole = std::llround(refreshes); whole >= 1 && std::fabs(refreshes - static_cast<double>(whole)) < 0.03 * static_cast<double>(whole)) {
++            const int64_t due = std::chrono::duration_cast<std::chrono::nanoseconds>(at.time_since_epoch()).count();
++            int64_t off = (due - (d_at + offset)) % d_lasts;
++            if (off < 0) off += d_lasts;
++            if (off > d_lasts / 2) off -= d_lasts;
++            step = std::chrono::duration_cast<std::chrono::steady_clock::duration>(
++                std::chrono::nanoseconds(whole * d_lasts - std::clamp<int64_t>(off, -100000, 100000)));
++          }
++        }
+         pn_window_picture_time(window, picture_at);
+         pn_window_present_time(window, std::chrono::duration<double>(at.time_since_epoch()).count());
+         pn_window_present(window, screens.data());
++        pictures_given.fetch_add(1, std::memory_order_relaxed);
+         // A late render drops expired presentation slots instead of replaying them in a burst.
+         if (const auto now = std::chrono::steady_clock::now(); now - at >= step) at = now;
+       }
+@@ -1071,11 +1097,19 @@
+     if (window) pn_window_set_interp_fps(window, fps);
+     const double hz = (window && !fixed_step && fps > 0) ? pn_window_present_hz(window) : 0.0;
+     active_present_hz.store(hz, std::memory_order_relaxed);
+-    if (hz <= 0.0) stop_presenter();
++    if (hz <= 0.0) {
++      const bool shown_apart = presenter.joinable();
++      stop_presenter();
++      if (window && shown_apart) pn_window_set_vsync(window, 0); // the main loop shows the pictures again, at its own pace
++    }
+     else if (allow_gpu_fallback && !presenter.joinable()) start_presenter();
+   };
+-  on_fps_change = [&](int fps) { sync_fps_mode(fps, true); };
+-  sync_fps_mode(settings_look.target_fps, false);
++  on_fps_change = [&](int fps) {
++    if (!governed) return sync_fps_mode(fps, true);
++    if (fps != governor.limit()) governor.set_limit(fps); // (another setting changed: the rate found stays)
++    sync_fps_mode(governor.fps(), true);
++  };
++  sync_fps_mode(governed ? governor.fps() : settings_look.target_fps, false);
+   kernel.set_virtual_time(guest_deadlines);
+   kernel.start();
+ 
+@@ -1904,7 +1938,33 @@
+       settings_look.target_fps = std::atoi(std::strchr(at, ':') + 1), on_fps_change(settings_look.target_fps);
+     if (!synced_engine_override && engine_interp.used_by_game()) {
+       synced_engine_override = true;
+-      sync_fps_mode(settings_look.target_fps, false);
++      sync_fps_mode(governed ? governor.fps() : settings_look.target_fps, false);
++    }
++    // each second: did the game keep its speed, did the pictures come?
++    if (governed) {
++      static auto since = std::chrono::steady_clock::now();
++      static uint64_t given_at = 0, steps_at = 0, made = 0;
++      made += new_picture;
++      const auto now = std::chrono::steady_clock::now();
++      if (const double seconds = std::chrono::duration<double>(now - since).count(); seconds >= 1.0) {
++        const bool exact = engine_interp.used_by_game() && engine_interp.enabled(); // it counts its steps itself
++        const uint64_t given = pictures_given.load(std::memory_order_relaxed), steps = engine_interp.steps();
++        const double steps_hz = static_cast<double>(exact ? steps - steps_at : made) / seconds;
++        const double shown_hz = static_cast<double>(given - given_at) / seconds;
++        double display_hz = pn_display_refresh_hz();
++        if (display_hz <= 0.0) display_hz = pn_window_display_hz(window);
++        const int before = governor.fps();
++        // a window over two seconds long: the app was in the background, or a menu was open
++        const int fps = seconds < 2.0 ? governor.window(steps_hz, shown_hz, display_hz) : before;
++        static const bool rates = std::getenv("CTRN_RATE_FRAMES") && *std::getenv("CTRN_RATE_FRAMES");
++        if (rates || fps != before) {
++          std::printf("[fps] shown %.1f/s, the game %.1f/s, asked %d, limit %d, display %.1f%s\n", shown_hz, steps_hz, before,
++                      governor.limit(), display_hz, fps == before ? "" : fps > before ? ": higher" : ": lower");
++          std::fflush(stdout);
++        }
++        if (fps != before) sync_fps_mode(fps, true);
++        since = now, given_at = given, steps_at = steps, made = 0;
++      }
+     }
+     if (active_present_hz.load(std::memory_order_relaxed) > 0.0) {
+       {
+@@ -1918,6 +1978,7 @@
+     // flag says. The game ended the step it was in after the change and set the flag again: nothing was shown any more.
+     } else if (window && !fixed_step && (!engine_presented.load(std::memory_order_relaxed) || !engine_interp.enabled())) {
+       pn_window_present(window, shown_screens.data());
++      if (new_picture) pictures_given.fetch_add(1, std::memory_order_relaxed);
+       // CTRN_ENGINE_PRESENT_LOG=1 in the game's own mode too, as the engine mode writes it: each new picture's age.
+       // The game's step began at the refresh that showed the picture before, reading the buttons that refresh wrote:
+       // from there to this hand-over (an estimate: a game reading them later in its step is younger by that much)
+--- a/src/host/engine_interp.hpp
++++ b/src/host/engine_interp.hpp
+@@ -98,6 +98,7 @@
+   // display, one picture shown twice every 2.5 s.
+   void set_display_hz(double hz) { display_hz_.store(hz, std::memory_order_relaxed); }
+   double real_display_hz() const;
++  uint64_t steps() const { return steps_.load(std::memory_order_relaxed); } // the game's, since the start
+   double real_tick_hz() const;
+   void camera_sent() { if (camera_at_send_) restore_ram(); }
+   void calc_begin() {
+@@ -569,6 +570,7 @@
+   bool island_tour_ = false;
+ #endif
+   uint64_t ticks_ = 0;
++  std::atomic<uint64_t> steps_{0}; // ticks_, for the other threads
+   uint64_t subframes_drawn_ = 0;
+   uint64_t subframes_skipped_ = 0;
+   uint64_t mtx34_hits_ = 0, mtx34_misses_ = 0, mtx34_stack_ = 0, mtx34_patched_ = 0;
+--- a/src/host/engine_interp.cpp
++++ b/src/host/engine_interp.cpp
+@@ -459,6 +459,7 @@
+     if (at < now && now - at < std::chrono::milliseconds(12)) next_present_ = at;
+   }
+   ++ticks_;
++  steps_.store(ticks_, std::memory_order_relaxed);
+ 
+   // Previous tick's committed state becomes prev_*; clear curr_* for this tick's final sub-frame
+   prev_mtx34_.swap(curr_mtx34_);
+@@ -872,6 +873,7 @@
+ 
+ uint64_t EngineInterp::native_frame_pace() {
+   ++ticks_;
++  steps_.store(ticks_, std::memory_order_relaxed);
+   ++subframes_drawn_;
+   in_frame_ = false;
+   cmdlist_mode_ = false;
+--- /dev/null
++++ b/src/host/fps_governor.hpp
+@@ -0,0 +1,99 @@
++#pragma once
++
++// The rate the pictures are shown at: the highest that holds, for any game. The game's own speed is never touched: what
++// changes is how many pictures are made between two of its steps (picanative's interpolation, or a profile's own). A
++// rate that does not hold is worse than the one below held: a missed refresh is a stutter. So a rate is tried, kept
++// while the game keeps its speed and the pictures come, left as soon as one of them does not, and tried again later,
++// later each time it fails.
++// No clock and no engine here: told what happened in each window of about a second.
++#include <algorithm>
++#include <array>
++#include <cmath>
++#include <vector>
++
++namespace host {
++
++class FpsGovernor {
++public:
++  // limit: the player's choice, 0 the game's own pictures and no others
++  explicit FpsGovernor(int limit = 0) { set_limit(limit); }
++  void set_limit(int limit) {
++    limit_ = limit, now_ = limit >= 60 ? 60 : 0;
++    good_ = bad_ = 0, settling_ = 2, since_climb_ = kLong, wait_ = kFirst;
++  }
++  int limit() const { return limit_; }
++  int fps() const { return now_; }
++  double nominal() const { return nominal_; }
++
++  // steps_hz: the pictures (or steps) the game itself made a second; shown_hz: those given to the display; display_hz:
++  // its refreshes, 0 when not known. The rate to go on at
++  int window(double steps_hz, double shown_hz, double display_hz) {
++    display_ = display_hz;
++    if (limit_ < 60) return now_ = 0;
++    if (steps_hz < 12.0) return pause(); // a loading, a pause of the game: tells nothing
++    recent_[at_++ % recent_.size()] = steps_hz;
++    const double peak = *std::max_element(recent_.begin(), recent_.end());
++    nominal_ = 60.0 / std::max(1.0, std::round(60.0 / peak)); // 60, 30, 20, 15
++    if (!allowed(now_)) { // the game went to 60 steps by itself (a menu), the display to another rate
++      now_ = below(now_), good_ = bad_ = 0, settling_ = 1;
++      return now_;
++    }
++    if (settling_ > 0) return --settling_, now_;
++    if (since_climb_ < kLong && ++since_climb_ == kLong) wait_ = kFirst; // the higher rate held: the failures before forgotten
++    const bool slowed = steps_hz < 0.93 * nominal_ || (since_climb_ <= 5 && steps_hz < 0.95 * before_);
++    const bool missed = now_ > 0 && shown_hz < 0.93 * now_;
++    if (slowed || missed) {
++      good_ = 0;
++      if (++bad_ < 2 || now_ == 0) return now_;
++      if (since_climb_ <= 10) wait_ = std::min(wait_ * 2, kMost);
++      now_ = below(now_), bad_ = 0, settling_ = 1, since_climb_ = kLong;
++      return now_;
++    }
++    bad_ = 0;
++    ++good_;
++    // a rate no game steps at (40 a second): the phone is what holds the game back, nothing is added
++    const bool steady = steps_hz < 1.07 * nominal_;
++    if (const int next = above(now_); next && steady && good_ >= wait_) {
++      before_ = steps_hz, since_climb_ = 0;
++      now_ = next, good_ = 0, settling_ = 1;
++    }
++    return now_;
++  }
++
++private:
++  static constexpr int kFirst = 8, kMost = 240; // windows held before a higher rate is tried, at first and at most
++  static constexpr int kLong = 120;             // windows a rate tried has to hold to be trusted
++  static constexpr std::array<int, 4> kRates{60, 90, 120, 144};
++
++  int pause() {
++    good_ = bad_ = 0, settling_ = 2;
++    return now_;
++  }
++  // a rate the display shows evenly, each picture as many refreshes as the others, and above the game's own
++  bool allowed(int rate) const {
++    if (rate == 0) return true;
++    if (rate > limit_ || rate < nominal_ * 1.3) return false;
++    if (display_ <= 0) return rate == 60;
++    const double refreshes = display_ / rate;
++    return refreshes > 0.97 && (rate == 60 || std::fabs(refreshes - std::round(refreshes)) < 0.03);
++  }
++  int below(int rate) const {
++    int found = 0;
++    for (int r : kRates)
++      if (r < rate && allowed(r)) found = r;
++    return found;
++  }
++  int above(int rate) const {
++    for (int r : kRates)
++      if (r > rate && allowed(r)) return r;
++    return 0;
++  }
++
++  int limit_ = 0, now_ = 0;
++  int good_ = 0, bad_ = 0, settling_ = 0, since_climb_ = kLong, wait_ = kFirst;
++  double display_ = 0, nominal_ = 30, before_ = 0;
++  std::array<double, 20> recent_{};
++  size_t at_ = 0;
++};
++
++} // namespace host

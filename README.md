@@ -1,0 +1,112 @@
+<p align="center">
+  <img src="docs/logo.svg" width="160" alt="Trinuki logo: a tanuki holding a green handheld with two screens">
+</p>
+
+<h1 align="center">Trinuki</h1>
+
+<p align="center"><b>Play your 3DS games on Android as native apps.</b></p>
+
+Trinuki is an unofficial Android port of [ctrnative](https://github.com/zeranemesis/ctrnative), by zeranemesis. Add a
+game you own, and your phone converts it into native code and runs it. It is not an emulator, and you don't need a PC.
+
+ctrnative does the hard part: it is the project that turns 3DS games into native programs. Trinuki brings the whole
+process to the phone, with a menu, touch controls and controller support.
+
+> **Experimental.** Expect bugs, and not every game works.
+
+## Screenshots
+
+![The menu of Trinuki: Mars3DS selected in a grid of tiles, with a button to add a game](docs/menu.png)
+
+![The page of a game, with Start, Saves and Settings](docs/game-page.png)
+
+| Title screen | Gameplay |
+|---|---|
+| ![Title screen of Mars3DS: the word MARS on an orange background](docs/mars3ds-title.png) | ![Mars3DS gameplay: an astronaut and green aliens among orange platforms](docs/mars3ds-play.png) |
+
+[Mars3DS](https://github.com/BotRandomness/Mars3DS), an open source homebrew game by BotRandomness (MIT).
+
+## Features
+
+- **Everything on the phone.** Add a ROM, wait while it is converted, play. Each game is converted only once.
+- **A menu like the 3DS's.** Each game has its own page to start it, manage its saves (export, import, delete) and change
+  its settings. You can also put a game on the phone's home screen.
+- **Touch controls**, hidden while a controller is connected. The 3DS's bottom screen is touched directly.
+- **Controllers** over Bluetooth or USB, detected and mapped on their own. Any button can be changed in Settings.
+- **Smoother motion.** Aims for 60 FPS, or more if the phone and its display can. The game's own speed never changes, and
+  "Original" turns this off.
+- **Screen layouts:** like a 3DS, side by side, large top screen, top screen only, or your own.
+- **Graphics settings:** internal resolution, anti-aliasing, FPS counter and more, for all games or for just one.
+
+## Requirements
+
+| | |
+|---|---|
+| Android | 10 or later |
+| Processor | 64-bit ARM, ARMv8.2-A or later. Older cores (Cortex-A53, A72, A73) do not work |
+| Graphics | Vulkan |
+| Storage | about 1 GB, plus the game |
+| Game | a **decrypted** `.3ds` or `.cci`, dumped from a cartridge you own |
+
+More memory makes converting a game faster.
+
+## Installing
+
+1. Download the APK from the [latest release](../../releases/latest) and install it.
+2. Open Trinuki, tap **Add** and choose your game.
+3. Wait for it to be converted, then tap **Start**.
+
+## How it works
+
+1. **Translate.** The game's code, made for the 3DS's processor, is turned into C.
+2. **Compile.** A compiler running on the phone turns that C into a native ARM64 library.
+3. **Shaders.** The game's graphics programs are translated ahead of time when possible, otherwise while playing.
+4. **Run.** The engine loads the library and the game runs as native code.
+5. **Learn.** If a game reaches code that was not translated yet, only what changed is rebuilt.
+
+## Technical details
+
+| Library in the APK | What it is |
+|---|---|
+| `libmain.so`, `libpicanative_engine.so`, `libSDL3.so` | the engine and SDL are the official APK's; the host (`libmain.so`) is built from ctrnative's source plus `patches/` (a crash at startup, frame rate, known pipelines, controllers) |
+| `lib3dsrecomp.so` | [3dsrecomp](https://github.com/zeranemesis/3dsrecomp), branch `multi-jeux` plus `patches/`, built for ARM64 |
+| `libclang.so`, `liblld.so`, `libzig.so` | clang and lld 21, as bundled in Zig 0.16, called through `native/launcher.c` |
+| `libpython.so` | CPython 3.14 for Android (Chaquopy) |
+| `libpn_shaders.so` | shader translator that calls the one already inside the engine |
+| `libpreparation.so` | a tar.gz: ctrnative's scripts, Python's library, NDK r29 headers, a system font |
+
+- Package: `io.github.natandiasm.trinuki`; it installs beside the official app instead of replacing it.
+- Games, saves and logs: `Android/data/io.github.natandiasm.trinuki/files` (`host.log`, and `host.log.1` for the previous run).
+  Uninstalling the app deletes them.
+
+## Building
+
+`./build.sh` on Linux x86-64; the requirements are listed at the top of the script. Every download has a pinned
+SHA-256. The APK is written to `out/`. A local build is signed with a key made on
+your computer, so it does not install over a release.
+
+GitHub Actions builds the APK on every push; a push to `main` also publishes it as a release, signed with a key kept in
+the repository's secrets.
+
+## Use of AI
+
+This project is developed with AI as a tool (Claude, through Claude Code), which is credited as co-author in the
+commits. I am a developer, and I review the changes before publishing them.
+
+## Credits
+
+- [ctrnative](https://github.com/zeranemesis/ctrnative), picanative and
+  [3dsrecomp](https://github.com/zeranemesis/3dsrecomp), by zeranemesis (MIT). Trinuki is not affiliated with or endorsed
+  by their author.
+- The APK also carries [Zig](https://ziglang.org) (MIT) with LLVM's clang and lld (Apache 2.0 with LLVM exceptions),
+  [CPython](https://www.python.org) (PSF License), as built by Chaquopy (MIT), [SDL](https://libsdl.org) (zlib),
+  [Dawn](https://dawn.googlesource.com/dawn) (BSD 3-Clause), headers of the Android NDK, and the font Noto Sans JP (SIL
+  Open Font License 1.1).
+- [Mars3DS](https://github.com/BotRandomness/Mars3DS), by BotRandomness (MIT), in the screenshots.
+
+## License and legal
+
+Trinuki is under the [MIT License](LICENSE).
+
+Not affiliated with Nintendo; "Nintendo 3DS" is a trademark of Nintendo. No game, key or Nintendo asset is included. Use
+only games you own. Do not add ROMs, or anything generated from them, to this repository or its issues.

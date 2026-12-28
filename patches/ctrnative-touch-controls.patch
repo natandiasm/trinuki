@@ -1,0 +1,180 @@
+--- a/src/host/android.cpp
++++ b/src/host/android.cpp
+@@ -17,6 +17,8 @@
+ #include <fstream>
+ #include <map>
+ #include <mutex>
++#include <algorithm>
++#include <atomic>
+ #include <string>
+ #include <unistd.h>
+ #include <vector>
+@@ -52,6 +54,68 @@
+   }
+   pn_android_second_touch(down, u, v);
+ }
++// TouchControls.java: the buttons drawn over the game (PN_* bits) and its circle pad. A press shorter than the host's
++// look at them is kept for the next one
++static std::atomic<uint32_t> g_held{0}, g_tapped{0};
++static std::atomic<float> g_circle_x{0}, g_circle_y{0};
++extern "C" JNIEXPORT void JNICALL Java_io_ctrnative_menu_TouchControls_hold(JNIEnv*, jclass, jint buttons, jfloat x, jfloat y) {
++  g_tapped |= static_cast<uint32_t>(buttons);
++  g_held = static_cast<uint32_t>(buttons);
++  g_circle_x = x, g_circle_y = y;
++}
++// The engine reads the first gamepad the system lists, which can be something else that looks like one: the others are
++// read here, by position too
++void ctrn_other_gamepads(pn_input& input) {
++  static std::vector<SDL_Gamepad*> pads;
++  static unsigned polls = 0;
++  static const bool log = std::getenv("CTRN_LOG_INPUT") != nullptr;
++  // a gamepad SDL has not opened yet types on the keyboard, its right button Escape: the engine would end the game
++  static const bool filtered = [] {
++    SDL_SetEventFilter([](void*, SDL_Event* e) {
++      return !((e->type == SDL_EVENT_KEY_DOWN || e->type == SDL_EVENT_KEY_UP) && e->key.scancode == SDL_SCANCODE_ESCAPE);
++    }, nullptr);
++    return true;
++  }();
++  (void)filtered;
++  if (polls++ % 30 == 0) {
++    std::erase_if(pads, [](SDL_Gamepad* p) {
++      if (SDL_GamepadConnected(p)) return false;
++      SDL_CloseGamepad(p);
++      return true;
++    });
++    int count = 0;
++    SDL_JoystickID* ids = SDL_GetGamepads(&count);
++    for (int i = 0; ids && i < count; ++i)
++      if (!SDL_GetGamepadFromID(ids[i])) // (opened: the engine's, or here already)
++        if (SDL_Gamepad* p = SDL_OpenGamepad(ids[i])) {
++          pads.push_back(p);
++          if (log) std::printf("[input] gamepad %u too: %s\n", unsigned(ids[i]), SDL_GetGamepadName(p));
++        }
++    SDL_free(ids);
++  }
++  static constexpr std::pair<SDL_GamepadButton, uint32_t> kButtons[] = {
++      {SDL_GAMEPAD_BUTTON_EAST, PN_A}, {SDL_GAMEPAD_BUTTON_SOUTH, PN_B}, {SDL_GAMEPAD_BUTTON_NORTH, PN_X}, {SDL_GAMEPAD_BUTTON_WEST, PN_Y},
++      {SDL_GAMEPAD_BUTTON_LEFT_SHOULDER, PN_L}, {SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER, PN_R}, {SDL_GAMEPAD_BUTTON_START, PN_START}, {SDL_GAMEPAD_BUTTON_BACK, PN_SELECT},
++      {SDL_GAMEPAD_BUTTON_DPAD_UP, PN_UP}, {SDL_GAMEPAD_BUTTON_DPAD_DOWN, PN_DOWN}, {SDL_GAMEPAD_BUTTON_DPAD_LEFT, PN_LEFT}, {SDL_GAMEPAD_BUTTON_DPAD_RIGHT, PN_RIGHT}};
++  for (SDL_Gamepad* p : pads) {
++    for (const auto& [button, bit] : kButtons)
++      if (SDL_GetGamepadButton(p, button)) input.buttons |= bit;
++    if (SDL_GetGamepadAxis(p, SDL_GAMEPAD_AXIS_LEFT_TRIGGER) > 16384) input.buttons |= PN_ZL;
++    if (SDL_GetGamepadAxis(p, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER) > 16384) input.buttons |= PN_ZR;
++    const auto axis = [&](SDL_GamepadAxis a) {
++      const float v = SDL_GetGamepadAxis(p, a) / 32767.0f;
++      return std::abs(v) < 0.15f ? 0.0f : v; // a dead zone
++    };
++    const auto add = [](float& to, float v) { to = std::clamp(to + v, -1.0f, 1.0f); };
++    add(input.circle_x, axis(SDL_GAMEPAD_AXIS_LEFTX)), add(input.circle_y, -axis(SDL_GAMEPAD_AXIS_LEFTY));
++    add(input.c_stick_x, axis(SDL_GAMEPAD_AXIS_RIGHTX)), add(input.c_stick_y, -axis(SDL_GAMEPAD_AXIS_RIGHTY));
++  }
++}
++void ctrn_touch_controls(pn_input& input) {
++  input.buttons |= g_held.load() | g_tapped.exchange(0);
++  input.circle_x = std::clamp(input.circle_x + g_circle_x.load(), -1.0f, 1.0f);
++  input.circle_y = std::clamp(input.circle_y + g_circle_y.load(), -1.0f, 1.0f);
++}
+ // for the menu: the second display's window (a reference the caller releases; null: none) and its touch
+ ANativeWindow* ctrn_lower_window() {
+   std::lock_guard<std::mutex> hold(g_lower_lock);
+@@ -197,6 +261,9 @@
+   for (const auto& [key, value] : menu_settings) // the menu's, after the files': what the player picked
+     value.empty() ? unsetenv(key.c_str()) : setenv(key.c_str(), value.c_str(), 1);
+   setenv("CTRN_ROM", (game + "/rom.3ds").c_str(), 0);
++  // SDL lends the device's motion sensors to a gamepad without any, and looks for them with its gamepads locked while its
++  // sensors' thread locks the two the other way round: the game froze as a gamepad came. The engine reads them itself
++  SDL_SetHint(SDL_HINT_GAMECONTROLLER_SENSOR_FUSION, "0");
+   setenv("CTRN_USER_DIR", (game + "/user").c_str(), 0);
+   setenv("PICANATIVE_CACHE_DIR", (game + "/cache").c_str(), 0);
+   setenv("CTRN_MODULES_DIR", (game + "/modules").c_str(), 0); // modules the game unpacks, saved for the menu to learn
+--- a/src/host/main.cpp
++++ b/src/host/main.cpp
+@@ -57,8 +57,51 @@
+ #endif
+ #include "../tr.hpp"
+ 
++#if defined(__ANDROID__)
++void ctrn_other_gamepads(pn_input& input); // android.cpp
++void ctrn_touch_controls(pn_input& input);
++#endif
++
+ namespace {
+ 
++// the window's inputs, with those of the buttons drawn over the game on a phone
++int window_poll(pn_window* window, pn_input* input) {
++  const int open = pn_window_poll(window, input);
++#if defined(__ANDROID__)
++  // CTRN_PAD_REMAP=to:from[,to:from...] (PN_* bits' numbers): the gamepad's buttons the player gave to the console's
++  static const std::array<uint32_t, 16> from = [] {
++    std::array<uint32_t, 16> bits;
++    for (uint32_t i = 0; i < bits.size(); ++i) bits[i] = 1u << i;
++    for (const char* p = std::getenv("CTRN_PAD_REMAP"); p && *p;) {
++      unsigned a = 16, b = 16;
++      int read = 0;
++      if (std::sscanf(p, "%u:%u%n", &a, &b, &read) != 2 || a > 15 || b > 15) break;
++      bits[a] = 1u << b, p += read;
++      if (*p == ',') ++p;
++    }
++    return bits;
++  }();
++  if (open) {
++    ctrn_other_gamepads(*input);
++    uint32_t buttons = input->buttons & ~0xFFFFu;
++    for (uint32_t i = 0; i < from.size(); ++i)
++      if (input->buttons & from[i]) buttons |= 1u << i;
++    input->buttons = buttons;
++    ctrn_touch_controls(*input);
++    // CTRN_LOG_INPUT: what the game is given, each time it changes
++    static const bool log = std::getenv("CTRN_LOG_INPUT") != nullptr;
++    static uint32_t said = 0;
++    static int touched = 0;
++    if (log && (input->buttons != said || input->touching != touched)) {
++      said = input->buttons, touched = input->touching;
++      std::printf("[input] buttons %05x%s\n", said, touched ? ", bottom screen touched" : "");
++      std::fflush(stdout);
++    }
++  }
++#endif
++  return open;
++}
++
+ class DeadlineTimer {
+  public:
+   DeadlineTimer() = default;
+@@ -1534,7 +1577,7 @@
+     }
+ #endif
+     pn_input input{};
+-    if (window && !pn_window_poll(window, &input)) {
++    if (window && !window_poll(window, &input)) {
+       kernel.stop("the window was closed");
+       break;
+     }
+@@ -1648,7 +1691,7 @@
+ #endif
+         const bool stay = host::overlay_run(settings_look, apply_in_game, [&](unsigned& buttons) {
+           pn_input now{};
+-          open = pn_window_poll(window, &now) != 0;
++          open = window_poll(window, &now) != 0;
+           buttons = now.buttons;
+           if (open) pn_window_present(window, screens.data());
+           return open;
+@@ -1688,7 +1731,7 @@
+           open = services.keyboard_answer(kernel, [&](host::KeyboardAsk& ask, std::u16string& text, int& button) {
+             return host::keyboard_run(ask, text, button, [&](unsigned& buttons) {
+               pn_input now{};
+-              const bool still = pn_window_poll(window, &now) != 0;
++              const bool still = window_poll(window, &now) != 0;
+               buttons = now.buttons;
+ #if defined(__ANDROID__)
+               host::overlay_touch = {now.touching != 0, now.touch_x, now.touch_y};
+@@ -2059,7 +2102,7 @@
+            next - std::chrono::steady_clock::now() > std::chrono::milliseconds(5)) {
+       vblank_timer.wait_until(std::chrono::steady_clock::now() + std::chrono::milliseconds(4));
+       pn_input between{};
+-      if (!pn_window_poll(window, &between)) {
++      if (!window_poll(window, &between)) {
+         kernel.stop("the window was closed");
+         break;
+       }

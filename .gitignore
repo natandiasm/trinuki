@@ -1,0 +1,13 @@
+/work/
+/out/
+# the player's own dumps and what is made from them: never in the repository
+*.3ds
+*.cci
+*.cia
+*.cxi
+*_aot.so
+# signing keys: only in the secrets of the repository
+*.keystore
+*.jks
+*.p12
+SIGNING_KEY*

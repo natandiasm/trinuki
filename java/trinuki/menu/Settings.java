@@ -1,0 +1,229 @@
+package trinuki.menu;
+
+import android.content.Context;
+import android.view.Display;
+
+import java.io.File;
+import java.io.IOException;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+
+// The settings: each game's own over the ones for every game, over the defaults; and the variables they become in
+// menu.txt, as the engine's menu passes them (src/menu/menu.cpp, launch).
+final class Settings {
+  private static final int LANGUAGE = -1; // its default is the device's, not a place in the list
+  static final String FILE = "settings.txt";
+
+  static final class Option {
+    final String key, name, over;
+    final String[] values, texts;
+    final int fallback;
+
+    Option(String key, String name, int fallback, String[] values, String[] texts, String over) {
+      this.key = key;
+      this.name = name;
+      this.fallback = fallback;
+      this.values = values;
+      this.texts = texts;
+      this.over = over;
+    }
+  }
+
+  private static final String[] NO_YES = {"off", "on"}, OFF_ON = {"Off", "On"};
+
+  private static String[] v(String... s) { return s; }
+
+  static final Option[] OPTIONS = {
+    new Option("show_fps", "Show FPS", 0, NO_YES, OFF_ON,
+        "A counter in the corner with the frames shown each second, those made in between by “Frame rate” included."),
+    new Option("touch", "Touch controls", 0, v("auto", "on", "off"), v("Automatic", "On", "Off"),
+        "The console's buttons over the game. “Automatic” hides them while a gamepad is connected."),
+    new Option("pad", "Controller buttons", 0, v("open"), v("Configure…"),
+        "Which of your gamepad's buttons does each of the 3DS's, by Bluetooth or cable. The same for every game."),
+    new Option("scale", "Internal resolution", 1, v("1", "2", "3", "4", "5", "6", "7", "8"),
+        v("1× (original)", "2×", "3×", "4×", "5×", "6×", "7×", "8×"),
+        "How many times the 3DS's resolution. Higher is sharper and heavier. Lower it if the game runs slow."),
+    new Option("ssaa", "Smooth edges", 0, v("1", "2"), v("Off", "2×"),
+        "Draws at twice the resolution, then scales down: no more jagged edges on 3D objects. Quite heavy."),
+    new Option("fps", "Frame rate", 5, v("original", "60", "90", "120", "144", "auto"),
+        v("Original", "Up to 60 FPS", "Up to 90 FPS", "Up to 120 FPS", "Up to 144 FPS", "Automatic"),
+        "Above the game's own rate, the engine makes the frames in between; the game's speed never changes. “Automatic” starts at 60 and goes higher when this device holds it, lower when it does not. “Original” shows the game's own frames only."),
+    new Option("compatible", "Compatible graphics", 0, NO_YES, OFF_ON,
+        "Try it if a game closes when a 3D scene starts, which some phones' graphics drivers cause. Slower: the engine then uses one general shader in place of one for each material."),
+    new Option("texture_upscale", "Enhance textures", 0, v("1", "2", "4"), v("Off", "2×", "4×"),
+        "Enlarges textures and text along their outlines instead of just stretching them."),
+    new Option("anisotropy", "Anisotropic filter", 0, v("0", "2", "4", "8", "16"), v("Off", "2×", "4×", "8×", "16×"),
+        "Sharper textures when seen at an angle, such as floors and roads."),
+    new Option("layout", "Screen layout", 3, v("auto", "stacked", "side", "large", "top", "custom"),
+        v("Automatic", "Like a 3DS", "Side by side", "Large top screen", "Top screen only", "Custom"),
+        "How the two 3DS screens are shown on this device. “Custom” opens four options for the small screen."),
+    new Option("small_place", "Small screen: place", 0, v("right", "below", "left", "above"), v("Right", "Below", "Left", "Above"),
+        "Which side of the large screen the small one goes on."),
+    new Option("small_align", "Small screen: alignment", 0, v("end", "center", "start"), v("Bottom / right", "Center", "Top / left"),
+        "Where the small screen lines up with the large one."),
+    new Option("small_size", "Small screen: size", 0, v("50", "25", "33", "75", "100"), v("50%", "25%", "33%", "75%", "100%"),
+        "The small screen's size compared to the original."),
+    new Option("swap", "Swap screens", 0, NO_YES, OFF_ON,
+        "The bottom screen is the large one and the top screen the small one. Good for games that use touch a lot."),
+    new Option("sharpen", "Sharpen", 0, NO_YES, OFF_ON, "Sharpens the picture after it is enlarged."),
+    new Option("lcd", "3DS screen colors", 0, NO_YES, OFF_ON, "Imitates the softer colors of the original screen."),
+    new Option("scanlines", "Scanlines", 0, NO_YES, OFF_ON, "Darkens every other line, like an old TV."),
+    new Option("stereo", "3D effect", 0, v("off", "anaglyph", "sbs"), v("Off", "Red/cyan glasses", "Side by side"),
+        "The top screen in 3D, when the game draws for both eyes. “Side by side” is for VR headsets and 3D TVs."),
+    new Option("language", "Game language", LANGUAGE, v("fr", "en", "es", "de", "it", "ja", "zh", "zh-tw", "ko", "nl", "pt", "ru"),
+        v("French", "English", "Spanish", "German", "Italian", "Japanese", "Simplified Chinese", "Traditional Chinese", "Korean", "Dutch", "Portuguese", "Russian"),
+        "The language the game is told, and the engine's pause menu. The game only changes if it has that language."),
+  };
+
+  private final File file;        // the game's, or the one for every game
+  private final Settings shared;      // null: these are they
+  private final Map<String, String> choices = new LinkedHashMap<>();
+
+  private Settings(File file, Settings shared) {
+    this.file = file;
+    this.shared = shared;
+    String text = SaveFiles.text(file);
+    if (text == null) return;
+    for (String line : text.split("\n")) {
+      int same = line.indexOf('=');
+      if (same > 0) choices.put(line.substring(0, same), line.substring(same + 1).trim());
+    }
+  }
+
+  static Settings shared(Context c) { return new Settings(new File(Game.base(c), FILE), null); }
+  static Settings of(Context c, Game j) { return new Settings(new File(j.folder, FILE), shared(c)); }
+
+  private static float displayRate = 60;
+
+  /** The most refreshes a second of the device's display: no more frames than that are offered. */
+  static void displayRate(Display display) {
+    for (Display.Mode m : display.getSupportedModes()) displayRate = Math.max(displayRate, m.getRefreshRate());
+  }
+
+  private static boolean offered(Option o, int i) {
+    return !o.key.equals("fps") || o.values[i].equals("original") || o.values[i].equals("auto") || Integer.parseInt(o.values[i]) <= displayRate + 1; // (59.94 is 60)
+  }
+
+  private static Option option(String key) {
+    for (Option o : OPTIONS) if (o.key.equals(key)) return o;
+    throw new IllegalArgumentException(key);
+  }
+
+  /** The value in force: its place in the setting's list. */
+  int index(Option o) {
+    String v = choices.get(o.key);
+    for (int i = 0; v != null && i < o.values.length; ++i) if (o.values[i].equals(v) && offered(o, i)) return i;
+    if (shared != null) return shared.index(o);
+    if (o.fallback != LANGUAGE) return o.fallback;
+    // the device's own; English when the engine does not have it
+    Locale device = Locale.getDefault();
+    String language = device.getLanguage(), region = device.getCountry();
+    if (language.equals("zh") && (device.getScript().equals("Hant") || region.equals("TW") || region.equals("HK") || region.equals("MO"))) language = "zh-tw";
+    int english = 0;
+    for (int i = 0; i < o.values.length; ++i) {
+      if (o.values[i].equals(language)) return i;
+      if (o.values[i].equals("en")) english = i;
+    }
+    return english;
+  }
+
+  String value(String key) {
+    Option o = option(key);
+    return o.values[index(o)];
+  }
+
+  /** A choice that is no list's: as written, or empty. */
+  String raw(String key) {
+    String v = choices.get(key);
+    return v != null ? v : shared != null ? shared.raw(key) : "";
+  }
+
+  void put(String key, String value) throws IOException {
+    if (value.isEmpty()) choices.remove(key);
+    else choices.put(key, value);
+    write();
+  }
+
+  boolean ownValue(Option o) { return choices.containsKey(o.key); }
+  boolean hasOwn() { return !choices.isEmpty(); }
+
+  void change(Option o, int step) throws IOException {
+    int n = o.values.length, i = index(o);
+    do i = ((i + step) % n + n) % n; while (!offered(o, i));
+    choices.put(o.key, o.values[i]);
+    write();
+  }
+
+  void reset() throws IOException {
+    choices.clear();
+    write();
+  }
+
+  private void write() throws IOException {
+    StringBuilder s = new StringBuilder();
+    for (Map.Entry<String, String> e : choices.entrySet()) s.append(e.getKey()).append('=').append(e.getValue()).append('\n');
+    SaveFiles.write(file, s.toString());
+  }
+
+  /** The rows shown: the small screen's four only with the custom layout. */
+  List<Option> visibleOnes() {
+    List<Option> l = new ArrayList<>();
+    boolean own = value("layout").equals("custom");
+    for (Option o : OPTIONS) if (own || !o.key.startsWith("small_") && !o.key.equals("swap")) l.add(o);
+    return l;
+  }
+
+  /** NAME=value, one a line, as menu.txt takes them; an empty value unsets the variable (the game as it is). */
+  List<String> variables() {
+    List<String> l = new ArrayList<>();
+    l.add("CTRN_SCALE=" + value("scale"));
+    l.add("CTRN_LAYOUT=" + value("layout"));
+    l.add("CTRN_LANG=" + value("language"));
+    float[][] screens = value("layout").equals("custom") ? screens() : null;
+    l.add("CTRN_LAYOUT_TOP=" + (screens == null ? "" : list(screens[0])));
+    l.add("CTRN_LAYOUT_BOTTOM=" + (screens == null ? "" : list(screens[1])));
+    StringBuilder effects = new StringBuilder();
+    for (String e : new String[] {"sharpen", "lcd", "scanlines"})
+      if (value(e).equals("on")) effects.append(effects.length() == 0 ? "" : ",").append(e);
+    l.add("CTRN_EFFECTS=" + effects);
+    l.add("PN_GENERIC_ONLY=" + (value("compatible").equals("on") ? "1" : ""));
+    l.add("PN_ANISOTROPY=" + orElse(value("anisotropy"), "0"));
+    l.add("CTRN_STEREO=" + orElse(value("stereo"), "off"));
+    l.add("PN_TEXTURE_UPSCALE=" + orElse(value("texture_upscale"), "1"));
+    l.add("CTRN_SSAA=" + orElse(value("ssaa"), "1"));
+    l.add("CTRN_PAD_REMAP=" + raw("pad"));
+    l.add("CTRN_FPS=" + orElse(value("fps"), "original"));
+    // the engine has no counter on the screen, but writes its rate to host.log every n of the console's frames:
+    // GameActivity shows it
+    l.add("CTRN_RATE_FRAMES=" + (value("show_fps").equals("on") ? "60" : ""));
+    return l;
+  }
+
+  private static String orElse(String value, String nothing) { return value.equals(nothing) ? "" : value; }
+
+  private static String list(float[] r) {
+    StringBuilder s = new StringBuilder();
+    for (float f : r) s.append(s.length() == 0 ? "" : ",").append(Math.round(f * 100) / 100f);
+    return s.toString();
+  }
+
+  // the custom layout: where the two screens go, in the console's pixels (menu.cpp, arrange): top, bottom
+  private float[][] screens() {
+    boolean swapped = value("swap").equals("on");
+    String t = value("small_size"), place = value("small_place"), align = value("small_align");
+    float part = t.equals("33") ? 1 / 3f : Integer.parseInt(t) / 100f;
+    float gl = swapped ? 320 : 400, pl = (swapped ? 400 : 320) * part, pa = 240 * part;
+    float onto = align.equals("end") ? 1 : align.equals("center") ? .5f : 0;
+    float[] large = {0, 0, gl, 240}, small = {0, 0, pl, pa};
+    switch (place) {
+      case "right": small[0] = gl; small[1] = (240 - pa) * onto; break;
+      case "below": small[1] = 240; small[0] = (gl - pl) * onto; break;
+      case "left": small[0] = -pl; small[1] = (240 - pa) * onto; break;
+      default: small[1] = -pa; small[0] = (gl - pl) * onto; break;
+    }
+    return swapped ? new float[][] {small, large} : new float[][] {large, small};
+  }
+}

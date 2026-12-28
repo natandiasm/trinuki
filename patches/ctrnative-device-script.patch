@@ -1,0 +1,21 @@
+--- a/src/menu/menu.cpp
++++ b/src/menu/menu.cpp
+@@ -289,13 +289,17 @@
+   esac
+   rm -f $D/module.so # ctrn.py builds again a module that is not there (only the files that changed are compiled)
+ fi
+-export CTRN_LINK_FLAGS="--ld-path=$P/bin/ld.lld -nostdlib $X/lib/crtbegin_so.o $X/lib/clang/21/lib/linux/libclang_rt.builtins-aarch64-android.a /system/lib64/libc.so /system/lib64/libm.so /system/lib64/libdl.so $X/lib/crtend_so.o"
++export CTRN_LINK_FLAGS="--ld-path=$P/bin/ld.lld -Wl,-Bsymbolic -nostdlib $X/lib/crtbegin_so.o $X/lib/clang/21/lib/linux/libclang_rt.builtins-aarch64-android.a /system/lib64/libc.so /system/lib64/libm.so /system/lib64/libdl.so $X/lib/crtend_so.o"
+ $P/py/bin/python3 -u $P/tools/ctrn.py "$G/rom.3ds" --build-only --cache $I/jeux --3dsrecomp $L/lib3dsrecomp.so --compiler $L/libclang.so --host $P/sans-hote 2>&1 | tee $P/derniere.txt
+ M=$(tail -n 1 $P/derniere.txt); D=${M%/*}
+ $P/py/bin/python3 -c "import sys; sys.path.insert(0, sys.argv[3]); from ctrn import read_code; e, c = read_code(sys.argv[1]); open(sys.argv[2] + '/exh.bin.part', 'wb').write(e); open(sys.argv[2] + '/code.bin.part', 'wb').write(c)" "$G/rom.3ds" "$G" $P/tools
+ # each file put in place by a rename: one pushed by adb (another owner's) cannot be written over, only replaced
+ mv $G/exh.bin.part $G/exh.bin; mv $G/code.bin.part $G/code.bin
+ for f in game.env shaders.pnvs; do [ ! -f $D/$f ] || { cp $D/$f $G/$f.part; mv $G/$f.part $G/$f; }; done
++# the draw states known for its programs (tools/known_states), with those the engine learned here: compiled at its start
++if [ -f $D/pipelines.pnpl.generic ]; then
++  $P/py/bin/python3 -c "import sys; from pathlib import Path; sys.path.insert(0, sys.argv[1]); from ctrn import merge_states; merge_states(Path(sys.argv[2]), Path(sys.argv[3]))" $P/tools $G/pipelines.pnpl.generic $D/pipelines.pnpl.generic
++fi
+ # the game's known pipeline recipes (android/paquet_recettes.py: librecettes.so, a tar of <title id>.pnpl.xz), when
+ # none came from a PC: all compiled before its first picture, not met one stop at a time as it is played
+ T=${D##*/}; T=${T%%-*}

@@ -1,0 +1,80 @@
+name: Build
+
+# Every push and pull request builds the APK. Only a push to main publishes it as a release.
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+env:
+  # SHA-256 of the certificate in the secret SIGNING_KEY. Android refuses an update signed by another one.
+  CERTIFICATE: 98972809d5c5f3cc3cf319f47a6b5c78846d84e4f36f6f64c4c09cdfd9d1ab13
+
+jobs:
+  apk:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - name: Tools
+        run: |
+          rustup target add aarch64-linux-android
+          sudo apt-get update -q && sudo apt-get install -yq ninja-build cmake
+      - name: Downloads kept between runs
+        uses: actions/cache@v4
+        with:
+          path: work/dl
+          key: downloads-${{ hashFiles('build.sh') }}
+      - name: Build
+        env:
+          SIGNING_KEY: ${{ secrets.SIGNING_KEY }}
+        run: |
+          if [ -z "$SIGNING_KEY" ] && [ "$GITHUB_EVENT_NAME $GITHUB_REF" = "push refs/heads/main" ]; then
+            echo "::error::A release needs the secret SIGNING_KEY (Settings > Secrets and variables > Actions)"; exit 1
+          fi
+          [ -z "$SIGNING_KEY" ] || echo "SIGNED=yes" >> "$GITHUB_ENV"
+          BUILD=$((10 + GITHUB_RUN_NUMBER)) ./build.sh # above the builds made by hand before this workflow
+      - name: Same signature as every other build
+        if: env.SIGNED == 'yes' # a pull request from a fork has no secrets: its build is only for trying
+        run: |
+          signer=$(find work -name apksigner -type f | head -1)
+          "$signer" verify --print-certs out/Trinuki-arm64.apk | tee certs.txt
+          grep -q "SHA-256 digest: $CERTIFICATE" certs.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: apk
+          path: |
+            out/Trinuki-arm64.apk
+            out/version.txt
+          if-no-files-found: error
+
+  release:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: apk
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: apk
+      - name: New release with the APK
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          version=$(cat version.txt)
+          sha256sum Trinuki-arm64.apk > Trinuki-arm64.apk.sha256
+          gh release create "$version" --target "$GITHUB_SHA" --title "$version" --generate-notes \
+            Trinuki-arm64.apk Trinuki-arm64.apk.sha256

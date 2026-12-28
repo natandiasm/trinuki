@@ -1,0 +1,116 @@
+diff --git a/src/arm.rs b/src/arm.rs
+index 3d0300b..b503ea9 100644
+--- a/src/arm.rs
++++ b/src/arm.rs
+@@ -28,6 +28,8 @@ pub enum Flow {
+     LoadPcLiteral { literal: u32 },
+     /// a load from a literal pool inside the code.
+     LiteralLoad { literal: u32, size: u32 },
++    /// add/sub lr, pc, #imm (ADR lr, label) setting a manual return site before a branch/jump
++    ReturnAddress { target: u32 },
+     Svc,
+     /// an encoding that cannot be code, so the path that reached it is wrong.
+     Undefined,
+@@ -104,7 +106,7 @@ pub fn decode(word: u32, address: u32) -> Instruction {
+         let size = if word & (1 << 8) != 0 { 8 } else { 4 };
+         Flow::LiteralLoad { literal, size }
+     } else if word & 0x0C00_0000 == 0 {
+-        data_processing(word, rd, rn)
++        data_processing(word, pc, rd, rn)
+     } else {
+         Flow::Other
+     };
+@@ -140,7 +142,7 @@ fn single_transfer(word: u32, pc: u32, rd: u32, rn: u32) -> Flow {
+     }
+ }
+ 
+-fn data_processing(word: u32, rd: u32, rn: u32) -> Flow {
++fn data_processing(word: u32, pc: u32, rd: u32, rn: u32) -> Flow {
+     let immediate = word & (1 << 25) != 0;
+     // multiplies and the extra loads and stores share this space
+     if !immediate && word & 0x90 == 0x90 {
+@@ -148,6 +150,13 @@ fn data_processing(word: u32, rd: u32, rn: u32) -> Flow {
+     }
+     let opcode = (word >> 21) & 0xF;
+     let sets_flags = word & (1 << 20) != 0;
++    // add/sub lr, pc, #imm (ADR lr, label) sets a return address before a manual call/jump
++    if immediate && !sets_flags && rd == LR && rn == PC && (opcode == 0x4 || opcode == 0x2) {
++        let rotate = ((word >> 8) & 0xF) * 2;
++        let imm = (word & 0xFF).rotate_right(rotate);
++        let target = if opcode == 0x4 { pc.wrapping_add(imm) } else { pc.wrapping_sub(imm) };
++        return Flow::ReturnAddress { target };
++    }
+     // tst teq cmp cmn write no register, and without s they are misc instructions
+     if (8..=11).contains(&opcode) || rd != PC {
+         return Flow::Other;
+@@ -204,6 +213,15 @@ mod tests {
+         assert_eq!(flow(0xED9F_0A01), Flow::LiteralLoad { literal: BASE + 12, size: 4 }); // vldr s0
+     }
+ 
++    #[test]
++    fn return_addresses() {
++        assert_eq!(flow(0xE28F_E004), Flow::ReturnAddress { target: BASE + 12 }); // add lr, pc, #4
++        assert_eq!(flow(0xE28F_EC01), Flow::ReturnAddress { target: BASE + 0x108 }); // add lr, pc, #0x100
++        assert_eq!(flow(0xE24F_E004), Flow::ReturnAddress { target: BASE + 4 }); // sub lr, pc, #4
++        assert_eq!(flow(0xE29F_E004), Flow::Other); // adds lr, pc, #4 (sets flags)
++        assert_eq!(flow(0xE28F_0004), Flow::Other); // add r0, pc, #4 (not lr)
++    }
++
+     #[test]
+     fn ordinary_instructions_do_not_change_flow() {
+         assert_eq!(flow(0xE350_0005), Flow::Other); // cmp r0, 5
+diff --git a/src/discover.rs b/src/discover.rs
+index b3db7d1..e63dd78 100644
+--- a/src/discover.rs
++++ b/src/discover.rs
+@@ -647,6 +647,16 @@ impl Discovery<'_> {
+                             }
+                         }
+                     }
++                    Flow::ReturnAddress { target } => {
++                        if self.text.contains(target) && target & 3 == 0 {
++                            labels.insert(target);
++                            if let Some(trial) = &mut self.trial {
++                                trial.joins.push((target, mode));
++                            } else {
++                                self.joins.insert((target, mode));
++                            }
++                        }
++                    }
+                     Flow::Svc => self.analysis.svc_sites += 1,
+                     Flow::Undefined | Flow::Other => {}
+                 }
+@@ -989,4 +999,33 @@ mod tests {
+         assert_eq!(analysis.functions.len(), 1 + links as usize);
+         assert!(analysis.functions.values().skip(1).all(|f| f.instructions.len() == length as usize + 1));
+     }
++
++    /// add/sub lr, pc, #imm before a manual branch/jump labels its return site, both in this func and in another func
++    #[test]
++    fn adr_lr_labels_return_site() {
++        // func at BASE:
++        //   +0x00: add lr, pc, #4   -> target BASE + 0x0C (same func)
++        //   +0x04: beq +0x10        -> target BASE + 0x1C (helper)
++        //   +0x08: nop              (falls through to BASE + 0x0C)
++        //   +0x0C: add lr, pc, #4   -> target BASE + 0x18 (inside second func at BASE + 0x14)
++        //   +0x10: bx lr
++        // func at BASE + 0x14 (seeded):
++        //   +0x14: mov r0, #1
++        //   +0x18: mov r0, #2       (cross-function return site)
++        //   +0x1C: bx lr
++        let mut program = program(&[
++            0xE28F_E004, // +0x00: add lr, pc, #4 (BASE + 0x0C)
++            0x0A00_0004, // +0x04: beq BASE + 0x1C
++            0xE1A0_0000, // +0x08: nop
++            0xE28F_E004, // +0x0C: add lr, pc, #4 (BASE + 0x18)
++            0xE12F_FF1E, // +0x10: bx lr
++            0xE3A0_0001, // +0x14: mov r0, #1
++            0xE3A0_0002, // +0x18: mov r0, #2
++            0xE12F_FF1E, // +0x1C: bx lr
++        ]);
++        program.seeds.push((BASE + 0x14, Source::Pointer));
++        let analysis = analyze(&program);
++        assert!(analysis.functions[&BASE].labels.contains(&(BASE + 0x0C)));
++        assert!(analysis.functions[&(BASE + 0x14)].labels.contains(&(BASE + 0x18)));
++    }
+ }

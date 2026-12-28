@@ -1,0 +1,13 @@
+--- a/src/host/android.cpp
++++ b/src/host/android.cpp
+@@ -96,8 +96,8 @@
+   jobject activity = static_cast<jobject>(SDL_GetAndroidActivity());
+   if (!env || !activity) return;
+   // the app's own class loader: FindClass from this thread sees the system's classes only
+-  jobject loader = env->CallObjectMethod(activity, env->GetMethodID(env->FindClass("java/lang/Class"), "getClassLoader",
+-                                         "()Ljava/lang/ClassLoader;"), env->GetObjectClass(activity));
++  jobject loader = env->CallObjectMethod(env->GetObjectClass(activity), env->GetMethodID(env->FindClass("java/lang/Class"),
++                                         "getClassLoader", "()Ljava/lang/ClassLoader;")); // the class's, not the activity's
+   jstring name = env->NewStringUTF("fr.portnatif.ctrnative.Maj");
+   jclass maj = loader ? static_cast<jclass>(env->CallObjectMethod(loader, env->GetMethodID(env->FindClass("java/lang/ClassLoader"),
+                                             "loadClass", "(Ljava/lang/String;)Ljava/lang/Class;"), name)) : nullptr;

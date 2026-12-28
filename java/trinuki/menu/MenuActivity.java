@@ -1,0 +1,460 @@
+package trinuki.menu;
+
+import android.Manifest;
+import android.app.Activity;
+import android.app.ActivityManager;
+import android.content.ActivityNotFoundException;
+import android.content.Intent;
+import android.content.SharedPreferences;
+import android.content.pm.PackageManager;
+import android.database.Cursor;
+import android.net.Uri;
+import android.os.Build;
+import android.os.Bundle;
+import android.os.Handler;
+import android.os.ParcelFileDescriptor;
+import android.provider.OpenableColumns;
+import android.view.View;
+import android.view.WindowInsets;
+import android.view.WindowInsetsController;
+import android.view.WindowManager;
+
+import fr.portnatif.ctrnative.Maj;
+
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileNotFoundException;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.text.Normalizer;
+import java.text.SimpleDateFormat;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Date;
+import java.util.List;
+import java.util.Locale;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+
+// The app's first screen, in place of the engine's own menu (whose "Add" copies nothing on Android). It writes
+// menu.txt, which the engine reads to run a game at once (src/host/android.cpp), and runs it in a process of its own.
+// The engine, at the game's end, starts the app again: this menu, on that game's page.
+public final class MenuActivity extends Activity {
+  static final String GAME = "trinuki.menu.GAME"; // extra: the page of that game
+  private static final int OPEN_ROM = 1, WRITE_ZIP = 2, OPEN_ZIP = 3;
+  private static final int LEARN_IN_A_ROW = 12; // stops learnt in a row before the player is asked
+  private static final String RUNNING = "running.txt";
+  private final Handler handler = new Handler();
+  private MenuView view;
+  private String pending; // the game whose zip is being picked
+  private boolean visible;
+
+  @Override protected void onCreate(Bundle saved) {
+    super.onCreate(saved);
+    Settings.displayRate(getWindowManager().getDefaultDisplay());
+    view = new MenuView(this);
+    setContentView(view);
+    getWindow().getAttributes().layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
+    fullScreen();
+    view.open(new HomePage(view));
+    if (Game.base(this) == null) {
+      Dialog.notice(view, "Storage not available", "This device's storage did not answer. Close the app and open it again.");
+      return;
+    }
+    new Thread(() -> Maj.chercher(this, version())).start(); // the console's system data, put where the games look for it
+    if (saved != null) pending = saved.getString("pending");
+    else openRequested(getIntent());
+    if (Work.busy() && !(view.page() instanceof GamePage)) view.open(new PreparationPage(view));
+  }
+
+  @Override protected void onSaveInstanceState(Bundle b) {
+    super.onSaveInstanceState(b);
+    b.putString("pending", pending);
+  }
+
+  @Override protected void onNewIntent(Intent i) {
+    super.onNewIntent(i);
+    setIntent(i);
+    openRequested(i);
+  }
+
+  // a shortcut's game: only the name of a game that is there
+  private void openRequested(Intent i) {
+    String name = i == null ? null : i.getStringExtra(GAME);
+    if (name == null) return;
+    i.removeExtra(GAME);
+    if (game(name) != null) {
+      keep("last", name);
+      view.replace(new GamePage(view, name));
+    } else {
+      view.replace();
+      Dialog.notice(view, "This game is no longer here", "It was removed from the app. To play it again, add its ROM again: the shortcut will work again.");
+    }
+  }
+
+  @Override protected void onResume() {
+    super.onResume();
+    visible = true;
+    view.requestFocus();
+    Work.listen(this::moved);
+    clock();
+    backFromGame();
+    moved();
+  }
+
+  @Override protected void onPause() {
+    super.onPause();
+    visible = false;
+    Work.listen(null);
+    handler.removeCallbacksAndMessages(null);
+  }
+
+  @Override public void onWindowFocusChanged(boolean has) {
+    super.onWindowFocusChanged(has);
+    if (has) fullScreen();
+  }
+
+  private void fullScreen() {
+    if (Build.VERSION.SDK_INT >= 30) {
+      getWindow().setDecorFitsSystemWindows(false);
+      WindowInsetsController c = getWindow().getInsetsController();
+      if (c == null) return;
+      c.hide(WindowInsets.Type.systemBars());
+      c.setSystemBarsBehavior(WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
+    } else {
+      getWindow().getDecorView().setSystemUiVisibility(View.SYSTEM_UI_FLAG_FULLSCREEN | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION | View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+          | View.SYSTEM_UI_FLAG_LAYOUT_STABLE | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION);
+    }
+  }
+
+  private void clock() { // the status bar's: time, battery, free space
+    File base = Game.base(this);
+    view.freeSpace = base == null ? "" : SaveFiles.sizeText(base.getUsableSpace()) + " free";
+    view.invalidate();
+    handler.postDelayed(this::clock, 10_000);
+  }
+
+  // ---- small services to the pages ----
+
+  private SharedPreferences notes() { return getSharedPreferences("menu", MODE_PRIVATE); }
+  String remember(String key, String fallback) { return notes().getString(key, fallback); }
+  void keep(String key, String value) { notes().edit().putString(key, value).apply(); }
+
+  String version() {
+    try {
+      return getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
+    } catch (PackageManager.NameNotFoundException e) {
+      return "?";
+    }
+  }
+
+  private Game game(String name) {
+    if (!Game.validName(name)) return null;
+    for (Game j : Game.all(this)) if (j.name.equals(name)) return j;
+    return null;
+  }
+
+  // ---- a ROM added ----
+
+  void chooseRom() {
+    if (Work.busy()) {
+      view.open(new PreparationPage(view));
+      Dialog.notice(view, "One at a time", "Wait for this to finish before adding another game.");
+      return;
+    }
+    // no filter: .3ds and .cci have no type Android knows
+    request(new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*"), OPEN_ROM);
+  }
+
+  private void request(Intent i, int requestCode) {
+    try {
+      startActivityForResult(i, requestCode);
+    } catch (ActivityNotFoundException e) {
+      Dialog.notice(view, "No file picker", "This device does not have Android's Files app, or it is disabled.");
+    }
+  }
+
+  @Override protected void onActivityResult(int requestCode, int result, Intent data) {
+    super.onActivityResult(requestCode, result, data);
+    Uri uri = result == RESULT_OK && data != null ? data.getData() : null;
+    if (uri == null) return;
+    if (requestCode == OPEN_ROM) {
+      if (Work.busy()) return;
+      new Thread(() -> { // a cloud's file may take its time to open
+        ParcelFileDescriptor f = null;
+        try {
+          f = getContentResolver().openFileDescriptor(uri, "r");
+        } catch (FileNotFoundException | RuntimeException e) {
+          // said below
+        }
+        ParcelFileDescriptor opened = f;
+        String name = nameFor(uri);
+        runOnUiThread(() -> {
+          if (opened == null) {
+            Dialog.notice(view, "The file did not open", "Android did not let us read that file. Copy the ROM to the Downloads folder and try from there.");
+            return;
+          }
+          askForNotifications();
+          Work.importRom(this, opened, name);
+          view.replace(new PreparationPage(view));
+          moved();
+        });
+      }).start();
+      return;
+    }
+    Game j = game(pending);
+    pending = null;
+    if (j == null) return;
+    if (requestCode == WRITE_ZIP)
+      withSaves(j, () -> {
+        try (OutputStream out = getContentResolver().openOutputStream(uri, "wt")) {
+          if (out == null) throw new IOException("Android did not let us write there.");
+          SaveFiles.exportZip(j, out);
+        }
+        return "The saves were exported.";
+      });
+    else if (requestCode == OPEN_ZIP) importZip(j, () -> getContentResolver().openInputStream(uri));
+  }
+
+  private String nameFor(Uri uri) {
+    try (Cursor c = getContentResolver().query(uri, new String[] {OpenableColumns.DISPLAY_NAME}, null, null, null)) {
+      if (c != null && c.moveToFirst() && c.getString(0) != null) return c.getString(0);
+    } catch (RuntimeException e) {
+      // a provider without names
+    }
+    return "ROM";
+  }
+
+  private void askForNotifications() { // Android 13+: the progress in the notifications
+    if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED)
+      requestPermissions(new String[] {Manifest.permission.POST_NOTIFICATIONS}, 0);
+  }
+
+  // ---- the work moved on, or ended ----
+
+  private void moved() {
+    if (!visible) return;
+    Work t = Work.current();
+    if (t != null && !t.ended) getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+    else getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+    if (t != null && t.ended && (t.error == null || t.cancelled)) {
+      Work.dismiss();
+      Game j = t.game == null ? null : game(t.game);
+      if (t.cancelled || j == null) {
+        if (view.page() instanceof PreparationPage) view.exit();
+      } else if (t.kind == Work.Kind.IMPORT) {
+        Shortcuts.returned(this, j);
+        keep("last", j.name);
+        view.replace();
+        ((HomePage) view.page()).choose(j.name);
+        view.replace(new GamePage(view, j.name));
+      } else if (t.after != null && seen == t) {
+        run(j, t.after);
+        return;
+      } else if (view.page() instanceof PreparationPage) view.replace(new GamePage(view, j.name));
+    }
+    if (t != null && !t.ended) seen = t;
+    if (view.page() != null && !(view.page() instanceof HomePage)) view.page().moved();
+    view.invalidate();
+  }
+  private Work seen; // the work seen under way since the menu came back: a game is started only before its player's eyes
+
+  // ---- a game prepared, started, come back from ----
+
+  void prepare(Game j) { prepare(j, null, null); }
+
+  private void prepare(Game j, String learn, List<String> after) {
+    if (Work.busy()) {
+      view.open(new PreparationPage(view));
+      if (!j.name.equals(Work.current().game)) Dialog.notice(view, "One at a time", "Wait for this to finish before preparing another game.");
+      return;
+    }
+    askForNotifications();
+    Work.prepare(this, j, learn, after);
+    view.open(new PreparationPage(view));
+    moved();
+  }
+
+  /** The player's own start: with the settings as they are now. */
+  void startGame(Game j) {
+    if (Work.busy()) {
+      Dialog.notice(view, "Wait for the preparation", "Another game is being prepared and uses almost all the memory. Start this one when it is done.");
+      return;
+    }
+    notes().edit().remove("learned").apply();
+    run(j, Settings.of(this, j).variables());
+  }
+
+  private void run(Game j, List<String> variables) {
+    File base = Game.base(this);
+    try {
+      if (!j.saves().isDirectory() && !j.saves().mkdirs()) throw new IOException("the saves folder was not created");
+      // these two would send the engine elsewhere: its own menu, a test's game
+      new File(base, "apprendre.txt").delete();
+      new File(base, "jeu.txt").delete();
+      SaveFiles.write(new File(base, "menu.txt"), j.name + "\n" + String.join("\n", variables) + "\n");
+      SaveFiles.write(new File(getFilesDir(), RUNNING), j.name + "\n");
+    } catch (IOException e) {
+      Dialog.notice(view, "The game did not start", "Could not write to storage: " + e.getMessage());
+      return;
+    }
+    keep("last", j.name);
+    Intent i = new Intent().setClassName(this, "trinuki.menu.GameActivity");
+    i.putExtra("fps", variables.stream().anyMatch(v -> v.startsWith("CTRN_RATE_FRAMES=") && v.length() > 17));
+    i.putExtra("touch", Settings.of(this, j).value("touch"));
+    startActivity(i);
+  }
+
+  /** The game on now, from its marker, while its process lives; null: none. */
+  static String runningNow(Activity a) {
+    String note = SaveFiles.text(new File(a.getFilesDir(), RUNNING));
+    if (note == null) return null;
+    List<ActivityManager.RunningAppProcessInfo> live = a.getSystemService(ActivityManager.class).getRunningAppProcesses();
+    if (live != null) for (ActivityManager.RunningAppProcessInfo p : live) if (p.processName.endsWith(":game")) return note.split("\n")[0];
+    return null;
+  }
+
+  static void ended(Activity a) { // the player left the game: no other word needed
+    try {
+      File f = new File(a.getFilesDir(), RUNNING);
+      String note = SaveFiles.text(f);
+      if (note != null) SaveFiles.write(f, note.split("\n")[0] + "\nexited\n");
+    } catch (IOException e) {
+      // the menu will say the game closed
+    }
+  }
+
+  private void backFromGame() {
+    File note = new File(getFilesDir(), RUNNING), lesson = new File(Game.base(this), "apprendre.txt");
+    if (!note.isFile() && !lesson.isFile()) return;
+    if (runningNow(this) != null) { // its process is on its way out
+      handler.postDelayed(this::backFromGame, 300);
+      return;
+    }
+    String[] said = String.valueOf(SaveFiles.text(note)).split("\n");
+    note.delete();
+    if (lesson.isFile()) {
+      String[] l = String.valueOf(SaveFiles.text(lesson)).split("\n");
+      lesson.delete();
+      Game j = game(l[0].trim());
+      if (j != null && l.length > 1) {
+        learn(j, l[1].trim(), new ArrayList<>(Arrays.asList(l).subList(2, l.length)));
+        return;
+      }
+    }
+    Game j = game(said[0]);
+    if (j == null) return;
+    if (!(view.page() instanceof GamePage && ((GamePage) view.page()).name().equals(j.name))) view.replace(new GamePage(view, j.name));
+    else view.page().moved();
+    if (said.length > 1) return;
+    // host.log's last word: why it stopped
+    Matcher m = Pattern.compile("\\[host\\] stopped after (\\d+) frames: (.*)").matcher(SaveFiles.tail(new File(Game.base(this), "host.log"), 16384));
+    String reason = null;
+    while (m.find()) reason = m.group(2);
+    if (reason == null) Dialog.notice(view, "The game closed suddenly", "The engine stopped without saying why. The log is in host.log, in the app's folder.");
+    else if (!reason.equals("the game exited") && !reason.equals("the window was closed"))
+      Dialog.notice(view, "The game stopped", "The engine said: “" + reason + "”. The full log is in host.log, in the app's folder.");
+  }
+
+  // the game reached code not translated yet: learnt, compiled, and the game on again with the same settings
+  private void learn(Game j, String reason, List<String> variables) {
+    int times = notes().getInt("learned", 0) + 1;
+    notes().edit().putInt("learned", times).apply();
+    view.replace(new GamePage(view, j.name));
+    Runnable goes = () -> prepare(j, reason, variables);
+    if (times % LEARN_IN_A_ROW != 0) {
+      goes.run();
+      return;
+    }
+    view.ask(new Dialog(view, "Keep learning?", "The game has stopped " + times + " times in a row at code not translated yet. Each one takes a new compilation.")
+        .button("Stop", Art.GREY, null).button("Continue", 0xFF0B7F59, goes));
+  }
+
+  void removeGame(Game j) {
+    if (Work.busy() && j.name.equals(Work.current().game)) {
+      Dialog.notice(view, "The game is being prepared", "Cancel the preparation before removing it.");
+      return;
+    }
+    long bytes = 0;
+    for (File f : SaveFiles.walk(j.folder)) bytes += f.length();
+    view.ask(new Dialog(view, "Remove “" + j.rom.title + "”?", "The copy of the ROM and the compiled game leave this device (" + SaveFiles.sizeText(bytes)
+        + "). Saves and settings are kept for when you add the game again.")
+        .button("Cancel", Art.GREY, null).button("Remove", Art.RED, () -> {
+          Shortcuts.ended(this, j);
+          new Thread(() -> { // hundreds of compiled files may go
+            j.removeGame(this);
+            runOnUiThread(() -> view.replace());
+          }).start();
+        }));
+  }
+
+  void createShortcut(Game j) {
+    if (!Shortcuts.make(this, j))
+      Dialog.notice(view, "Shortcuts not supported", "This device's home screen does not accept shortcuts made by apps.");
+  }
+
+  // ---- the saves ----
+
+  void exportSaves(Game j) {
+    pending = j.name;
+    String title = Normalizer.normalize(j.rom.title, Normalizer.Form.NFD).replaceAll("[^A-Za-z0-9]+", "-").replaceAll("^-|-$", "");
+    request(new Intent(Intent.ACTION_CREATE_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("application/zip")
+        .putExtra(Intent.EXTRA_TITLE, "saves-" + title + "-" + new SimpleDateFormat("yyyy-MM-dd", Locale.ROOT).format(new Date()) + ".zip"), WRITE_ZIP);
+  }
+
+  void importSaves(Game j) {
+    pending = j.name;
+    request(new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*"), OPEN_ZIP);
+  }
+
+  void restoreSaves(Game j, File backup) { importZip(j, () -> new FileInputStream(backup)); }
+
+  void eraseSaves(Game j) {
+    withSaves(j, () -> {
+      if (SaveFiles.backUp(j) == null) return "There were no saves.";
+      SaveFiles.erase(j.saves());
+      return "The saves were deleted. The backup is in the list.";
+    });
+  }
+
+  private interface Source { InputStream open() throws IOException; }
+
+  private void importZip(Game j, Source from) {
+    withSaves(j, () -> {
+      try (InputStream in = from.open()) {
+        if (in == null) throw new IOException("The file did not open.");
+        int n = SaveFiles.importZip(j, in);
+        return n == 1 ? "1 save file is now in the game." : n + " save files are now in the game.";
+      }
+    });
+  }
+
+  private interface Done { String act() throws IOException; }
+
+  private boolean moving;
+
+  private void withSaves(Game j, Done f) { // away from the screen's thread, one at a time, the page brought up to date
+    if (moving) return;
+    moving = true;
+    new Thread(() -> {
+      String said, title = "Done";
+      try {
+        said = f.act();
+      } catch (IOException | RuntimeException e) {
+        title = "It did not work";
+        said = e.getMessage() == null ? e.toString() : e.getMessage();
+      }
+      String a = title, b = said;
+      runOnUiThread(() -> {
+        moving = false;
+        if (isDestroyed()) return;
+        if (view.page() instanceof SavesPage) {
+          view.page().arrive();
+          view.page().rebuild();
+        }
+        Dialog.notice(view, a, b);
+      });
+    }, "saves").start();
+  }
+}

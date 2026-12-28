@@ -1,0 +1,99 @@
+diff --git a/src/discover.rs b/src/discover.rs
+index e63dd78..56a8ff6 100644
+--- a/src/discover.rs
++++ b/src/discover.rs
+@@ -668,9 +668,13 @@ impl Discovery<'_> {
+     }
+ 
+     /// add pc, pc, rm lsl 2 jumps into a run of branches that starts with
+-    /// the default case right after it.
++    /// the default case right after it, or into an unrolled loop.
+     fn branch_table(&mut self, address: u32, blocks: &mut Vec<u32>) {
+         self.analysis.jump_tables += 1;
++        let case = self.text.read32(address + 8).map(|word| arm::decode(word, address + 8));
++        if !matches!(case, Some(Instruction { condition: arm::ALWAYS, flow: Flow::Branch { link: false, .. } })) {
++            return self.unrolled_loop(address, blocks);
++        }
+         let mut entry = address + 4;
+         while let Some(word) = self.text.read32(entry) {
+             match arm::decode(word, entry) {
+@@ -683,6 +687,50 @@ impl Discovery<'_> {
+         }
+     }
+ 
++    /// the loop's turns not needed are jumped over: GCC's divisions
++    /// (libgcc's lib1funcs.S) have 32 of 3 instructions, which rm counts,
++    /// tripled just before by add rm, rm, rm lsl 1. a turn starts at each
++    /// multiple, at every instruction when no such add is seen, up to the
++    /// end of the straight code.
++    fn unrolled_loop(&mut self, address: u32, blocks: &mut Vec<u32>) {
++        const LONGEST: u32 = 256;
++        blocks.push(address + 4); // the jump may be conditional
++        let Some(jump) = self.text.read32(address) else { return };
++        let rm = jump & 0xF;
++        let step = (1..=4)
++            .filter_map(|back| address.checked_sub(back * 4).and_then(|previous| self.text.read32(previous)))
++            .find_map(|word| {
++                // add rm, rm, rm lsl n, whatever its condition
++                let scaled = word & 0x0FFF_F07F == 0x0080_0000 | rm << 16 | rm << 12 | rm;
++                (scaled && word >> 28 != 0xF).then(|| 1 + (1 << (word >> 7 & 0x1F).min(6)))
++            })
++            .unwrap_or(1);
++        for turn in 0..LONGEST {
++            let target = address + 8 + turn * 4;
++            let Some(word) = self.text.read32(target) else { break };
++            let Instruction { condition, flow } = arm::decode(word, target);
++            if matches!(flow, Flow::Undefined) {
++                break;
++            }
++            if turn % step == 0 {
++                blocks.push(target);
++            }
++            let leaves = matches!(
++                flow,
++                Flow::Return
++                    | Flow::IndirectJump
++                    | Flow::JumpTable
++                    | Flow::Branch { link: false, .. }
++                    | Flow::BranchRegister { link: false, .. }
++                    | Flow::AddressTable { .. }
++                    | Flow::LoadPcLiteral { .. }
++            );
++            if leaves && condition == arm::ALWAYS {
++                break;
++            }
++        }
++    }
++
+     /// ldr pc, [pc, rm lsl 2] loads its target from the table of addresses
+     /// right after the default branch. its size comes from the cmp just
+     /// before it, or failing that from how far the entries keep pointing
+@@ -811,6 +859,28 @@ mod tests {
+         assert_eq!(labels, [0, 8, 0xC, 0x10, 0x18, 0x1C, 0x20]);
+     }
+ 
++    #[test]
++    fn an_unrolled_division_can_be_entered_at_every_turn() {
++        let analysis = analyze_words(&[
++            0xE273_301F, // rsbs r3, r3, 31
++            0x1083_3083, // addne r3, r3, r3 lsl 1
++            0xE3A0_2000, // mov r2, 0
++            0x108F_F103, // addne pc, pc, r3 lsl 2
++            0xE320_F000, // nop
++            0xE150_0F81, // cmp r0, r1 lsl 31
++            0xE0A2_2002, // adc r2, r2, r2
++            0x2040_0F81, // subcs r0, r0, r1 lsl 31
++            0xE150_0F01, // cmp r0, r1 lsl 30
++            0xE0A2_2002, // adc r2, r2, r2
++            0x2040_0F01, // subcs r0, r0, r1 lsl 30
++            0xE1A0_0002, // mov r0, r2, where no turn is left
++            0xE12F_FF1E, // bx lr
++        ]);
++        let labels: Vec<_> = analysis.functions[&BASE].labels.iter().map(|l| l - BASE).collect();
++        assert_eq!(labels, [0, 0x10, 0x14, 0x20, 0x2C]);
++        assert_eq!(analysis.count(Byte::Code), 13 * 4);
++    }
++
+     #[test]
+     fn an_address_table_is_sized_by_its_compare() {
+         let analysis = analyze_words(&[

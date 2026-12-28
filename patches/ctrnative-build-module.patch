@@ -1,0 +1,62 @@
+--- a/tools/build_module.py	2026-12-27 18:41:51.068003966 +0000
++++ b/tools/build_module.py	2026-12-27 18:41:51.069928833 +0000
+@@ -39,12 +39,22 @@
+     return h.hexdigest()
+ 
+ 
++def memory_jobs(cores):
++    """as many compilers at once as the free memory holds (the largest file takes about 250 MB): past it, Android kills
++    them, or the app. Two at least"""
++    try:
++        free = next(int(l.split()[1]) for l in open("/proc/meminfo") if l.startswith("MemAvailable:")) // 1024
++    except (OSError, StopIteration):
++        return cores
++    return max(min(cores, 2), min(cores, free * 2 // 3 // 300))
++
++
+ def main():
+     parser = argparse.ArgumentParser(description=__doc__)
+     parser.add_argument("recomp", type=Path)
+     parser.add_argument("module", type=Path)
+     parser.add_argument("--compiler", default="clang")
+-    parser.add_argument("--jobs", type=int, default=os.cpu_count() or 4)
++    parser.add_argument("--jobs", type=int, default=memory_jobs(os.cpu_count() or 4))
+     parser.add_argument("--flags", default="", help="more compiler flags, e.g. \"-O3 -mcpu=cortex-a710\" for a target")
+     args = parser.parse_args()
+     recomp, module = args.recomp.resolve(), args.module.resolve()
+@@ -76,6 +86,7 @@
+         else:
+             todo.append((source, obj, h))
+     print(f"{len(files)} objects kept, {len(todo)} to compile", flush=True)
++    print(f"{args.jobs} at a time", flush=True)
+ 
+     def compile_one(item):
+         source, obj, h = item
+@@ -88,7 +99,7 @@
+                            stdout=out, stderr=subprocess.STDOUT, check=True)
+         return source.name, h
+ 
+-    failed = []
++    failed, killed = [], []
+     with concurrent.futures.ThreadPoolExecutor(args.jobs) as pool:
+         for job in concurrent.futures.as_completed([pool.submit(compile_one, t) for t in todo]):
+             try:
+@@ -96,7 +107,17 @@
+                 files[name] = h
+                 print("compiled", name, flush=True)
+             except subprocess.CalledProcessError as error:
+-                failed.append(Path(error.cmd[-3]).name)
++                name = Path(error.cmd[-3]).name
++                # ended by a signal, without a word: the system was short of memory
++                (killed if error.returncode < 0 else failed).append(name)
++    for item in [t for t in todo if t[0].name in killed]:  # those again, alone
++        print("compiled alone, stopped by the system before:", item[0].name, flush=True)
++        try:
++            name, h = compile_one(item)
++            files[name] = h
++            print("compiled", name, flush=True)
++        except subprocess.CalledProcessError:
++            failed.append(item[0].name)
+     cache_path.write_text(json.dumps({"key": key, "files": files}, indent=1))  # what compiled is kept
+     if failed:  # the first one's errors shown: a report then says why (often the same for every file)
+         print((objects / (Path(failed[0]).stem + ".log")).read_text(encoding="utf-8", errors="replace")[:3000], flush=True)
