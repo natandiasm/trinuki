@@ -14,6 +14,7 @@ set(CMAKE_POSITION_INDEPENDENT_CODE ON) # the static parts go into the shared li
 # Engine core: pure modules, no graphics API.
 add_library(picanative STATIC
   src/color.cpp
+  src/geometry.cpp
   src/pica.cpp
   src/shadergen_vertex.cpp
   src/shadergen_files.cpp

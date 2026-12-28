@@ -1389,7 +1389,38 @@ wgpu::RenderPipeline Renderer::pipeline(const draw::Config& c, const pica::Shade
 }
 
 
-void Renderer::record(const pica::State& state, bool indexed, const std::vector<pica::CommandProcessor::Vertex>* immediate) {
+// The geometry shader runs on the CPU, and the vertex shader before it: its input is whole primitives and its output has
+// no fixed size, for which WebGPU has no stage; a compute pass for each such draw (they are small: particles, outlines)
+// would cost a phone more than the work itself. The triangles are then drawn as vertices sent in immediate mode, by a
+// program that hands its inputs on: everything past the shaders is as for any draw
+static const pica::ShaderUnit& hand_on() {
+  static const pica::ShaderUnit unit = [] {
+    pica::ShaderUnit u;
+    for (uint32_t i = 0; i < geometry::kOutputs; ++i) u.program[i] = 0x13u << 26 | i << 21 | i << 12; // mov o[i], v[i]
+    u.program[geometry::kOutputs] = 0x22u << 26;                                                     // end
+    u.descriptors[0] = 0x1Bu << 5 | 0xF;                                                             // .xyzw to all
+    return u;
+  }();
+  return unit;
+}
+
+void Renderer::record_geometry(const pica::State& state, bool indexed, const std::vector<pica::CommandProcessor::Vertex>* immediate) {
+  std::vector<pica::CommandProcessor::Vertex> made;
+  {
+    Timed timed{stats_.record};
+    // what the shader leaves in its unit (its inputs among the uniforms, b15) is there for the next draw
+    geometry::run(state, processor_.state().gs, geometry_, memory_, indexed, immediate, made);
+    const pica::ShaderUnit& unit = hand_on();
+    if (const uint64_t program = shadergen::program_key(unit); !translations_.count(program))
+      translations_.emplace(program, shadergen::vertex_function(unit, "vsu"));
+  }
+  if (made.empty()) ++stats_.draws, ++stats_.skipped;
+  else record(state, false, &made, true);
+}
+
+void Renderer::record(const pica::State& state, bool indexed, const std::vector<pica::CommandProcessor::Vertex>* immediate, bool handed_on) {
+  if (!handed_on && (state.regs[0x229] & 3) == 2) return record_geometry(state, indexed, immediate);
+  const pica::ShaderUnit& vs = handed_on ? hand_on() : state.vs;
   ++stats_.draws;
   Timed timed{stats_.record};
   // the lookup tables' buffer could not take one more set: the draws so far sent with it, then it starts over
@@ -1410,11 +1441,11 @@ void Renderer::record(const pica::State& state, bool indexed, const std::vector<
   }
   // immediate vertices: one array of their attributes as floats, each attribute
   // to the input the shader's permutation names, the others zero (as the reference)
-  const uint32_t attributes = (r[0x242] & 0xF) + 1;
+  const uint32_t attributes = handed_on ? geometry::kOutputs : (r[0x242] & 0xF) + 1;
   vertex::Layout layout;
   if (immediate) {
     vertex::Loader loader{0, 0, attributes * 16, attributes * 16, {}};
-    const uint64_t map = r[pica::kRegVsBlock + 0x0B] | uint64_t{r[pica::kRegVsBlock + 0x0C]} << 32;
+    const uint64_t map = handed_on ? 0xFEDCBA9876543210ull : r[pica::kRegVsBlock + 0x0B] | uint64_t{r[pica::kRegVsBlock + 0x0C]} << 32;
     for (uint32_t id = 0; id < attributes; ++id)
       loader.fields.push_back({id * 16, vertex::Float, 4, static_cast<uint32_t>(map >> (id * 4) & 0xF)});
     layout.loaders.push_back(std::move(loader));
@@ -1423,7 +1454,11 @@ void Renderer::record(const pica::State& state, bool indexed, const std::vector<
     layout = vertex::decode(state);
   }
   draw::Config config = draw::configure(state, layout);
-  config.forget_inputs(inputs_of(config.program, state.vs));
+  if (handed_on) {
+    config.program = shadergen::program_key(vs), config.entry = vs.entry_point;
+    config.output_mask = (1u << geometry::kOutputs) - 1, config.topology = 0;
+  }
+  config.forget_inputs(inputs_of(config.program, vs));
   const uint32_t count = immediate ? static_cast<uint32_t>(immediate->size()) : r[0x228];
   uint32_t corners = 0;
   if (config.topology == 1 || config.topology == 2) corners = count >= 3 ? (count - 2) * 3 : 0;
@@ -1577,20 +1612,20 @@ void Renderer::record(const pica::State& state, bool indexed, const std::vector<
   }
 
   d.depth_used = config.depth_test != 0 || config.depth_write || config.stencil;
-  d.pipeline = pipeline_for(config, state.vs, du);
+  d.pipeline = pipeline_for(config, vs, du);
   if (!d.pipeline) {
     ++stats_.skipped;
     return;
   }
 
-  if (between_) d.reads = &reads_of(config.program, state.vs);
+  if (between_) d.reads = &reads_of(config.program, vs);
   // the uniform blocks; one the same as the last draw's is that one again (consecutive draws often share
   // all their constants): less to copy and to send
   {
     uint8_t vsu[kVsUniformsSize] = {};
-    for (int i = 0; i < 96; ++i) std::memcpy(vsu + i * 16, state.vs.float_uniforms[i].data(), 16);
-    for (int i = 0; i < 4; ++i) std::memcpy(vsu + 96 * 16 + i * 4, state.vs.int_uniforms[i].data(), 4);
-    const uint32_t bools = state.vs.bool_uniforms;
+    for (int i = 0; i < 96; ++i) std::memcpy(vsu + i * 16, vs.float_uniforms[i].data(), 16);
+    for (int i = 0; i < 4; ++i) std::memcpy(vsu + 96 * 16 + i * 4, vs.int_uniforms[i].data(), 4);
+    const uint32_t bools = vs.bool_uniforms;
     std::memcpy(vsu + 96 * 16 + 16, &bools, 4);
     if (last_vs_offset_ != UINT32_MAX && std::memcmp(uniforms_.data() + last_vs_offset_, vsu, sizeof vsu) == 0) {
       d.vs_offset = last_vs_offset_;

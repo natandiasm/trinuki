@@ -2,6 +2,7 @@
 
 #include "picanative/pace.hpp"
 #include "picanative/draw.hpp"
+#include "picanative/geometry.hpp"
 #include "picanative/gpu.hpp"
 #include "picanative/memory.hpp"
 #include "picanative/pica.hpp"
@@ -147,8 +148,12 @@ private:
   struct Texture;
   struct PendingDraw;
 
-  // a draw; with immediate, of those vertices rather than the arrays
-  void record(const pica::State& state, bool indexed, const std::vector<pica::CommandProcessor::Vertex>* immediate = nullptr);
+  // a draw; with immediate, of those vertices rather than the arrays; with handed_on, they are a geometry shader's
+  void record(const pica::State& state, bool indexed, const std::vector<pica::CommandProcessor::Vertex>* immediate = nullptr,
+              bool handed_on = false);
+  // one with a geometry shader: that and the vertex shader on the CPU, then the triangles they made
+  void record_geometry(const pica::State& state, bool indexed, const std::vector<pica::CommandProcessor::Vertex>* immediate);
+  geometry::Unit geometry_;
   // runs the pending work; with write_back, every surface drawn goes back to memory
   void flush(bool write_back);
   // runs the pending work, and writes back the surfaces listed
