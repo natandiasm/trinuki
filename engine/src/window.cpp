@@ -259,10 +259,12 @@ struct pn_window {
   wgpu::TextureFormat format = wgpu::TextureFormat::Undefined;
   int width = 0, height = 0;
   wgpu::PresentMode mode = wgpu::PresentMode::Fifo;
-  wgpu::RenderPipeline pipeline, picture_pipeline;
-  wgpu::RenderPipeline plain_pipeline, plain_picture_pipeline; // with no filter nor effect
-  wgpu::RenderPipeline enlarged_pipeline;
-  wgpu::Texture plain[4]; // what plain_pipeline draws into, a slot's: the screen at the console's size
+  // from the game's memory, and from a picture on the GPU: whole; red alone, green and blue (an anaglyph's eyes); with
+  // no filter nor effect. Made at the first use (screen_pipeline): few games need more than the last
+  wgpu::RenderPipeline screen_pipelines[2][4];
+  wgpu::ShaderModule screen_modules[2];
+  wgpu::RenderPipeline enlarged_pipeline; // over the window, what a plain one drew
+  wgpu::Texture plain[4]; // what the plain one from the memory draws into, a slot's: the screen at the console's size
   wgpu::Sampler smooth;
   wgpu::Buffer upload[4]; // per screen, and the top's right eye
   uint32_t upload_size[4] = {};
@@ -333,7 +335,6 @@ struct pn_window {
   uint32_t filter = 0, effects = 0; // pn_window_set_filter
   int stereo = 0;                    // pn_window_set_stereo
   bool shot_asked = false;           // F12
-  wgpu::RenderPipeline picture_masked[2], memory_masked[2]; // red alone, green and blue: an anaglyph's eyes
   struct Rect {
     float x, y, w, h;
   };
@@ -515,66 +516,58 @@ struct pn_window {
 };
 
 namespace {
-// the pipelines that draw the screens, for the window's format (or a picture's)
-void make_pipelines(pn_window* w) {
-  gpu::Context& g = w->engine->gpu;
-  wgpu::ShaderSourceWGSL wgsl{};
-  wgsl.code = kPresentWgsl;
-  wgpu::ShaderModuleDescriptor md{};
-  md.nextInChain = &wgsl;
-  const wgpu::ShaderModule module = g.device.CreateShaderModule(&md);
+constexpr int kWhole = 0, kPlain = 3;
+
+const wgpu::RenderPipeline& screen_pipeline(pn_window* w, bool picture, int kind) {
+  wgpu::RenderPipeline& made = w->screen_pipelines[picture][kind];
+  if (made) return made;
+  const gpu::Context& g = w->engine->gpu;
+  wgpu::ShaderModule& module = w->screen_modules[picture];
+  if (!module) {
+    wgpu::ShaderSourceWGSL wgsl{};
+    wgsl.code = picture ? kPictureWgsl : kPresentWgsl;
+    wgpu::ShaderModuleDescriptor md{};
+    md.nextInChain = &wgsl;
+    module = g.device.CreateShaderModule(&md);
+  }
   wgpu::ColorTargetState target{};
-  target.format = w->format;
+  target.format = kind == kPlain && !picture ? wgpu::TextureFormat::RGBA8Unorm : w->format;
+  if (kind == 1) target.writeMask = wgpu::ColorWriteMask::Red;
+  if (kind == 2) target.writeMask = wgpu::ColorWriteMask::Green | wgpu::ColorWriteMask::Blue;
   wgpu::FragmentState fs{};
   fs.module = module;
-  fs.entryPoint = "fs";
+  fs.entryPoint = kind == kPlain ? "plain" : "fs";
   fs.targetCount = 1;
   fs.targets = &target;
   wgpu::RenderPipelineDescriptor pd{};
   pd.vertex.module = module;
   pd.vertex.entryPoint = "vs";
   pd.fragment = &fs;
-  w->pipeline = g.device.CreateRenderPipeline(&pd);
-  fs.entryPoint = "plain";
-  target.format = wgpu::TextureFormat::RGBA8Unorm;
-  w->plain_pipeline = g.device.CreateRenderPipeline(&pd);
+  return made = g.device.CreateRenderPipeline(&pd);
+}
+
+// the other pipelines that draw the window, for its format (or a picture's)
+void make_pipelines(pn_window* w) {
+  gpu::Context& g = w->engine->gpu;
+  wgpu::ShaderSourceWGSL wgsl{};
+  wgsl.code = kEnlargedWgsl;
+  wgpu::ShaderModuleDescriptor md{};
+  md.nextInChain = &wgsl;
+  wgpu::ColorTargetState target{};
   target.format = w->format;
+  wgpu::FragmentState fs{};
+  fs.module = g.device.CreateShaderModule(&md);
   fs.entryPoint = "fs";
-  {
-    wgpu::ShaderSourceWGSL enlarged_wgsl{};
-    enlarged_wgsl.code = kEnlargedWgsl;
-    wgpu::ShaderModuleDescriptor emd{};
-    emd.nextInChain = &enlarged_wgsl;
-    fs.module = pd.vertex.module = g.device.CreateShaderModule(&emd);
-    w->enlarged_pipeline = g.device.CreateRenderPipeline(&pd);
-    fs.module = pd.vertex.module = module;
-  }
-  target.writeMask = wgpu::ColorWriteMask::Red;
-  w->memory_masked[0] = g.device.CreateRenderPipeline(&pd);
-  target.writeMask = wgpu::ColorWriteMask::Green | wgpu::ColorWriteMask::Blue;
-  w->memory_masked[1] = g.device.CreateRenderPipeline(&pd);
-  target.writeMask = wgpu::ColorWriteMask::All;
-  {
-    wgpu::ShaderSourceWGSL picture_wgsl{};
-    picture_wgsl.code = kPictureWgsl;
-    wgpu::ShaderModuleDescriptor pmd{};
-    pmd.nextInChain = &picture_wgsl;
-    const wgpu::ShaderModule picture_module = g.device.CreateShaderModule(&pmd);
-    fs.module = picture_module;
-    pd.vertex.module = picture_module;
-    w->picture_pipeline = g.device.CreateRenderPipeline(&pd);
-    fs.entryPoint = "plain";
-    w->plain_picture_pipeline = g.device.CreateRenderPipeline(&pd);
-    fs.entryPoint = "fs";
-    target.writeMask = wgpu::ColorWriteMask::Red;
-    w->picture_masked[0] = g.device.CreateRenderPipeline(&pd);
-    target.writeMask = wgpu::ColorWriteMask::Green | wgpu::ColorWriteMask::Blue;
-    w->picture_masked[1] = g.device.CreateRenderPipeline(&pd);
-    target.writeMask = wgpu::ColorWriteMask::All;
-    wgpu::SamplerDescriptor sd{};
-    sd.magFilter = sd.minFilter = wgpu::FilterMode::Linear;
-    w->smooth = g.device.CreateSampler(&sd);
-  }
+  fs.targetCount = 1;
+  fs.targets = &target;
+  wgpu::RenderPipelineDescriptor pd{};
+  pd.vertex.module = fs.module;
+  pd.vertex.entryPoint = "vs";
+  pd.fragment = &fs;
+  w->enlarged_pipeline = g.device.CreateRenderPipeline(&pd);
+  wgpu::SamplerDescriptor sd{};
+  sd.magFilter = sd.minFilter = wgpu::FilterMode::Linear;
+  w->smooth = g.device.CreateSampler(&sd);
   wgpu::ShaderSourceWGSL layer_wgsl{};
   layer_wgsl.code = kLayerWgsl;
   wgpu::ShaderModuleDescriptor lmd{};
@@ -891,8 +884,6 @@ static void compose(pn_window* w, const pn_screen screens[2], const wgpu::Textur
     pn_screen s = screens[i];
     if (right) s.address = s.right;
     const int slot = i + (right ? 2 : 0); // its own upload buffer: both eyes go in one pass
-    const wgpu::RenderPipeline& picture_pipeline = mask ? w->picture_masked[mask - 1] : w->filter || w->effects ? w->picture_pipeline : w->plain_picture_pipeline;
-    const wgpu::RenderPipeline& memory_pipeline = mask ? w->memory_masked[mask - 1] : w->effects ? w->pipeline : w->plain_pipeline;
     const bool plain = !mask && !w->effects;
     const uint32_t lcd_width = i == 0 ? 400 : 320;
     const uint32_t format = s.format & 7, bpp = format == 0 ? 4 : format == 1 ? 3 : 2;
@@ -901,6 +892,7 @@ static void compose(pn_window* w, const pn_screen screens[2], const wgpu::Textur
     // drawn above the console's resolution: that picture, straight
     bool flipped = false;
     if (const wgpu::TextureView picture = renderer.picture_view(s.address, flipped)) {
+      const wgpu::RenderPipeline& picture_pipeline = screen_pipeline(w, true, mask ? mask : w->filter || w->effects ? kWhole : kPlain);
       const uint32_t parameters[4] = {flipped ? 1u : 0u, w->filter, w->effects, 0};
       const wgpu::Buffer uniform = uniform_for(slot, parameters);
       wgpu::BindGroupEntry e[3] = {};
@@ -942,6 +934,7 @@ static void compose(pn_window* w, const pn_screen screens[2], const wgpu::Textur
     wgpu::BindGroupEntry e[2] = {};
     e[0].binding = 0, e[0].buffer = source, e[0].size = (bytes + 3) & ~3u;
     e[1].binding = 1, e[1].buffer = uniform, e[1].size = sizeof parameters;
+    const wgpu::RenderPipeline& memory_pipeline = screen_pipeline(w, false, plain ? kPlain : mask); // (0: whole)
     wgpu::BindGroupDescriptor bd{};
     bd.layout = memory_pipeline.GetBindGroupLayout(0);
     bd.entryCount = 2;
