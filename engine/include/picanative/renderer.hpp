@@ -23,6 +23,7 @@
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 // Draws what the command lists describe with WebGPU.
@@ -204,6 +205,8 @@ private:
   wgpu::ComputePipeline tiled_pipeline_;
   wgpu::ComputePipeline depth_color_pipeline_;
   wgpu::TextureView depth_as_color(Surface& s);
+  wgpu::ComputePipeline color_memory_pipelines_[5]; // by ColorFormat
+  wgpu::TextureView color_as_memory(Surface& s);
   // a display transfer's shader's parameters (kTransferWgsl): the picture's size, its formats and flips, its words
   struct Shown {
     uint32_t width, height, how, words;
@@ -258,6 +261,13 @@ private:
   wgpu::ComputePipeline worker_for(const draw::Config& config, const pica::ShaderUnit& vs);
   void work_vertices(const wgpu::CommandEncoder& encoder, const std::vector<PendingDraw>& draws, const DrawBuffers& with, std::vector<uint32_t>& places);
   void keep_recipe(const Recipe& recipe);
+  enum class Pace { Unknown, Fast, Slow } pace_ = Pace::Unknown; // whole pipelines on this device (learn_pace)
+  std::unordered_set<uint64_t> wholes_made_; // on the disk, as far as is known
+  std::unordered_set<std::string> halved_;   // whole ones asked for by draws whose halves are as well
+  static bool can_be_halved(const std::string& id, uint32_t first_word);
+  void learn_pace(const std::string& id, double seconds);
+  void read_pace();
+  bool probing() const;
   wgpu::BindGroupLayout worker_layout_;
   wgpu::PipelineLayout worker_pipeline_layout_;
   wgpu::Buffer worked_; // the vertices they made for the submit under way

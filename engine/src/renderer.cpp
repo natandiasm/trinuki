@@ -801,9 +801,9 @@ wgpu::TextureView Renderer::texture(const pica::State& state, int unit, uint32_t
   // render to texture: a texture that is a color buffer the GPU holds (drawn or loaded), of the same size and
   // format, is read from the GPU as it is, without the trip through memory (finish the work, read back, encode,
   // hash, decode, send again) that cost Smash a quarter of its time. Not the buffer the draw renders into.
-  // RGBA8 only: the others would be read at 8 bits where the console has its few (PN_RTT_ALL=1 takes them,
-  // to measure); PN_NO_RTT=1 turns it off
-  static const bool rtt = std::getenv("PN_NO_RTT") == nullptr, rtt_all = std::getenv("PN_RTT_ALL") != nullptr;
+  // The GPU holds the others at 8 bits where the console has its few: a copy with those few (color_as_memory).
+  // PN_NO_RTT=1 turns it off; PN_RTT_RGBA8=1 leaves the others to memory
+  static const bool rtt = std::getenv("PN_NO_RTT") == nullptr, rtt_all = std::getenv("PN_RTT_RGBA8") == nullptr;
   if (rtt && cached_ && levels == 1 && format <= 4 && address != (r[0x11D] & 0x0FFFFFFF) << 3) {
     static constexpr ColorFormat as_buffer[5] = {ColorFormat::RGBA8, ColorFormat::RGB8, ColorFormat::RGB5A1,
                                                  ColorFormat::RGB565, ColorFormat::RGBA4};
@@ -814,6 +814,10 @@ wgpu::TextureView Renderer::texture(const pica::State& state, int unit, uint32_t
       ++stats_.rtt_seen[format];
       if (format != 0 && !rtt_all) break;
       ++stats_.textures_from_buffers;
+      if (format != 0) {
+        s->used = tick_;
+        return color_as_memory(*s);
+      }
       if (!s->view) s->view = s->texture.CreateView();
       s->used = tick_;
       return s->view;
@@ -831,7 +835,7 @@ wgpu::TextureView Renderer::texture(const pica::State& state, int unit, uint32_t
   uint32_t bytes = 0;
   for (uint32_t l = 0; l < levels; ++l) bytes += texture::size(format, std::max(width >> l, 1u), std::max(height >> l, 1u));
   // PN_RTT_LOG=1: textures over a drawn color buffer the fast way above did not take (the first 40 kinds)
-  static const bool rtt_log = std::getenv("PN_RTT_LOG") != nullptr;
+  static const bool rtt_log = std::getenv("PN_RTT_LOG") != nullptr || std::getenv("PN_LOG_SLOW") != nullptr;
   if (rtt_log)
     for (auto& [key, s] : surfaces_)
       if (s->drawn && address < s->address + s->bytes() && s->address < address + bytes) {
@@ -1400,6 +1404,7 @@ void Renderer::ending() {
 void Renderer::set_async_pipelines(bool on, bool wait) {
   async_ = on, wait_ = wait;
   if (!on) return;
+  read_pace();
   std::error_code error;
   std::filesystem::create_directories(gpu::cache_dir(), error);
   std::filesystem::remove(gpu::cache_dir() / "pace-aside", error); // an earlier version's
@@ -1417,6 +1422,43 @@ void Renderer::set_async_pipelines(bool on, bool wait) {
     std::fprintf(stderr, "[picanative] %zu pipelines that an earlier run did not finish compiling are not tried again\n", refused_.size());
 }
 
+// One that its two halves can do the work of: the vertex program in a compute pass, and its own fragment stage
+bool Renderer::can_be_halved(const std::string& id, uint32_t first_word) {
+  return !first_needed(id) && !soon_made(id) && !(first_word >> 8 & kShadowMap);
+}
+
+// Some drivers take 20 s for a vertex program and a fragment stage as one pipeline, and a second for each by itself
+// (an Adreno 619). Found out from the first one compiled, whatever the device, and kept in the cache's folder: the
+// halves then are what the game draws with. The whole ones the disk has already are there in no time, and stay in use
+void Renderer::learn_pace(const std::string& id, double seconds) {
+  constexpr double kRead = 0.1, kSlow = 4; // from the disk; compiled, others beside it or not
+  if (wholes_made_.insert(hash_of(id)).second) {
+    std::ofstream out(gpu::cache_dir() / "wholes", std::ios::binary | std::ios::app);
+    const uint64_t of = hash_of(id);
+    out.write(reinterpret_cast<const char*>(&of), 8);
+  }
+  if (pace_ != Pace::Unknown || seconds < kRead) return;
+  pace_ = seconds >= kSlow ? Pace::Slow : Pace::Fast;
+  std::ofstream(gpu::cache_dir() / "pace") << (pace_ == Pace::Slow ? "slow\n" : "fast\n");
+  std::fprintf(stderr, "[picanative] a whole pipeline took %.1f s here: %s\n", seconds, pace_ == Pace::Slow ? "drawn with in two halves" : "made whole");
+  if (pace_ != Pace::Slow) return;
+  std::erase_if(queued_, [&](const Recipe& r) {
+    if (r.id.size() < 4 || first_needed(r.id) || soon_made(r.id) || !halved_.count(r.id)) return false;
+    compiling_.erase(r.id), ++pipelines_made_;
+    return true;
+  });
+}
+
+void Renderer::read_pace() {
+  std::string said;
+  std::ifstream(gpu::cache_dir() / "pace") >> said;
+  static const char* asked = std::getenv("PN_PACE"); // slow, fast: as if it had been found so
+  if (asked && *asked) said = asked;
+  pace_ = said == "slow" ? Pace::Slow : said == "fast" ? Pace::Fast : Pace::Unknown;
+  std::ifstream in(gpu::cache_dir() / "wholes", std::ios::binary);
+  for (uint64_t of; in.read(reinterpret_cast<char*>(&of), 8);) wholes_made_.insert(of);
+}
+
 // on Dawn's threads; the draws that need it wait for it (pipeline())
 void Renderer::start_pipeline(const Recipe& recipe, bool quiet) {
   if (warming_.count(recipe.id)) return;
@@ -1430,13 +1472,15 @@ void Renderer::start_pipeline(const Recipe& recipe, bool quiet) {
     if (!ended_) std::ofstream{making}, making_.insert(making);
   }
   const std::string id = recipe.id, source = recipe.vertex + recipe.fragment;
+  const bool whole = !recipe.fragment.empty() && !recipe.state.empty() && can_be_halved(id, recipe.state[0]);
   const auto since = std::chrono::steady_clock::now();
-  const auto finished = [this, id, source, making, since, quiet](bool made, wgpu::StringView message) {
+  const auto finished = [this, id, source, making, since, quiet, whole](bool made, wgpu::StringView message) {
     // PN_LOG_SLOW: told as it is, this one among those compiling, for the app to show
     static const bool log = std::getenv("PN_LOG_SLOW") != nullptr;
     const double took = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - since).count();
     if (log && !quiet) std::fprintf(stderr, "[picanative] pipeline ready after %.0f ms (%zu compiling)\n", took, compiling_.size());
     compiling_.erase(id), ++pipelines_made_;
+    if (whole && made) learn_pace(id, took / 1000);
     std::error_code ignored;
     if (making_.erase(making)) std::filesystem::remove(making, ignored);
     if (const std::string name = making.filename().string(); suspects_.erase(name)) std::filesystem::remove(gpu::cache_dir() / ("suspect-" + name), ignored);
@@ -1715,17 +1759,25 @@ wgpu::ComputePipeline Renderer::worker_for(const draw::Config& c, const pica::Sh
   return nullptr;
 }
 
+// a whole pipeline under way that will tell how long they take here
+bool Renderer::probing() const {
+  return std::any_of(compiling_.begin(), compiling_.end(), [&](const auto& c) { return halved_.count(c.first) != 0; });
+}
+
 // the draw's own pipeline; until it is there its own fragment stage, or the general one (its state then goes in the
 // uniforms), with the vertices made before the pass by `worker`
 wgpu::RenderPipeline Renderer::pipeline_for(const draw::Config& c, const pica::ShaderUnit& vs, draw::DrawUniforms& uniforms, wgpu::ComputePipeline& worker) {
   // PN_GENERIC_ONLY=1: the general one only, for a driver that cannot compile the others; PN_NO_GENERIC=1: never;
   // PN_WORKED_ONLY=1: its own fragment stage, never the whole
   static const auto set = [](const char* name) { const char* v = std::getenv(name); return v && *v && *v != '0'; };
-  static const bool only = set("PN_GENERIC_ONLY"), never = set("PN_NO_GENERIC"), halves = set("PN_WORKED_ONLY");
-  if (never || !c.can_be_general() || (!only && !halves && !async_)) return pipeline(c, vs, wait_ ? kLongestWait : 20);
+  static const bool only = set("PN_GENERIC_ONLY"), never = set("PN_NO_GENERIC"), always = set("PN_WORKED_ONLY");
+  if (never || !c.can_be_general() || (!only && !always && !async_)) return pipeline(c, vs, wait_ ? kLongestWait : 20);
   const std::string own_id = only ? std::string() : id_of(c);
   const auto found = only ? pipelines_.end() : pipelines_.find(own_id);
   if (found != pipelines_.end() && found->second.pipeline) return use(own_id, found->second);
+  // two halves where the whole takes long to compile; until that is known, one whole at a time tells
+  const bool halves = always || (async_ && !only && c.can_be_worked() && !compiling_.count(own_id) &&
+                                 (pace_ == Pace::Slow ? !wholes_made_.count(hash_of(own_id)) : pace_ == Pace::Unknown && probing()));
   if (!only && !halves && found == pipelines_.end() && wait_)
     if (const wgpu::RenderPipeline own = pipeline(c, vs, kLongestWait)) return own;
 
@@ -1765,6 +1817,7 @@ wgpu::RenderPipeline Renderer::pipeline_for(const draw::Config& c, const pica::S
   if (!pipelines_.count(general_id)) pipeline(g, vs, 0);
   if (!only && found == pipelines_.end()) {
     if (can && !pipelines_.count(worked_id)) pipeline(w, vs, 0);
+    if (!halves && can) halved_.insert(own_id);
     if (!halves)
       if (const wgpu::RenderPipeline own = pipeline(c, vs, 0)) return own;
     // a short halt rather than an object missing, or drawn with the general one for a picture or two (a third of the
@@ -1852,7 +1905,7 @@ wgpu::RenderPipeline Renderer::pipeline(const draw::Config& c, const pica::Shade
   wgpu::RenderPipeline result;
   Recipe recipe{id, vertex_source, fragment_source, state_words(c)};
   const std::string error = gpu::checked(gpu_, [&] {
-    if (!c.worked || c.general) keep_recipe(recipe); // (its own fragment stage alone: the whole is, by then)
+    keep_recipe(recipe);
     if (!async_) {
       Described d;
       result = gpu_.device.CreateRenderPipeline(describe(recipe, d));
@@ -2801,6 +2854,57 @@ void Renderer::display_transfer(uint32_t input, uint32_t output, uint32_t input_
   }
   picanative::display_transfer(memory_, input, output, input_dimensions, output_dimensions, flags);
   forget_textures(output, output_bytes);
+}
+
+// a color buffer of fewer bits than the GPU keeps for it, as it would be read back from memory (color.cpp's encode, then
+// decode): the same texels, without a wait for the GPU
+wgpu::TextureView Renderer::color_as_memory(Surface& s) {
+  if (s.as_color && s.as_color_version == s.version) return s.as_color_view;
+  wgpu::ComputePipeline& pipeline = color_memory_pipelines_[static_cast<size_t>(s.format)];
+  if (!pipeline) {
+    static constexpr const char* kTexel[5] = {
+        "c", "vec4<u32>(c.rgb, 255u)", "vec4<u32>(e5(c.r), ((c.g >> 2u) << 2u) | (c.g >> 6u), e5(c.b), 255u)",
+        "vec4<u32>(e5(c.r), e5(c.g), e5(c.b), select(0u, 255u, c.a >= 128u))", "(c >> vec4<u32>(4u)) * 17u"};
+    const std::string source = std::string(R"(
+@group(0) @binding(0) var src: texture_2d<f32>;
+@group(0) @binding(1) var dst: texture_storage_2d<rgba8unorm, write>;
+fn e5(v: u32) -> u32 { return ((v >> 3u) << 3u) | (v >> 5u); }
+@compute @workgroup_size(8, 8) fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+  let size = textureDimensions(dst);
+  if (id.x >= size.x || id.y >= size.y) { return; }
+  let c = vec4<u32>(round(textureLoad(src, id.xy, 0) * 255.0));
+  textureStore(dst, id.xy, vec4<f32>()") + kTexel[static_cast<size_t>(s.format)] + ") / 255.0);\n}\n";
+    wgpu::ComputePipelineDescriptor cd{};
+    cd.compute.module = module(gpu_, source);
+    cd.compute.entryPoint = "main";
+    pipeline = gpu_.device.CreateComputePipeline(&cd);
+  }
+  if (!s.as_color) {
+    wgpu::TextureDescriptor td{};
+    td.size = {s.width * scale_, s.height * scale_, 1};
+    td.format = wgpu::TextureFormat::RGBA8Unorm;
+    td.usage = wgpu::TextureUsage::TextureBinding | wgpu::TextureUsage::StorageBinding;
+    s.as_color = gpu_.device.CreateTexture(&td);
+    s.as_color_view = s.as_color.CreateView();
+  }
+  submit({}); // the draws into it first, and those that read the copy as it was
+  if (!s.view) s.view = s.texture.CreateView();
+  wgpu::BindGroupEntry e[2] = {};
+  e[0].binding = 0, e[0].textureView = s.view;
+  e[1].binding = 1, e[1].textureView = s.as_color_view;
+  wgpu::BindGroupDescriptor group{};
+  group.layout = pipeline.GetBindGroupLayout(0);
+  group.entryCount = 2, group.entries = e;
+  const wgpu::CommandEncoder encoder = gpu_.device.CreateCommandEncoder();
+  const wgpu::ComputePassEncoder pass = encoder.BeginComputePass();
+  pass.SetPipeline(pipeline);
+  pass.SetBindGroup(0, gpu_.device.CreateBindGroup(&group));
+  pass.DispatchWorkgroups((s.width * scale_ + 7) / 8, (s.height * scale_ + 7) / 8);
+  pass.End();
+  const wgpu::CommandBuffer commands = encoder.Finish();
+  gpu_.queue.Submit(1, &commands);
+  s.as_color_version = s.version;
+  return s.as_color_view;
 }
 
 wgpu::TextureView Renderer::depth_as_color(Surface& s) {

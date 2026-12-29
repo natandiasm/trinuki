@@ -23,6 +23,12 @@
 
 namespace picanative {
 
+uint64_t hash_of(const std::string& id) {
+  uint64_t hash = 0xCBF29CE484222325ull;
+  for (const char c : id) hash = (hash ^ static_cast<uint8_t>(c)) * 0x100000001B3ull;
+  return hash;
+}
+
 namespace {
 
 constexpr size_t kGeneralId = 28 * 4; // draw::Config::general_key's bytes
@@ -38,12 +44,6 @@ uint64_t forced() {
 bool telling() {
   static const bool log = std::getenv("PN_LOG_SLOW") != nullptr;
   return log;
-}
-
-uint64_t hash_of(const std::string& id) {
-  uint64_t hash = 0xCBF29CE484222325ull;
-  for (const char c : id) hash = (hash ^ static_cast<uint8_t>(c)) * 0x100000001B3ull;
-  return hash;
 }
 
 uint64_t program_of(const std::string& id) { // draw::Config::key begins with it
@@ -292,7 +292,7 @@ static size_t pipelines_kept(uint64_t memory) {
 
 void Renderer::forget_old_pipelines() {
   // a draw's own fragment stage served until its whole pipeline was there: not drawn with since, it goes, however few there are
-  size_t gone = std::erase_if(pipelines_, [&](const auto& p) { return p.second.pipeline && soon_made(p.first) && p.second.used + patience() < tick_; });
+  size_t gone = std::erase_if(pipelines_, [&](const auto& p) { return pace_ != Pace::Slow && p.second.pipeline && soon_made(p.first) && p.second.used + patience() < tick_; });
   if (const size_t kept = pipelines_kept(device_memory()); pipelines_.size() > kept) {
     std::vector<std::tuple<bool, uint64_t, const std::string*>> old; // general, last used
     for (const auto& [id, made] : pipelines_)
@@ -381,8 +381,9 @@ size_t Renderer::warm_pipelines(const std::string& path) {
   for (Recipe r; in;) {
     uint32_t n = 0;
     r.at = whole;
+    uint32_t first_word = 0;
     if (!get_string(in, r.id) || !skip_string(in) || !skip_string(in) || !in.read(reinterpret_cast<char*>(&n), 4) || n != 19 ||
-        !in.seekg(n * 4, std::ios::cur) || static_cast<uint64_t>(in.tellg()) > size)
+        !in.read(reinterpret_cast<char*>(&first_word), 4) || !in.seekg((n - 1) * 4, std::ios::cur) || static_cast<uint64_t>(in.tellg()) > size)
       break;
     whole = static_cast<uint64_t>(in.tellg());
     if (first_needed(r.id)) {
@@ -394,6 +395,12 @@ size_t Renderer::warm_pipelines(const std::string& path) {
         continue;
       }
     }
+    // the halves where whole ones are slow to make, but for those made already; the whole ones elsewhere (learn_pace)
+    if (pace_ == Pace::Slow ? can_be_halved(r.id, first_word) && !wholes_made_.count(hash_of(r.id)) : soon_made(r.id)) {
+      recipes_known_.insert(r.id);
+      continue;
+    }
+    if (pace_ == Pace::Unknown && can_be_halved(r.id, first_word)) halved_.insert(r.id); // dropped if they prove slow
     if (recipes_known_.insert(r.id).second && !pipelines_.count(r.id) && !compiling_.count(r.id)) found.push_back(r);
   }
   in.close();
@@ -552,6 +559,7 @@ void Renderer::start_later() {
     Recipe r = std::move(later_.front());
     later_.pop_front();
     if (pipelines_.count(r.id) || compiling_.count(r.id)) continue;
+    if (pace_ == Pace::Slow && halved_.count(r.id) && !wholes_made_.count(hash_of(r.id))) continue;
     if (pipelines_.size() >= pipelines_kept(device_memory()) || !read_recipe(r)) return later_.clear();
     compiling_.emplace(r.id, 0);
     return start_pipeline(r, true);
