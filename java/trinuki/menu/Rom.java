@@ -11,11 +11,6 @@ import java.nio.charset.StandardCharsets;
 // What a decrypted cartridge dump (.3ds/.cci: NCSD) says of itself: title id, and its SMDH's name, publisher and icon.
 // The same reading as the engine's own menu (src/menu/menu.cpp, load_game).
 final class Rom {
-  /** The file cannot be used: the message is the player's. */
-  static final class Refused extends IOException {
-    Refused(String message) { super(message); }
-  }
-
   long id;
   String title = "", description = "", publisher = "";
   boolean newOnly; // made for the New 3DS alone: more memory, a C-stick, ZL and ZR
