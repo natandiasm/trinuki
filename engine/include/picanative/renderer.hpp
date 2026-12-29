@@ -157,6 +157,10 @@ private:
   bool behind() const; // the GPU, over the general shader
   std::chrono::steady_clock::time_point behind_at_{};
   uint64_t general_told_ = 0, general_seen_ = 0;
+  double wait_told_ = 0;
+  size_t left_told_ = 0; // shaders still to compile, as last said, and when
+  std::chrono::steady_clock::time_point left_at_{};
+  void tell_left();
   void spare_gpu();
   void rescale(uint32_t scale);
   std::chrono::steady_clock::time_point general_at_{}, spared_at_{}; // drawn with last, the scale last changed for it

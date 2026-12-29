@@ -1299,8 +1299,10 @@ bool Renderer::behind() const { return std::chrono::steady_clock::now() - behind
 
 void Renderer::gpu_took(double seconds) {
   waited_ += seconds;
-  if (stats_.general == general_told_) return; // nothing new of it in this picture
-  general_told_ = stats_.general;
+  // a game that reads what the GPU drew waits for it there, before any picture is shown
+  seconds += stats_.wait - std::exchange(wait_told_, stats_.wait);
+  if (stats_.general + stats_.worked == general_told_) return; // nothing drawn with a stand-in in this picture
+  general_told_ = stats_.general + stats_.worked;
   if (seconds >= 0.04) behind_at_ = std::chrono::steady_clock::now();
   very_late_ = seconds >= 0.06 ? very_late_ + 1 : 0;
   in_time_ = seconds < 0.03 ? in_time_ + 1 : 0;
@@ -1517,6 +1519,19 @@ void Renderer::pump_pipelines() {
     if (suspect && !warming_.empty()) return;
   }
   if (!ahead_ && queued_.empty() && warming_.empty()) start_later();
+  tell_left();
+}
+
+// PN_LOG_SLOW: how many shaders are still to come, every second until there are none, for the app to show
+void Renderer::tell_left() {
+  static const bool log = std::getenv("PN_LOG_SLOW") != nullptr;
+  if (!log || ahead_) return;
+  const size_t left = std::max(compiling_.size(), warming_.size()) + later_.size();
+  const auto now = std::chrono::steady_clock::now();
+  if (left == left_told_ && (left == 0 || now - left_at_ < std::chrono::seconds(1))) return;
+  if (left != 0 && now - left_at_ < std::chrono::milliseconds(250)) return;
+  left_told_ = left, left_at_ = now;
+  std::fprintf(stderr, "[picanative] %zu shaders left\n", left);
 }
 
 bool Renderer::wait_pipeline(const std::string& id, uint64_t nanoseconds, const std::string* other) {

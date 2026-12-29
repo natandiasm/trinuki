@@ -21,6 +21,7 @@ final class Loading extends View {
   private boolean held;
   private final boolean preparing; // the last steps of a preparation, on a page like its own
   private int seconds, enough, pieces;
+  private int most, left = -1; // the shaders that run asked for: how many at first, and still to compile
 
   Loading(GameActivity owner, String name, String doing, String leave, boolean preparing, Runnable skip) {
     super(owner);
@@ -47,6 +48,12 @@ final class Loading extends View {
     this.pieces = pieces;
   }
 
+  /** The game is over out of sight: the shaders it asked for compile. */
+  void foundShaders(int left) {
+    this.left = left;
+    most = Math.max(most, left + 1);
+  }
+
   // as PreparationPage has it
   private void drawPreparation(Canvas c) {
     float w = getWidth() / zoom, cutout = w * .36f, middle = (30 + cutout) / 2, wide = cutout - 60;
@@ -58,10 +65,10 @@ final class Loading extends View {
     float e = b.left + 40, l = b.width() - 80;
     d.text(c, "Preparing the game", e, b.top + 62, 36, Art.INK, true, Art.LEFT, l);
     float y = 12 + PreparationPage.steps(c, d, e, b.top + 112, enough > 0 ? PreparationPage.NEW_CODE : PreparationPage.SHADERS, l);
-    float part = enough > 0 ? Math.min(1, seconds / (float) enough) : ready > 0 && all > 0 ? Math.min(1, ready / (float) all) : -1;
+    float part = left >= 0 ? 1 - left / (float) most : enough > 0 ? Math.min(1, seconds / (float) enough) : ready > 0 && all > 0 ? Math.min(1, ready / (float) all) : -1;
     if (part >= 0) shown = part < shown ? part : shown + (part - shown) * .2f;
     d.bar(c, new RectF(e, y, b.right - 40, y + 38), part < 0 ? -1 : shown, SystemClock.uptimeMillis() % 1600 / 1600f);
-    String said = enough > 0 ? pieces == 0 ? "Looking for new code" : "New code: " + pieces + (pieces == 1 ? " piece" : " pieces") + " compiled"
+    String said = left >= 0 ? "New shaders: " + left + " left" : enough > 0 ? pieces == 0 ? "Looking for new code" : "New code: " + pieces + (pieces == 1 ? " piece" : " pieces") + " compiled"
         : ready > 0 ? "Compiling shaders: " + Math.min(ready, all) + " of " + all : "Getting ready…";
     d.text(c, said, e, y + 78, 27, Art.INK, true, Art.LEFT, l - 200);
     button.set(b.right - 40 - 170, y + 50, b.right - 40, y + 102);

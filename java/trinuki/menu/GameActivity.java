@@ -51,6 +51,8 @@ public final class GameActivity extends fr.portnatif.sm3dl.MainActivity {
   private static final Pattern NEW_CODE = Pattern.compile("\\[host\\] new code at ");
   private static final String CODE_MADE = "made now, the game goes on";
   private static final Pattern TRIAL = Pattern.compile("\\[host\\] trial (\\d+) of (\\d+) s, (\\d+) pieces");
+  private static final String TRIAL_SHADERS = "[host] the trial's shaders";
+  private static final Pattern TO_COME = Pattern.compile("\\[picanative\\] (\\d+) shaders left");
   private static final String KNOWN = "pipelines.pnpl.generic";
   private static final String[] LISTS = {"pipelines.pnpl", "pipelines.pnpl.own"}; // the official engine's, and that of engine/
   static final String AGAIN = "again.txt"; // for the menu: the game to start again at once
@@ -58,7 +60,7 @@ public final class GameActivity extends fr.portnatif.sm3dl.MainActivity {
   private static final int TRIES = 2;
   private static final int NO_NEWS = 120000; // ms without a word from the engine once the shaders load: given up. One alone took 20 s on a Snapdragon 695
   private static final int NO_NEWS_ONLY = 300000; // ms with no shader ready, when nobody waits to play: a slow phone takes its time
-  private static final int LOOK = 250, LINGER = 1500, STUCK = 15000, KEPT = 30, SAID = 6000; // ms; one ready sooner than KEPT was not compiled, only read
+  private static final int LOOK = 250, LINGER = 1500, STUCK = 60000, KEPT = 30, BRIEF = 1000; // ms; one ready sooner than KEPT was not compiled, only read
   private TextView fps, shaders;
   private TouchControls touch;
   private GameMenu paused;
@@ -70,10 +72,11 @@ public final class GameActivity extends fr.portnatif.sm3dl.MainActivity {
   private int toLoad, loadedOnes; // (the reader's thread's)
   private long lastNews;
   private int pieces; // of new code (the reader's thread's)
+  private boolean found; // the trial is over: the shaders it asked for compile
   private boolean only; // the shaders compiled, and back to the menu
   private Settings settings;
   private HandlerThread reader;
-  private long readBytes, lastShader, noteSince; // (the reader's thread's, as the next)
+  private long readBytes, lastShader, leftSince; // (the reader's thread's, as the next)
   private int waitedFor, made, left; // (left: still compiling, as last told)
   private boolean compiling; // the game waits for one
   private static final long SILENT = 45000;
@@ -327,7 +330,6 @@ public final class GameActivity extends fr.portnatif.sm3dl.MainActivity {
       return;
     }
     String rate = null, note = null, own = null;
-    boolean aside = false; // compiled while others draw in their place: nothing is missing, so it is said once
     for (String line : text.split("\n")) {
       Matcher m;
       if ((m = RATE.matcher(line)).find()) rate = String.format(Locale.ROOT, "%.0f FPS", Double.parseDouble(m.group(1)));
@@ -339,11 +341,13 @@ public final class GameActivity extends fr.portnatif.sm3dl.MainActivity {
       else if ((m = TOO_MUCH.matcher(line)).find()) own = m.group(1);
       else if ((m = READY.matcher(line)).find()) {
         if (Double.parseDouble(m.group(1)) >= KEPT) compiledAt = SystemClock.uptimeMillis();
-        left = Math.max(0, Integer.parseInt(m.group(2)) - 1); // (the one ready is still counted)
         if (Double.parseDouble(m.group(1)) >= KEPT) ++made;
-        else if (lastShader == 0 && note == null) continue;
-        note = left > 0 ? "Finishing shaders in the background: " + left : "Shaders ready: " + made + " new";
-        aside = true;
+      } else if ((m = TO_COME.matcher(line)).find()) {
+        left = Integer.parseInt(m.group(1));
+        if (left == 0) leftSince = 0;
+        else if (leftSince == 0) leftSince = SystemClock.uptimeMillis();
+        if (left > 0 && SystemClock.uptimeMillis() - leftSince >= BRIEF) note = "Compiling shaders: " + left + " left";
+        else if (left == 0 && lastShader != 0) note = made > 0 ? "Shaders ready: " + made + " new" : "Shaders ready";
       } else if (MADE.matcher(line).find()) {
         ++waitedFor;
         note = compilingNote();
@@ -353,10 +357,8 @@ public final class GameActivity extends fr.portnatif.sm3dl.MainActivity {
       }
     }
     long now = SystemClock.uptimeMillis();
-    boolean over = note == null && !compiling && lastShader != 0 && now - lastShader > (left > 0 ? STUCK : LINGER); // still there while some compile
-    if (note != null && lastShader == 0) noteSince = now;
+    boolean over = note == null && !compiling && lastShader != 0 && now - lastShader > (left > 0 ? STUCK : LINGER); // there as long as some compile
     if (note != null) lastShader = now;
-    boolean said = aside && now - noteSince > SAID;
     if (over) {
       lastShader = 0;
       waitedFor = made = left = 0;
@@ -370,7 +372,7 @@ public final class GameActivity extends fr.portnatif.sm3dl.MainActivity {
     runOnUiThread(() -> {
       if (shownRate != null && fps != null) fps.setText(shownRate);
       if (shownNote != null) shaders.setText(shownNote);
-      if (shownNote != null || over) shaders.setVisibility(over || said ? View.GONE : View.VISIBLE);
+      if (shownNote != null || over) shaders.setVisibility(over ? View.GONE : View.VISIBLE);
     });
   }
 
@@ -381,7 +383,16 @@ public final class GameActivity extends fr.portnatif.sm3dl.MainActivity {
     for (String line : text.split("\n")) {
       Matcher m;
       if ((m = EARLIER.matcher(line)).find()) toLoad = Integer.parseInt(m.group(1));
-      else if (READY.matcher(line).find()) ++loadedOnes;
+      else if (line.contains(TRIAL_SHADERS)) found = true;
+      else if ((m = READY.matcher(line)).find()) {
+        ++loadedOnes;
+        if (found) {
+          int more = Integer.parseInt(m.group(2)) - 1;
+          runOnUiThread(() -> {
+            if (loading != null) loading.foundShaders(more);
+          });
+        }
+      }
       else if (FIRST.matcher(line).find()) first = !only; // (out of sight then)
       else if ((m = TRIAL.matcher(line)).find()) {
         int seconds = Integer.parseInt(m.group(1)), enough = Integer.parseInt(m.group(2)), some = Integer.parseInt(m.group(3));

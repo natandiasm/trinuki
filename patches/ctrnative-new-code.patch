@@ -166,7 +166,7 @@ index dd3db0a..60dbca2 100644
    std::function<void(uint32_t address, uint32_t size)> on_code_written;
    // the game's Store/FlushProcessDataCache (address, size): what its CPU wrote, for the GPU to see
 diff --git a/src/host/main.cpp b/src/host/main.cpp
-index 21ac0b5..5f201d8 100644
+index 21ac0b5..f0c0513 100644
 --- a/src/host/main.cpp
 +++ b/src/host/main.cpp
 @@ -623,7 +623,7 @@ int main(int argc, char** argv) {
@@ -195,7 +195,7 @@ index 21ac0b5..5f201d8 100644
    std::printf("[host] %u recompiled entries; running natively (no emulator, no interpreter)\n", module.entry_count());
    std::fflush(stdout);
  #if defined(_WIN32)
-@@ -2101,6 +2111,17 @@ int main(int argc, char** argv) {
+@@ -2101,6 +2111,23 @@ int main(int argc, char** argv) {
      engine_frame_counter.store(frames + 1, std::memory_order_relaxed);
      ++frames;
      if (limit && frames >= limit) kernel.stop("frame limit reached");
@@ -208,7 +208,13 @@ index 21ac0b5..5f201d8 100644
 +      if (const uint32_t now = module.pieces(); now != had) had = now, since = frames;
 +      std::printf("[host] trial %llu of %llu s, %u pieces\n", static_cast<unsigned long long>(frames / 60),
 +                  static_cast<unsigned long long>(trial / 60), had);
-+      if (frames >= trial * 5 || (frames >= trial && frames - since >= 15 * 60)) kernel.stop("the trial is over");
++      if (frames >= trial * 5 || (frames >= trial && frames - since >= 15 * 60)) {
++        // the shaders it asked for as well: left to the game, each is seconds of a phone's processor as it is played
++        std::printf("[host] the trial's shaders\n");
++        std::fflush(stdout);
++        pn_warm_some(engine, 1000000);
++        kernel.stop("the trial is over");
++      }
 +    }
      // CTRN_TEST_CRASH=n: a crash at frame n, to try the crash report
      static const uint64_t test_crash = std::getenv("CTRN_TEST_CRASH") ? std::strtoull(std::getenv("CTRN_TEST_CRASH"), nullptr, 10) : 0;
