@@ -7,6 +7,7 @@
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 #if defined(__linux__)
@@ -60,13 +61,13 @@ size_t load_cached(const void* key, size_t key_size, void* value, size_t value_s
 void store_cached(const void* key, size_t key_size, const void* value, size_t value_size, void*) {
   std::error_code error;
   std::filesystem::create_directories(cache_dir(), error);
-  const std::filesystem::path path = cache_file(key, key_size), part = path.string() + ".part";
+  const std::filesystem::path path = cache_file(key, key_size), part = path.string() + "." + std::to_string(std::hash<std::thread::id>{}(std::this_thread::get_id())) + ".part";
   {
     std::ofstream out(part, std::ios::binary);
     out.write(static_cast<const char*>(value), static_cast<std::streamsize>(value_size));
     if (!out) return;
   }
-  std::filesystem::rename(part, path, error); // whole files only, even if two runs store at once
+  std::filesystem::rename(part, path, error); // whole files only, even if two threads store at once
 }
 
 } // namespace
@@ -137,6 +138,10 @@ bool create(Context& context, std::string& error, wgpu::BackendType backend) {
   toggles_descriptor.nextInChain = &cache;
   toggles_descriptor.enabledToggleCount = validate ? toggles.size() - 1 : toggles.size();
   toggles_descriptor.enabledToggles = toggles.data();
+  // The words made for the driver looked over again, for each shader: a third to a half of the work besides the driver's
+  const std::array off{"enable_spirv_validation"};
+  toggles_descriptor.disabledToggleCount = validate ? 0 : off.size();
+  toggles_descriptor.disabledToggles = off.data();
   wgpu::DeviceDescriptor device_descriptor{};
   device_descriptor.nextInChain = &toggles_descriptor;
   device_descriptor.requiredFeatureCount = features_wanted.size();
