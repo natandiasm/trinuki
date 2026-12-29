@@ -2,7 +2,7 @@ package trinuki.menu;
 
 // The sentences said in more than one place.
 final class Texts {
-  static final String[] STEPS = {"Copying the ROM", "Unpacking the tools", "Translating the game's code", "Compiling", "Linking the module", "Finishing"};
+  static final String[] STEPS = {"Copying the ROM", "Unpacking the tools", "Translating the game's code", "Compiling", "Linking the module", "Putting the module in place"};
 
   static String status(Work t) {
     String s = STEPS[t.phase.ordinal()];
