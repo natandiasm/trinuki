@@ -52,6 +52,7 @@ public final class GameActivity extends fr.portnatif.sm3dl.MainActivity {
   static final String AGAIN = "again.txt"; // for the menu: the game to start again at once
   private static final int CALM = 15000, ADVICE = 20000; // ms without a shader compiling before 60 FPS is judged; the advice on the screen
   private static final int NO_NEWS = 120000; // ms without a word from the engine once the shaders load: given up. One alone took 20 s on a Snapdragon 695
+  private static final int NO_NEWS_ONLY = 300000; // ms with no shader ready, when nobody waits to play: a slow phone takes its time
   private static final int LOOK = 250, LINGER = 1500, STUCK = 15000, KEPT = 30, SAID = 6000; // ms; one ready sooner than KEPT was not compiled, only read
   private TextView fps, shaders;
   private TouchControls touch;
@@ -355,7 +356,7 @@ public final class GameActivity extends fr.portnatif.sm3dl.MainActivity {
       else if (FIRST.matcher(line).find()) first = true;
     }
     if (!text.isEmpty() || toLoad == 0) lastNews = now; // before they start to load: the game's own start, long on some phones
-    boolean over = first, stuck = now - lastNews > NO_NEWS;
+    boolean over = first, stuck = now - lastNews > (only ? NO_NEWS_ONLY : NO_NEWS);
     boolean silent = readBytes == 0 && now - followedSince > SILENT; // no log to go by (refused by the storage): the game is under it
     int ready = loadedOnes, all = toLoad;
     runOnUiThread(() -> {
