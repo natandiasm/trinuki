@@ -20,6 +20,7 @@ import android.view.WindowInsetsController;
 import android.view.WindowManager;
 
 import fr.portnatif.ctrnative.Maj;
+import android.widget.Toast;
 
 import java.io.File;
 import java.io.FileInputStream;
@@ -274,7 +275,13 @@ public final class MenuActivity extends Activity {
       } else if (t.after != null && seen == t) {
         run(j, t.after);
         return;
-      } else if (view.page() instanceof PreparationPage) view.replace(new GamePage(view, j.name));
+      } else {
+        if (view.page() instanceof PreparationPage) view.replace(new GamePage(view, j.name));
+        if (seen == t) { // before the player's eyes: its shaders at once, rather than at the first start
+          seen = null;
+          compileShaders(j);
+        }
+      }
     }
     if (t != null && !t.ended) seen = t;
     if (view.page() != null && !(view.page() instanceof HomePage)) view.page().moved();
@@ -326,6 +333,34 @@ public final class MenuActivity extends Activity {
   // its pictures. An estimate, on the safe side: no such game was measured on a phone
   private static final long NEW_ONLY_NEEDS = 1000L << 20;
 
+  /** All the shaders the game is known to need compiled now, however long it takes, and the menu again after. */
+  void compileShaders(Game j) {
+    if (Work.busy()) {
+      Dialog.notice(view, "Wait for the preparation", "Another game is being prepared and uses almost all the memory.");
+      return;
+    }
+    File begun = new File(j.folder, "begun.txt");
+    if (!begun.isFile()) {
+      GameActivity.forgetShaders(j.folder);
+      try {
+        SaveFiles.write(begun, "1\n");
+      } catch (IOException e) {
+        // the first start says it takes long, and does not
+      }
+    }
+    if (!GameActivity.hasShaders(j.folder)) return;
+    List<String> variables = Settings.of(this, j).variables();
+    variables.add("CTRN_WARM_ONLY=1");
+    run(j, variables, true);
+  }
+
+  // after "Compile shaders"
+  private void compiled(Game j) {
+    String log = String.valueOf(SaveFiles.tail(new File(Game.base(this), "host.log"), 16384));
+    if (log.contains("GPU pipelines made ahead and kept")) Toast.makeText(this, "Shaders ready", Toast.LENGTH_LONG).show();
+    else Toast.makeText(this, "Stopped. The shaders already compiled are kept", Toast.LENGTH_LONG).show();
+  }
+
   private void play(Game j) {
     ActivityManager.MemoryInfo m = new ActivityManager.MemoryInfo();
     getSystemService(ActivityManager.class).getMemoryInfo(m);
@@ -336,7 +371,11 @@ public final class MenuActivity extends Activity {
         .button("Cancel", Art.GREY, null).button("Play anyway", 0xFF0B7F59, go));
   }
 
-  private void run(Game j, List<String> variables) {
+  private static final String SHADERS = "shaders"; // in the marker: the engine compiles them, no game runs
+
+  private void run(Game j, List<String> variables) { run(j, variables, false); }
+
+  private void run(Game j, List<String> variables, boolean shaders) {
     File base = Game.base(this);
     try {
       if (!j.saves().isDirectory() && !j.saves().mkdirs()) throw new IOException("the saves folder was not created");
@@ -344,7 +383,7 @@ public final class MenuActivity extends Activity {
       new File(base, "apprendre.txt").delete();
       new File(base, "jeu.txt").delete();
       SaveFiles.write(new File(base, "menu.txt"), j.name + "\n" + String.join("\n", variables) + "\n");
-      SaveFiles.write(new File(getFilesDir(), RUNNING), j.name + "\n");
+      SaveFiles.write(new File(getFilesDir(), RUNNING), j.name + (shaders ? "\n" + SHADERS + "\n" : "\n"));
     } catch (IOException e) {
       Dialog.notice(view, "The game did not start", "Could not write to storage: " + e.getMessage());
       return;
@@ -352,6 +391,7 @@ public final class MenuActivity extends Activity {
     keep("last", j.name);
     Intent i = new Intent().setClassName(this, "trinuki.menu.GameActivity");
     i.putExtra("game", j.name);
+    i.putExtra("shaders", shaders);
     i.putExtra("newOnly", j.rom.newOnly);
     i.putExtra("turn", Settings.of(this, j).value("turn").equals("on"));
     startActivity(i);
@@ -407,6 +447,7 @@ public final class MenuActivity extends Activity {
     if (j == null) return;
     if (!(view.page() instanceof GamePage && ((GamePage) view.page()).name().equals(j.name))) view.replace(new GamePage(view, j.name));
     else view.page().moved();
+    if (said.length > 1 && said[1].equals(SHADERS)) compiled(j);
     if (said.length > 1) return;
     // host.log's last word: why it stopped
     Matcher m = Pattern.compile("\\[host\\] stopped after (\\d+) frames: (.*)").matcher(SaveFiles.tail(new File(Game.base(this), "host.log"), 16384));

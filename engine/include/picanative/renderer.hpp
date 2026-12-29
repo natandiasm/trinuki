@@ -161,6 +161,13 @@ private:
   int very_late_ = 0, in_time_ = 0; // pictures in a row
   uint32_t general_drawn_ = 0, general_peak_ = 0, general_most_ = UINT32_MAX; // draws up to the next picture
   uint32_t spared_ = 0;  // the scale to go back to, or 0
+  void ease(std::chrono::steady_clock::time_point now);
+  bool scale_drops_ = false;
+  uint32_t eased_ = 0; // as spared_, for a scene too heavy at it
+  std::chrono::steady_clock::time_point eased_at_{}, watched_since_{};
+  std::chrono::seconds ease_for_{20};
+  double waited_ = 0; // for the GPU, since watched_since_
+  uint64_t watched_general_ = 0;
   struct Surface;
   struct Texture;
   struct PendingDraw;
@@ -364,6 +371,7 @@ private:
   };
   std::unordered_map<std::string, Made> pipelines_;
   const wgpu::RenderPipeline& use(const std::string& id, Made& made);
+  void needed(const std::string& id);
   // by their text, while pipelines are made of them: Dawn keeps what it parsed of each as long as we hold it
   struct Module {
     wgpu::ShaderModule module;

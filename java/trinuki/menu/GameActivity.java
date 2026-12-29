@@ -19,6 +19,7 @@ import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.WindowManager;
 import android.widget.Button;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
@@ -62,6 +63,7 @@ public final class GameActivity extends fr.portnatif.sm3dl.MainActivity {
   private File underWay;
   private int toLoad, loadedOnes; // (the reader's thread's)
   private long lastNews;
+  private boolean only; // the shaders compiled, and back to the menu
   private Settings settings;
   private HandlerThread reader;
   private long readBytes, lastShader, noteSince; // (the reader's thread's, as the next)
@@ -86,13 +88,14 @@ public final class GameActivity extends fr.portnatif.sm3dl.MainActivity {
     String name = String.valueOf(getIntent().getStringExtra("game"));
     File game = new File(base, name);
     underWay = new File(game, "loading.txt");
-    boolean without = underWay.isFile();
+    only = getIntent().getBooleanExtra("shaders", false); // stopped as one likes: the lists stay
+    boolean without = !only && underWay.isFile();
     if (without) forgetShaders(game);
     underWay.delete();
     boolean earlier = new File(game, LISTS[0]).length() > 0 || new File(game, LISTS[1]).length() > 100; // (less: its heading alone)
     // a new game's: those the preparation knows it draws with
     boolean ahead = earlier || !without && new File(game, KNOWN).length() > 0;
-    if (ahead) {
+    if (ahead && !only) {
       try {
         SaveFiles.write(underWay, "1\n");
       } catch (IOException e) {
@@ -115,7 +118,9 @@ public final class GameActivity extends fr.portnatif.sm3dl.MainActivity {
     draw();
     shaders = pill("", 0xFF6FB6E8, Gravity.TOP | Gravity.CENTER_HORIZONTAL);
     if (ahead) {
-      loading = new Loading(this, name, !earlier, this::skipLoading);
+      loading = only ? new Loading(this, name, "Compiling shaders", "Stop", this::skipLoading)
+          : new Loading(this, name, earlier ? "Loading shaders" : "Preparing shaders, first time only", "Skip", this::skipLoading);
+      if (only) getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
       addContentView(loading, new ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
       wholeScreen();
     }
@@ -133,6 +138,11 @@ public final class GameActivity extends fr.portnatif.sm3dl.MainActivity {
     if (has && loading != null) wholeScreen();
   }
 
+  /** Whether there is any to compile before playing. */
+  static boolean hasShaders(File game) {
+    return new File(game, LISTS[0]).length() > 0 || new File(game, LISTS[1]).length() > 100 || new File(game, KNOWN).length() > 0;
+  }
+
   /** The next start makes no shader ahead. Those compiled are kept. */
   static void forgetShaders(File game) {
     for (String list : LISTS) new File(game, list).delete();
@@ -148,6 +158,11 @@ public final class GameActivity extends fr.portnatif.sm3dl.MainActivity {
   /** The engine cannot be told to stop loading: started again, without the list (underWay is still there). */
   private void skipLoading() {
     if (loading == null) return;
+    if (only) { // each is kept as soon as it is ready
+      finish();
+      Process.killProcess(Process.myPid());
+      return;
+    }
     try {
       SaveFiles.write(new File(getExternalFilesDir(null), AGAIN), getIntent().getStringExtra("game") + "\n");
     } catch (IOException e) {
@@ -329,7 +344,7 @@ public final class GameActivity extends fr.portnatif.sm3dl.MainActivity {
     runOnUiThread(() -> {
       if (loading == null) return;
       loading.progress(ready, all);
-      if (over || silent) loaded();
+      if (over || silent && !only) loaded();
       else if (stuck) skipLoading();
     });
   }

@@ -56,9 +56,9 @@ final class Settings {
         "How much the buttons cover the game under them."),
     new Option("pad", "Controller buttons", 0, v("open"), v("Configure…"),
         "Which of your gamepad's buttons does each of the 3DS's, by Bluetooth or cable. The same for every game."),
-    new Option("scale", "Internal resolution", 1, v("1", "2", "3", "4", "5", "6", "7", "8"),
-        v("1× (original)", "2×", "3×", "4×", "5×", "6×", "7×", "8×"),
-        "How many times the 3DS's resolution. Higher is sharper and heavier. Lower it if the game runs slow."),
+    new Option("scale", "Internal resolution", 0, v("auto", "1", "2", "3", "4", "5", "6", "7", "8"),
+        v("Automatic", "1× (original)", "2×", "3×", "4×", "5×", "6×", "7×", "8×"),
+        "How many times the 3DS's resolution. Higher is sharper and heavier. “Automatic” is 2×, and 1× for a while in scenes too heavy for this device."),
     new Option("ssaa", "Smooth edges", 0, v("1", "2"), v("Off", "2×"),
         "Draws at twice the resolution, then scales down: no more jagged edges on 3D objects. Quite heavy."),
     new Option("fps", "Frame rate", 6, v("original", ALWAYS_60, "60", "90", "120", "144", "auto"),
@@ -142,7 +142,7 @@ final class Settings {
     String v = choices.get(o.key);
     for (int i = 0; v != null && i < o.values.length; ++i) if (o.values[i].equals(v) && offered(o, i)) return i;
     if (shared != null) return shared.index(o);
-    if (modest && o.key.equals("scale")) return 0;
+    if (modest && o.key.equals("scale")) return 1;
     if (o.fallback != LANGUAGE) return o.fallback;
     // the device's own; English when the engine does not have it
     Locale device = Locale.getDefault();
@@ -205,7 +205,9 @@ final class Settings {
   /** NAME=value, one a line, as menu.txt takes them; an empty value unsets the variable (the game as it is). */
   List<String> variables() {
     List<String> l = new ArrayList<>();
-    l.add("CTRN_SCALE=" + value("scale"));
+    boolean open = value("scale").equals("auto"); // the engine lowers it where the GPU cannot keep up
+    l.add("CTRN_SCALE=" + (open ? "2" : value("scale")));
+    l.add("PN_SCALE_DROPS=" + (open ? "1" : ""));
     l.add("CTRN_LAYOUT=" + value("layout"));
     l.add("CTRN_LANG=" + value("language"));
     float[][] screens = value("layout").equals("custom") ? screens() : null;

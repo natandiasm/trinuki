@@ -1244,6 +1244,7 @@ size_t Renderer::pipeline_threads(bool ahead) {
 bool Renderer::behind() const { return std::chrono::steady_clock::now() - behind_at_ < std::chrono::seconds(2); }
 
 void Renderer::gpu_took(double seconds) {
+  waited_ += seconds;
   if (stats_.general == general_told_) return; // nothing new of it in this picture
   general_told_ = stats_.general;
   if (seconds >= 0.04) behind_at_ = std::chrono::steady_clock::now();
@@ -1259,6 +1260,7 @@ void Renderer::spare_gpu() {
   static const bool never = std::getenv("PN_KEEP_SCALE") != nullptr;
   if (never) return;
   const auto now = std::chrono::steady_clock::now();
+  if (scale_drops_) ease(now);
   if (stats_.general != general_seen_) general_seen_ = stats_.general, general_at_ = now;
   const uint32_t drawn = std::exchange(general_drawn_, 0);
   general_peak_ = std::max(drawn, general_peak_ - general_peak_ / 16);
@@ -1280,6 +1282,31 @@ void Renderer::spare_gpu() {
     if (std::getenv("PN_LOG_SLOW"))
       std::fprintf(stderr, "[picanative] back at %u times the console's resolution after %.1f s\n", scale_, std::chrono::duration<double>(now - spared_at_).count());
     spared_at_ = now, very_late_ = 0;
+  }
+}
+
+// The resolution left to the engine (PN_SCALE_DROPS): a scene whose pictures wait for the GPU a quarter of the time, each
+// draw with its own shaders, is drawn at the scale below. The one asked for is tried again after a while; a longer one
+// each time it did not last, so that a long heavy scene does not go back and forth
+void Renderer::ease(std::chrono::steady_clock::time_point now) {
+  constexpr std::chrono::milliseconds kWatched{1500};
+  constexpr std::chrono::seconds kFirst{20}, kLongest{160};
+  const auto watched = now - watched_since_;
+  if (watched < kWatched) return;
+  const double share = waited_ / std::chrono::duration<double>(watched).count();
+  const bool own = stats_.general == watched_general_;
+  watched_since_ = now, waited_ = 0, watched_general_ = stats_.general;
+  if (spared_ || watched > 2 * kWatched) return; // (a pause, a loading)
+  const bool log = std::getenv("PN_LOG_SLOW") != nullptr;
+  if (own && scale_ > 1 && share > 0.25) {
+    if (!eased_) ease_for_ = now - eased_at_ < std::chrono::seconds(15) ? std::min(ease_for_ * 2, kLongest) : kFirst, eased_ = scale_;
+    eased_at_ = now;
+    rescale(scale_ - 1);
+    if (log) std::fprintf(stderr, "[picanative] the GPU waited for %.0f%% of the time: at %u times the console's resolution for %lld s\n", share * 100, scale_, static_cast<long long>(ease_for_.count()));
+  } else if (eased_ && now - eased_at_ > ease_for_) {
+    eased_at_ = now;
+    rescale(std::exchange(eased_, 0));
+    if (log) std::fprintf(stderr, "[picanative] %u times the console's resolution tried again\n", scale_);
   }
 }
 
@@ -1752,6 +1779,7 @@ wgpu::RenderPipeline Renderer::pipeline(const draw::Config& c, const pica::Shade
     // until it is ready, and the game goes on meanwhile
     compiling_.emplace(id, 0);
     queued_.push_front(recipe);
+    needed(id);
   });
   if (async_ && error.empty()) {
     // one the disk cache holds is ready in a few milliseconds (about 8 measured): waiting that long spares its draws
@@ -2480,7 +2508,9 @@ void Renderer::write_back(uint32_t address, uint32_t size, bool forget) {
 }
 
 void Renderer::set_scale(uint32_t scale) {
-  spared_ = 0;
+  spared_ = eased_ = 0;
+  const char* may = std::getenv("PN_SCALE_DROPS"); // =1: the scale asked for is the most, less where the GPU cannot
+  scale_drops_ = may && *may == '1';
   rescale(std::max(1u, std::min(scale, 8u)));
 }
 
@@ -2494,7 +2524,7 @@ void Renderer::rescale(uint32_t scale) {
       if (s->pending && on_pending) s->pending = false, on_pending(s->address, s->bytes(), false);
     surfaces_.clear(), pictures_.clear();
     if (between_) keep_frames(false), keep_frames(true);
-    texture_groups_.clear(), known_.clear(), previous_.clear(), textures_.clear(); // render to texture: views of them
+    texture_groups_.clear(), known_.clear(); // render to texture: views of them. The others stay, under their content
   }
   scale_ = scale;
 }

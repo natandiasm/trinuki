@@ -7,26 +7,27 @@ import android.os.SystemClock;
 import android.view.MotionEvent;
 import android.view.View;
 
-// Over the game until its first picture, while the shaders of its earlier runs are loaded: the menu's own look, the
+// Over the game until its first picture, while the shaders of its earlier runs are loaded (or with no game after them): the menu's own look, the
 // game's icon, how far it is, and a way to play without waiting.
 final class Loading extends View {
   private final Art d = new Art();
   private final Game game; // null: not found, no icon then
   private final Runnable skip;
-  private final String doing;
+  private final String doing, leave;
   private final RectF button = new RectF();
   private Bitmap wall;
   private float zoom = 1, shown;
   private int ready, all;
   private boolean held;
 
-  Loading(GameActivity owner, String name, boolean first, Runnable skip) {
+  Loading(GameActivity owner, String name, String doing, String leave, Runnable skip) {
     super(owner);
     Game found = null;
     for (Game j : Game.all(owner)) if (j.name.equals(name)) found = j;
     game = found;
     this.skip = skip;
-    doing = first ? "Preparing shaders, first time only" : "Loading shaders";
+    this.doing = doing;
+    this.leave = leave;
     setClickable(true);
     setContentDescription(doing);
   }
@@ -65,7 +66,7 @@ final class Loading extends View {
     d.text(c, ready > 0 ? Math.min(ready, all) + " of " + all : "Getting ready…", bar.left + 4, card.top + 320, 26, Art.GREY, false, Art.LEFT, 0);
     button.set(card.right - 48 - 190, card.top + 286, card.right - 48, card.top + 346);
     d.keycap(c, button, 18, held);
-    d.text(c, "Skip", button.centerX(), button.centerY() + 9, 27, 0xFF0B7F59, true, Art.CENTERED, 0);
+    d.text(c, leave, button.centerX(), button.centerY() + 9, 27, 0xFF0B7F59, true, Art.CENTERED, 0);
     postInvalidateDelayed(33);
   }
 

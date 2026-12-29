@@ -307,15 +307,17 @@ void Renderer::forget_old_pipelines() {
 
 const wgpu::RenderPipeline& Renderer::use(const std::string& id, Made& made) {
   made.used = tick_;
-  if (!made.drawn && (made.pipeline || made.worker)) {
-    made.drawn = true;
-    if (!recipes_path_.empty()) {
-      const auto now = std::chrono::steady_clock::now();
-      if (first_use_ == decltype(first_use_){}) first_use_ = now;
-      uses_.push_back({hash_of(id), run_, static_cast<uint32_t>(std::chrono::duration_cast<std::chrono::seconds>(now - first_use_).count())});
-    }
-  }
+  if (!made.drawn && (made.pipeline || made.worker)) made.drawn = true, needed(id);
   return made.pipeline;
+}
+
+// drawn with, or asked for: one that is ready only once its scene is over, or not before the game ends, is made ahead the
+// next time as the others are
+void Renderer::needed(const std::string& id) {
+  if (recipes_path_.empty()) return;
+  const auto now = std::chrono::steady_clock::now();
+  if (first_use_ == decltype(first_use_){}) first_use_ = now;
+  uses_.push_back({hash_of(id), run_, static_cast<uint32_t>(std::chrono::duration_cast<std::chrono::seconds>(now - first_use_).count())});
 }
 
 void Renderer::write_uses() {
@@ -509,7 +511,7 @@ size_t Renderer::warm_known(const std::vector<Recipe>& older) {
         add_general(2);
       }
   std::stable_sort(known.begin(), known.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
-  const size_t most = pipelines_kept(device_memory());
+  const size_t most = std::getenv("CTRN_WARM_ONLY") ? SIZE_MAX : pipelines_kept(device_memory()); // (for the disk alone)
   size_t taken = 0;
   for (auto& [nth, r] : known) {
     if (queued_.size() + later_.size() >= (nth > 1 ? most / 2 : most)) break; // (what may never be drawn with leaves room for what is)

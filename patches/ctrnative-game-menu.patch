@@ -1,108 +1,3 @@
---- a/src/host/main.cpp
-+++ b/src/host/main.cpp
-@@ -60,6 +60,7 @@
- #if defined(__ANDROID__)
- void ctrn_other_gamepads(pn_input& input); // android.cpp
- void ctrn_touch_controls(pn_input& input);
-+std::map<std::string, std::string> ctrn_changes();
- #endif
- 
- namespace {
-@@ -599,7 +600,16 @@
- #else
-     const bool warm = !std::getenv("CTRN_WARM_ONLY"); // that one makes them below, telling how many are left
- #endif
--    if (warm && !std::getenv("CTRN_FIXED_STEP")) pn_warm_some(engine, UINT32_MAX);
-+    if (warm && !std::getenv("CTRN_FIXED_STEP") && !std::getenv("CTRN_WAIT_SHADERS")) pn_warm_some(engine, UINT32_MAX);
-+    // CTRN_WAIT_SHADERS: the engine makes them one after the other then, minutes for some games on a phone, nothing on the
-+    // screen. A part at a time, told to the app, for 15 s at most: the others are made as the game draws with them
-+    if (warm && std::getenv("CTRN_WAIT_SHADERS")) {
-+      const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(15);
-+      for (uint32_t left = pn_warm_some(engine, 200000); left > 0 && std::chrono::steady_clock::now() < until; left = pn_warm_some(engine, 200000)) {
-+        std::fprintf(stderr, "[host] earlier pipelines left %u\n", left);
-+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
-+      }
-+    }
-   }
-   // CTRN_WARM_ONLY=1 (tools/ctrn.py, once the game is built): the pipelines made, kept in the GPU's disk cache, and
-   // nothing run. The game's first launch then finds them there instead of compiling them (minutes for the games of
-@@ -704,6 +714,33 @@
-                                  : name == "top"  ? PN_LAYOUT_TOP_ONLY : name == "auto" ? PN_LAYOUT_AUTO : PN_LAYOUT_STACKED);
-   }
-   apply_look(settings_look);
-+#if defined(__ANDROID__)
-+  bool always_60 = std::getenv("CTRN_FPS_ALWAYS") && std::atoi(std::getenv("CTRN_FPS_ALWAYS")) != 0;
-+  // the settings changed over the game (GameActivity.java), under the names the variables above have
-+  const auto read_changes = [&](std::map<std::string, std::string>& to) {
-+    const auto number = [&](const char* name, int none) { return to[name].empty() ? none : std::atoi(to[name].c_str()); };
-+    const std::string effects = to["CTRN_EFFECTS"], stereo = to["CTRN_STEREO"], fps = to["CTRN_FPS"], name = to["CTRN_LAYOUT"];
-+    host::Look& l = settings_look;
-+    l.effects &= ~(PN_EFFECT_SHARPEN | PN_EFFECT_LCD_COLORS | PN_EFFECT_SCANLINES);
-+    if (effects.find("sharpen") != std::string::npos) l.effects |= PN_EFFECT_SHARPEN;
-+    if (effects.find("lcd") != std::string::npos) l.effects |= PN_EFFECT_LCD_COLORS;
-+    if (effects.find("scanlines") != std::string::npos) l.effects |= PN_EFFECT_SCANLINES;
-+    l.stereo = stereo == "anaglyph" ? 1 : stereo == "sbs" ? 2 : 0;
-+    l.scale = std::clamp(number("CTRN_SCALE", 1), 1, 8);
-+    l.ssaa = number("CTRN_SSAA", 1) >= 2 ? 2 : 1;
-+    l.upscale = number("PN_TEXTURE_UPSCALE", 1);
-+    l.anisotropy = number("PN_ANISOTROPY", 0);
-+    l.target_fps = fps == "auto" ? 144 : number("CTRN_FPS", 0); // ("original": 0)
-+    always_60 = number("CTRN_FPS_ALWAYS", 0) != 0;
-+    float top[4], bottom[4];
-+    if (name == "custom" && std::sscanf(to["CTRN_LAYOUT_TOP"].c_str(), "%f,%f,%f,%f", &top[0], &top[1], &top[2], &top[3]) == 4 &&
-+        std::sscanf(to["CTRN_LAYOUT_BOTTOM"].c_str(), "%f,%f,%f,%f", &bottom[0], &bottom[1], &bottom[2], &bottom[3]) == 4)
-+      pn_window_set_custom_layout(window, top, bottom);
-+    else
-+      pn_window_set_layout(window, name == "side" ? PN_LAYOUT_SIDE_BY_SIDE : name == "large" ? PN_LAYOUT_LARGE_TOP
-+                                   : name == "top"  ? PN_LAYOUT_TOP_ONLY : name == "auto" ? PN_LAYOUT_AUTO : PN_LAYOUT_STACKED);
-+  };
-+#endif
- 
-   host::Kernel kernel(memory, module);
- #if defined(_WIN32)
-@@ -1667,6 +1704,22 @@
-       default: break;
-       }
-     }
-+#if defined(__ANDROID__)
-+    if (auto changes = ctrn_changes(); window && !changes.empty()) { // as the menu below does at each change
-+      stop_presenter();
-+      {
-+        auto lock = kernel.lock();
-+        read_changes(changes);
-+        apply_look(settings_look);
-+        gsp.set_stereo(settings_look.stereo != 0);
-+        const float slider = settings_look.stereo ? 1.0f : 0.0f;
-+        memory.write_any(0x1FF81080, &slider, 4);
-+      }
-+      if (active_present_hz.load(std::memory_order_relaxed) > 0.0 && !presenter.joinable()) start_presenter();
-+      next = std::chrono::steady_clock::now();
-+      std::printf("[host] settings changed\n");
-+    }
-+#endif
-     // F1: the settings over the game, the game paused (its threads wait for the kernel's lock, the sound too)
-     if (window && host::overlay_asked(input.buttons)) {
-       stop_presenter();
-@@ -2001,14 +2054,18 @@
-         double display_hz = pn_display_refresh_hz();
-         if (display_hz <= 0.0) display_hz = pn_window_display_hz(window);
-         const int before = governor.fps();
-+#if defined(__ANDROID__)
-+        governor.set_always(always_60);
-+#endif
-         // a window over two seconds long: the app was in the background, or a menu was open
-         const int fps = seconds < 2.0 ? governor.window(steps_hz, shown_hz, display_hz) : before;
--        static const bool rates = std::getenv("CTRN_RATE_FRAMES") && *std::getenv("CTRN_RATE_FRAMES");
-+        static const bool rates = std::getenv("CTRN_SHOW_RATES") != nullptr;
-         if (rates || fps != before) {
-           std::printf("[fps] shown %.1f/s, the game %.1f/s, asked %d, limit %d, display %.1f%s\n", shown_hz, steps_hz, before,
-                       governor.limit(), display_hz, fps == before ? "" : fps > before ? ": higher" : ": lower");
-           std::fflush(stdout);
-         }
-+        if (governor.failing()) std::printf("[fps] 60 does not hold: the game's own rate is %.0f\n", governor.nominal()), std::fflush(stdout);
-         if (fps != before) sync_fps_mode(fps, true);
-         since = now, given_at = given, steps_at = steps, made = 0;
-       }
 --- a/src/host/android.cpp
 +++ b/src/host/android.cpp
 @@ -19,6 +19,8 @@
@@ -114,7 +9,7 @@
  #include <string>
  #include <unistd.h>
  #include <vector>
-@@ -63,6 +65,22 @@
+@@ -63,6 +65,22 @@ extern "C" JNIEXPORT void JNICALL Java_trinuki_menu_TouchControls_hold(JNIEnv*,
    g_held = static_cast<uint32_t>(buttons);
    g_circle_x = x, g_circle_y = y;
  }
@@ -147,7 +42,7 @@
  
  #include <cstdlib>
  #include <cstring>
-@@ -205,6 +206,33 @@
+@@ -205,6 +206,33 @@ struct TimedEngine {
  };
  } // namespace
  
@@ -181,7 +76,7 @@
  // CTRN_GPU_THREAD_LOG: a request's way, in ns. trip_[0] asked to started, [1] ended (worker idle) to its interrupts
  // given, [2] interrupts given to the next request asked (the game's own time between two)
  static std::atomic<int64_t> trip_[3], trip_asked_, trip_idle_, trip_given_;
-@@ -425,7 +453,7 @@
+@@ -425,7 +453,7 @@ void Gsp::execute(const Job& job) {
      {
        static const bool log_slow = std::getenv("PN_LOG_SLOW") != nullptr;
        const auto t0 = std::chrono::steady_clock::now();
@@ -190,7 +85,7 @@
        const auto t1 = std::chrono::steady_clock::now();
        post(kP3d);
        if (log_slow && std::chrono::steady_clock::now() - t0 > std::chrono::milliseconds(8))
-@@ -660,7 +688,7 @@
+@@ -660,7 +688,7 @@ bool Gsp::handle(Thread& thread, uint32_t* c) {
    }
    case 0x0006: // SetCommandList(address, size)
      drain();
@@ -199,3 +94,114 @@
      interrupt(kP3d);
      reply();
      return true;
+--- a/src/host/main.cpp
++++ b/src/host/main.cpp
+@@ -60,6 +60,7 @@
+ #if defined(__ANDROID__)
+ void ctrn_other_gamepads(pn_input& input); // android.cpp
+ void ctrn_touch_controls(pn_input& input);
++std::map<std::string, std::string> ctrn_changes();
+ #endif
+ 
+ namespace {
+@@ -595,11 +596,20 @@ int main(int argc, char** argv) {
+     // All of them before the game starts: one compiled during the game is a stop of 9 to 81 ms. A PC had 10 s, and
+     // left the rest once three in a row took over 20 ms, as on an integrated GPU: objects missing at every launch
+ #if defined(__ANDROID__)
+-    const bool warm = true;
++    const bool warm = !std::getenv("CTRN_WARM_ONLY"); // the app's "Compile shaders"
+ #else
+     const bool warm = !std::getenv("CTRN_WARM_ONLY"); // that one makes them below, telling how many are left
+ #endif
+-    if (warm && !std::getenv("CTRN_FIXED_STEP")) pn_warm_some(engine, UINT32_MAX);
++    if (warm && !std::getenv("CTRN_FIXED_STEP") && !std::getenv("CTRN_WAIT_SHADERS")) pn_warm_some(engine, UINT32_MAX);
++    // CTRN_WAIT_SHADERS: the engine makes them one after the other then, minutes for some games on a phone, nothing on the
++    // screen. A part at a time, told to the app, for 15 s at most: the others are made as the game draws with them
++    if (warm && std::getenv("CTRN_WAIT_SHADERS")) {
++      const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(15);
++      for (uint32_t left = pn_warm_some(engine, 200000); left > 0 && std::chrono::steady_clock::now() < until; left = pn_warm_some(engine, 200000)) {
++        std::fprintf(stderr, "[host] earlier pipelines left %u\n", left);
++        std::this_thread::sleep_for(std::chrono::milliseconds(1));
++      }
++    }
+   }
+   // CTRN_WARM_ONLY=1 (tools/ctrn.py, once the game is built): the pipelines made, kept in the GPU's disk cache, and
+   // nothing run. The game's first launch then finds them there instead of compiling them (minutes for the games of
+@@ -704,6 +714,34 @@ int main(int argc, char** argv) {
+                                  : name == "top"  ? PN_LAYOUT_TOP_ONLY : name == "auto" ? PN_LAYOUT_AUTO : PN_LAYOUT_STACKED);
+   }
+   apply_look(settings_look);
++#if defined(__ANDROID__)
++  bool always_60 = std::getenv("CTRN_FPS_ALWAYS") && std::atoi(std::getenv("CTRN_FPS_ALWAYS")) != 0;
++  // the settings changed over the game (GameActivity.java), under the names the variables above have
++  const auto read_changes = [&](std::map<std::string, std::string>& to) {
++    const auto number = [&](const char* name, int none) { return to[name].empty() ? none : std::atoi(to[name].c_str()); };
++    const std::string effects = to["CTRN_EFFECTS"], stereo = to["CTRN_STEREO"], fps = to["CTRN_FPS"], name = to["CTRN_LAYOUT"];
++    host::Look& l = settings_look;
++    l.effects &= ~(PN_EFFECT_SHARPEN | PN_EFFECT_LCD_COLORS | PN_EFFECT_SCANLINES);
++    if (effects.find("sharpen") != std::string::npos) l.effects |= PN_EFFECT_SHARPEN;
++    if (effects.find("lcd") != std::string::npos) l.effects |= PN_EFFECT_LCD_COLORS;
++    if (effects.find("scanlines") != std::string::npos) l.effects |= PN_EFFECT_SCANLINES;
++    l.stereo = stereo == "anaglyph" ? 1 : stereo == "sbs" ? 2 : 0;
++    l.scale = std::clamp(number("CTRN_SCALE", 1), 1, 8);
++    setenv("PN_SCALE_DROPS", to["PN_SCALE_DROPS"].c_str(), 1); // (the engine looks at it when it is given the scale)
++    l.ssaa = number("CTRN_SSAA", 1) >= 2 ? 2 : 1;
++    l.upscale = number("PN_TEXTURE_UPSCALE", 1);
++    l.anisotropy = number("PN_ANISOTROPY", 0);
++    l.target_fps = fps == "auto" ? 144 : number("CTRN_FPS", 0); // ("original": 0)
++    always_60 = number("CTRN_FPS_ALWAYS", 0) != 0;
++    float top[4], bottom[4];
++    if (name == "custom" && std::sscanf(to["CTRN_LAYOUT_TOP"].c_str(), "%f,%f,%f,%f", &top[0], &top[1], &top[2], &top[3]) == 4 &&
++        std::sscanf(to["CTRN_LAYOUT_BOTTOM"].c_str(), "%f,%f,%f,%f", &bottom[0], &bottom[1], &bottom[2], &bottom[3]) == 4)
++      pn_window_set_custom_layout(window, top, bottom);
++    else
++      pn_window_set_layout(window, name == "side" ? PN_LAYOUT_SIDE_BY_SIDE : name == "large" ? PN_LAYOUT_LARGE_TOP
++                                   : name == "top"  ? PN_LAYOUT_TOP_ONLY : name == "auto" ? PN_LAYOUT_AUTO : PN_LAYOUT_STACKED);
++  };
++#endif
+ 
+   host::Kernel kernel(memory, module);
+ #if defined(_WIN32)
+@@ -1667,6 +1705,22 @@ int main(int argc, char** argv) {
+       default: break;
+       }
+     }
++#if defined(__ANDROID__)
++    if (auto changes = ctrn_changes(); window && !changes.empty()) { // as the menu below does at each change
++      stop_presenter();
++      {
++        auto lock = kernel.lock();
++        read_changes(changes);
++        apply_look(settings_look);
++        gsp.set_stereo(settings_look.stereo != 0);
++        const float slider = settings_look.stereo ? 1.0f : 0.0f;
++        memory.write_any(0x1FF81080, &slider, 4);
++      }
++      if (active_present_hz.load(std::memory_order_relaxed) > 0.0 && !presenter.joinable()) start_presenter();
++      next = std::chrono::steady_clock::now();
++      std::printf("[host] settings changed\n");
++    }
++#endif
+     // F1: the settings over the game, the game paused (its threads wait for the kernel's lock, the sound too)
+     if (window && host::overlay_asked(input.buttons)) {
+       stop_presenter();
+@@ -2001,14 +2055,18 @@ int main(int argc, char** argv) {
+         double display_hz = pn_display_refresh_hz();
+         if (display_hz <= 0.0) display_hz = pn_window_display_hz(window);
+         const int before = governor.fps();
++#if defined(__ANDROID__)
++        governor.set_always(always_60);
++#endif
+         // a window over two seconds long: the app was in the background, or a menu was open
+         const int fps = seconds < 2.0 ? governor.window(steps_hz, shown_hz, display_hz) : before;
+-        static const bool rates = std::getenv("CTRN_RATE_FRAMES") && *std::getenv("CTRN_RATE_FRAMES");
++        static const bool rates = std::getenv("CTRN_SHOW_RATES") != nullptr;
+         if (rates || fps != before) {
+           std::printf("[fps] shown %.1f/s, the game %.1f/s, asked %d, limit %d, display %.1f%s\n", shown_hz, steps_hz, before,
+                       governor.limit(), display_hz, fps == before ? "" : fps > before ? ": higher" : ": lower");
+           std::fflush(stdout);
+         }
++        if (governor.failing()) std::printf("[fps] 60 does not hold: the game's own rate is %.0f\n", governor.nominal()), std::fflush(stdout);
+         if (fps != before) sync_fps_mode(fps, true);
+         since = now, given_at = given, steps_at = steps, made = 0;
+       }
