@@ -13,20 +13,22 @@ final class Loading extends View {
   private final Art d = new Art();
   private final Game game; // null: not found, no icon then
   private final Runnable skip;
+  private final String doing;
   private final RectF button = new RectF();
   private Bitmap wall;
   private float zoom = 1, shown;
   private int ready, all;
   private boolean held;
 
-  Loading(GameActivity owner, String name, Runnable skip) {
+  Loading(GameActivity owner, String name, boolean first, Runnable skip) {
     super(owner);
     Game found = null;
     for (Game j : Game.all(owner)) if (j.name.equals(name)) found = j;
     game = found;
     this.skip = skip;
+    doing = first ? "Preparing shaders, first time only" : "Loading shaders";
     setClickable(true);
-    setContentDescription(Words.of("Loading shaders"));
+    setContentDescription(Words.of(doing));
   }
 
   void progress(int ready, int all) {
@@ -55,7 +57,7 @@ final class Loading extends View {
     }
     float wide = card.right - 48 - left;
     d.text(c, game == null ? "Loading" : game.rom.title, left, card.top + 100, 42, Art.INK, true, Art.LEFT, wide);
-    d.text(c, "Loading shaders", left, card.top + 150, 28, Art.GREY, false, Art.LEFT, wide);
+    d.text(c, doing, left, card.top + 150, 28, Art.GREY, false, Art.LEFT, wide);
     float part = all > 0 ? Math.min(1, ready / (float) all) : 0;
     shown += (part - shown) * .2f;
     RectF bar = new RectF(card.left + 48, card.top + 232, card.right - 48, card.top + 270);

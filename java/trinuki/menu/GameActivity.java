@@ -11,6 +11,8 @@ import android.os.Handler;
 import android.os.HandlerThread;
 import android.os.Process;
 import android.os.SystemClock;
+import android.system.ErrnoException;
+import android.system.Os;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.KeyEvent;
@@ -44,6 +46,7 @@ public final class GameActivity extends fr.portnatif.sm3dl.MainActivity {
   private static final Pattern TOO_MUCH = Pattern.compile("\\[fps\\] 60 does not hold: the game's own rate is ([0-9]+)");
   private static final Pattern FIRST = Pattern.compile("\\[host\\] first picture after");
   private static final Pattern UNDER_WAY = Pattern.compile("\\[host\\] command list (under way|over)");
+  private static final String KNOWN = "pipelines.pnpl.generic";
   private static final String[] LISTS = {"pipelines.pnpl", "pipelines.pnpl.own"}; // the official engine's, and that of engine/
   static final String AGAIN = "again.txt"; // for the menu: the game to start again at once
   private static final int CALM = 15000, ADVICE = 20000; // ms without a shader compiling before 60 FPS is judged; the advice on the screen
@@ -84,9 +87,12 @@ public final class GameActivity extends fr.portnatif.sm3dl.MainActivity {
     String name = String.valueOf(getIntent().getStringExtra("game"));
     File game = new File(base, name);
     underWay = new File(game, "loading.txt");
-    if (underWay.isFile()) forgetShaders(game);
+    boolean without = underWay.isFile();
+    if (without) forgetShaders(game);
     underWay.delete();
-    boolean ahead = new File(game, LISTS[0]).length() > 0 || new File(game, LISTS[1]).length() > 0;
+    boolean earlier = new File(game, LISTS[0]).length() > 0 || new File(game, LISTS[1]).length() > 100; // (less: its heading alone)
+    // a new game's: those the preparation knows it draws with
+    boolean ahead = earlier || !without && new File(game, KNOWN).length() > 0;
     if (ahead) {
       try {
         SaveFiles.write(underWay, "1\n");
@@ -95,6 +101,12 @@ public final class GameActivity extends fr.portnatif.sm3dl.MainActivity {
         ahead = false;
       }
     }
+    if (!ahead)
+      try {
+        Os.setenv("PN_NO_KNOWN", "1", true); // the engine's: none of them before the first picture
+      } catch (ErrnoException e) {
+        // they are made, with nothing said meanwhile
+      }
     String asked = asked(new File(base, "menu.txt")); // (the engine takes the file away)
     super.onCreate(saved);
     refresh(asked);
@@ -104,7 +116,7 @@ public final class GameActivity extends fr.portnatif.sm3dl.MainActivity {
     draw();
     shaders = pill("", 0xFF6FB6E8, Gravity.TOP | Gravity.CENTER_HORIZONTAL);
     if (ahead) {
-      loading = new Loading(this, name, this::skipLoading);
+      loading = new Loading(this, name, !earlier, this::skipLoading);
       addContentView(loading, new ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
       wholeScreen();
     }

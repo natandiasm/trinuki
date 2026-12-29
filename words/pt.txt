@@ -78,6 +78,7 @@ D-pad = Direcional
 Circle pad = Analógico
 Loading = Carregando
 Loading shaders = Carregando shaders
+Preparing shaders, first time only = Preparando shaders (só desta vez)
 Getting ready… = Preparando…
 # of # = # de #
 Skip = Pular

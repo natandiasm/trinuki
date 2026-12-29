@@ -437,6 +437,7 @@ size_t Renderer::warm_pipelines(const std::string& path) {
 // program and its fixed functions' words): with them a game never played here has the general pipelines of its whole length
 // before its first picture. One of each program first, should there be no time for all
 size_t Renderer::warm_known() {
+  if (std::getenv("PN_NO_KNOWN")) return 0; // the app's, after a start that did not get through them
   std::ifstream in(recipes_path_.substr(0, recipes_path_.size() - 4) + ".generic", std::ios::binary);
   std::map<uint64_t, uint32_t> met;
   std::vector<std::pair<uint32_t, Recipe>> known;
