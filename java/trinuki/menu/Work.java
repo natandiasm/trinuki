@@ -276,6 +276,7 @@ final class Work {
           : exitCode == 128 + 9 ? "Android stopped the preparation, probably for lack of memory. Close other apps and try again: what was already compiled is reused."
           : "The preparation stopped with an error.";
     } else if (!j.ready()) error = "The preparation ended without producing the game.";
+    else SaveFiles.write(new File(j.folder, "prepared.txt"), Game.recompiler(c));
   }
 
   // the progress, from the lines of ctrn.py and build_module.py, as the engine's menu reads them

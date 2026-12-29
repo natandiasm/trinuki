@@ -1,0 +1,48 @@
+--- a/src/host/engine_interp.cpp
++++ b/src/host/engine_interp.cpp
+@@ -412,7 +412,7 @@
+       }
+     }
+     if (exact_) tick_period_s_ = 1.0 / native_tick_hz_;
+-    ++since_late_;
++    ++since_late_, ++since_late_before_;
+     if (dt < 0.25) ++ticks_timed_, ticks_seconds_ += dt, ticks_long_ += dt > 1.25 / native_tick_hz_;
+     static const bool long_log = std::getenv("CTRN_ENGINE_SKIP_LOG") != nullptr;
+     if (long_log && dt < 0.25 && dt > 1.25 / native_tick_hz_) {
+@@ -430,7 +430,10 @@
+       // counted in the game's steps of a second (60 and 120 steps were 1 and 2 s of a 60-step game, twice that of a
+       // 30-step one)
+       const uint32_t second = std::max(1u, static_cast<uint32_t>(native_tick_hz_ + 0.5));
+-      if (since_late_ < second) {
++      // the third late one within a second: two were often a hiccup (a phone's processor changing speed), and each such
++      // pair cost a whole second at the game's own rate. The cap to `few` lasts a quarter second at first, twice as
++      // long each time it was not enough (a 30-step game shown at 60, 1 step in 30 late: 9 s in 300 at 30, for 38)
++      if (since_late_before_ < second) {
+         // fewer images a step for a while, counted from the step's own: two thirds of them, then a third (2 then 1
+         // of a 60-step game's 3 at 144 Hz, 4 then 2 of a 30-step game's 5, and of a 60-step game's 2 at 120 Hz 2, that is all
+         // of them, then 1: rounded down the first level was 1 of 2 at once, and the game stayed at 60 images a second: capped at 2 and 1 whatever the game, a
+@@ -440,10 +443,12 @@
+         // a first time after two seconds without a cap: a quarter second at the first level (a scene set up, a first
+         // draw: 1 to 3 s of fewer images after each left gaps in bursts on a PC that kept up); late again within it or
+         // soon after, the levels and their lengths as before
++        if (single_steps_ == 0) few_steps_ = 0;
+         if (single_steps_ == 0 && calm_steps_ > 2 * second) image_cap_ = some, single_steps_ = std::max(2u, second / 4);
+-        else image_cap_ = single_steps_ > 0 ? few : some, single_steps_ = image_cap_ == few ? second : 2 * second;
++        else image_cap_ = single_steps_ > 0 ? few : some, single_steps_ = image_cap_ == few ? few_steps_ = few_steps_ ? std::min(second, 2 * few_steps_) : std::max(2u, second / 4) : 2 * second;
+         calm_steps_ = 0;
+       }
++      since_late_before_ = since_late_;
+       since_late_ = 0;
+       ++steps_late_;
+     }
+--- a/src/host/engine_interp.hpp
++++ b/src/host/engine_interp.hpp
+@@ -332,6 +332,8 @@
+   // cap. The cap is raised again only when the step's measured work (update to last image shown, without the wait
+   // for the display) says one more image fits: trying blindly cost a 33 ms step every half second.
+   uint32_t since_late_ = 1000;
++  uint32_t since_late_before_ = 1000; // steps since the late one before the last
++  uint32_t few_steps_ = 0; // how long the last cap to the fewest images was; 0: none lately
+   std::atomic<bool> step_busy_{false};
+   std::atomic<int64_t> step_from_ns_{0};
+   bool step_told_ = false; // this game's override calls step_waiting()

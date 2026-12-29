@@ -1208,27 +1208,15 @@ size_t Renderer::pipeline_threads(bool ahead) {
   static const size_t cores = std::max(std::thread::hardware_concurrency(), 2u);
   // a driver takes hundreds of megabytes for the largest shaders: no more of them than the device has gigabytes
   static const size_t memory = std::max<size_t>(static_cast<size_t>(device_memory() >> 30), 2);
-  // during the game half of the cores to begin with, then what is measured (pace.hpp)
   return std::min({ahead ? cores - 1 : cores / 2, memory, size_t{6}});
 }
 
-// one more than those that wait for nobody: a general one always finds its place
+// During the game one, and one more for those that nothing can stand in for. Each has a general one drawing in its place,
+// and several at once cost more than they give: beside four others one took 4 s for 1 alone, the processor heated, and
+// the game went from 47 pictures a second to 25 (Snapdragon 695)
 size_t Renderer::pipelines_at_once() const {
   static const bool asked = [] { const char* n = std::getenv("PN_DAWN_THREADS"); return n && std::atoi(n) > 0; }();
-  if (ahead_ || asked) return pipeline_threads(ahead_);
-  return std::min<size_t>(static_cast<size_t>(pace_.at_once()) + 1, pipeline_threads(true));
-}
-
-void Renderer::timed_pipeline(size_t beside, double milliseconds) {
-  const int before = pace_.at_once();
-  pace_.took(static_cast<int>(beside), milliseconds);
-  if (pace_.at_once() == before) return;
-  std::ofstream(gpu::cache_dir() / "pace-aside", std::ios::trunc) << pace_.text();
-  if (std::getenv("PN_LOG_SLOW")) {
-    std::string text = pace_.text();
-    std::replace(text.begin(), text.end(), '\n', ';');
-    std::fprintf(stderr, "[picanative] %d pipelines at a time now (number, timed, ms each: %s)\n", pace_.at_once(), text.c_str());
-  }
+  return ahead_ || asked ? pipeline_threads(ahead_) : 2;
 }
 
 // A driver may crash on a shader it cannot compile (Adreno ones on some lighting), or take all the memory. Each
@@ -1258,11 +1246,7 @@ void Renderer::set_async_pipelines(bool on, bool wait) {
   if (!on) return;
   std::error_code error;
   std::filesystem::create_directories(gpu::cache_dir(), error);
-  {
-    std::ifstream in(gpu::cache_dir() / "pace-aside");
-    pace_.read(std::string(std::istreambuf_iterator<char>(in), {}));
-    pace_.limits(static_cast<int>(pipeline_threads(false)) - 1, static_cast<int>(pipeline_threads(true)) - 1);
-  }
+  std::filesystem::remove(gpu::cache_dir() / "pace-aside", error); // an earlier version's
   for (const auto& entry : std::filesystem::directory_iterator(gpu::cache_dir(), error))
     if (const std::string name = entry.path().filename().string(); name.starts_with("suspect-")) suspects_.insert(name.substr(8));
     else if (name.starts_with("making-")) refused_.insert(name);
@@ -1283,7 +1267,7 @@ void Renderer::start_pipeline(const Recipe& recipe, bool quiet) {
   const std::filesystem::path making = making_file(recipe);
   if (!making.empty()) {
     if (refused_.count(making.filename().string())) {
-      compiling_.erase(recipe.id);
+      compiling_.erase(recipe.id), ++pipelines_made_;
       pipelines_[recipe.id] = {};
       return;
     }
@@ -1294,17 +1278,14 @@ void Renderer::start_pipeline(const Recipe& recipe, bool quiet) {
   const std::string id = recipe.id, source = recipe.vertex + recipe.fragment;
   const gpu::LowPriorityThreads low;
   const auto since = std::chrono::steady_clock::now();
-  const bool timed = !ahead_ && !quiet && !first_needed(id); // the general ones are longer than the others
-  const size_t beside = warming_.size() + 1;
   warming_[id] = gpu_.device.CreateRenderPipelineAsync(
       pd, wgpu::CallbackMode::WaitAnyOnly,
-      [this, id, source, making, since, timed, beside, quiet](wgpu::CreatePipelineAsyncStatus status, wgpu::RenderPipeline ready, wgpu::StringView message) {
+      [this, id, source, making, since, quiet](wgpu::CreatePipelineAsyncStatus status, wgpu::RenderPipeline ready, wgpu::StringView message) {
         // PN_LOG_SLOW: told as it is, this one among those compiling, for the app to show
         static const bool log = std::getenv("PN_LOG_SLOW") != nullptr;
         const double took = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - since).count();
         if (log && !quiet) std::fprintf(stderr, "[picanative] pipeline ready after %.0f ms (%zu compiling)\n", took, compiling_.size());
-        if (timed && !ahead_) timed_pipeline((beside + warming_.size() + 1) / 2, took);
-        compiling_.erase(id);
+        compiling_.erase(id), ++pipelines_made_;
         std::error_code ignored;
         if (making_.erase(making)) std::filesystem::remove(making, ignored);
         if (const std::string name = making.filename().string(); suspects_.erase(name)) std::filesystem::remove(gpu::cache_dir() / ("suspect-" + name), ignored);
@@ -1327,10 +1308,13 @@ void Renderer::pump_pipelines() {
   if (warming_.count(alone_) && now - alone_since_ < std::chrono::seconds(5)) return;
   while (!queued_.empty() && warming_.size() < pipelines_at_once()) {
     auto chosen = queued_.end();
+    uint32_t most = 0; // draws that wait for it
     for (auto it = queued_.begin(); it != queued_.end(); ++it) {
       if (alone(*it)) continue;
-      if (chosen == queued_.end()) chosen = it;
       if (ahead_ || first_needed(it->id)) { chosen = it; break; }
+      const auto asked = compiling_.find(it->id);
+      const uint32_t draws = asked == compiling_.end() ? 0 : asked->second;
+      if (chosen == queued_.end() || draws > most) chosen = it, most = draws;
     }
     const bool suspect = chosen == queued_.end();
     // the others wait for the general ones that compile, and leave a thread for the next one of these
@@ -1346,7 +1330,7 @@ void Renderer::pump_pipelines() {
     Recipe next = std::move(*chosen);
     queued_.erase(chosen);
     if (!read_recipe(next)) { // the file is gone: made when a draw asks
-      compiling_.erase(next.id);
+      compiling_.erase(next.id), ++pipelines_made_;
       continue;
     }
     start_pipeline(next);
@@ -1387,10 +1371,29 @@ void put_string(std::ofstream& out, const std::string& s) {
   out.write(s.data(), n);
 }
 
+// The disk has nearly all of them, but for a game new here or after a driver's update, when they take minutes. The general
+// ones draw everything: those are waited for (kGeneralWait), the others only a while and then made as the game runs
+bool Renderer::warmed_enough() {
+  constexpr std::chrono::seconds kOwnWait{12}, kGeneralWait{90};
+  const auto waited = std::chrono::steady_clock::now() - warm_since_;
+  if (waited < kOwnWait) return false;
+  const bool general = std::any_of(queued_.begin(), queued_.end(), [](const Recipe& r) { return first_needed(r.id); }) ||
+                       std::any_of(warming_.begin(), warming_.end(), [](const auto& w) { return first_needed(w.first); });
+  if (general && waited < kGeneralWait) return false;
+  // to the ones made one at a time when nothing else is, ahead of those already there
+  for (auto r = queued_.rbegin(); r != queued_.rend(); ++r) compiling_.erase(r->id), ++pipelines_made_, later_.push_front(std::move(*r));
+  if (std::getenv("PN_LOG_SLOW"))
+    std::fprintf(stderr, "[picanative] %zu pipelines left for while the game runs, %zu under way\n", queued_.size(), warming_.size());
+  queued_.clear();
+  return true;
+}
+
 size_t Renderer::warm_some(size_t count) {
   static const bool only_kept = std::getenv("CTRN_WARM_ONLY") != nullptr;
   ahead_ = true;
+  if (warm_since_ == decltype(warm_since_){}) warm_since_ = std::chrono::steady_clock::now();
   for (size_t made = 0; made < count && !(queued_.empty() && warming_.empty()); ++made) {
+    if (!only_kept && !wait_ && warmed_enough()) break;
     const std::string id = queued_.empty() ? warming_.begin()->first : queued_.front().id;
     wait_pipeline(id, UINT64_MAX);
     ++stats_.pipelines_warmed;
@@ -1407,6 +1410,68 @@ size_t Renderer::warm_some(size_t count) {
   return queued_.size();
 }
 
+// a blending that puts the source in place of what was there is no blending: one pipeline for both, and the GPU reads less
+void Renderer::plain_blend(std::vector<uint32_t>& s) {
+  const uint32_t replaces[7] = {1, static_cast<uint32_t>(wgpu::BlendOperation::Add), static_cast<uint32_t>(wgpu::BlendFactor::One),
+                                static_cast<uint32_t>(wgpu::BlendFactor::Zero), static_cast<uint32_t>(wgpu::BlendOperation::Add),
+                                static_cast<uint32_t>(wgpu::BlendFactor::One), static_cast<uint32_t>(wgpu::BlendFactor::Zero)};
+  if (std::equal(replaces, replaces + 7, s.begin() + 3)) std::fill(s.begin() + 3, s.begin() + 10, 0);
+}
+
+// the fixed functions of a draw's pipeline, as describe() reads them
+std::vector<uint32_t> Renderer::state_words(const draw::Config& c) {
+  std::vector<uint32_t> s(19, 0);
+  // the PICA's culling, seen with y pointing up: 1 drops counter-clockwise, 2 clockwise
+  wgpu::CullMode cull = wgpu::CullMode::None;
+  if (c.cull == 1) cull = c.upside_down ? wgpu::CullMode::Back : wgpu::CullMode::Front;
+  else if (c.cull == 2) cull = c.upside_down ? wgpu::CullMode::Front : wgpu::CullMode::Back;
+  s[0] = static_cast<uint32_t>(cull), s[1] = static_cast<uint32_t>(wgpu::FrontFace::CCW);
+  s[0] |= ((c.layered() ? kLayered : 0u) | (c.shadow_map ? kShadowMap : 0u)) << 8; // the layout it takes (describe)
+  wgpu::ColorWriteMask mask = wgpu::ColorWriteMask::None;
+  if (c.color_mask & 1) mask |= wgpu::ColorWriteMask::Red;
+  if (c.color_mask & 2) mask |= wgpu::ColorWriteMask::Green;
+  if (c.color_mask & 4) mask |= wgpu::ColorWriteMask::Blue;
+  if (c.color_mask & 8) mask |= wgpu::ColorWriteMask::Alpha;
+  if (c.logic_mode == 7 || c.shadow_map) mask = wgpu::ColorWriteMask::None; // no-op: the buffer keeps its color
+  s[2] = static_cast<uint32_t>(mask);
+  wgpu::BlendState blend{};
+  if (c.logic_mode == 0) {
+    blend.color = {blend_op(c.blend), blend_factor(c.blend >> 16), blend_factor(c.blend >> 20)};
+    blend.alpha = {blend_op(c.blend >> 8), blend_factor(c.blend >> 24), blend_factor(c.blend >> 28)};
+    // min and max take no factors
+    if (blend.color.operation == wgpu::BlendOperation::Min || blend.color.operation == wgpu::BlendOperation::Max)
+      blend.color.srcFactor = blend.color.dstFactor = wgpu::BlendFactor::One;
+    if (blend.alpha.operation == wgpu::BlendOperation::Min || blend.alpha.operation == wgpu::BlendOperation::Max)
+      blend.alpha.srcFactor = blend.alpha.dstFactor = wgpu::BlendFactor::One;
+    s[3] = 1;
+    s[4] = static_cast<uint32_t>(blend.color.operation), s[5] = static_cast<uint32_t>(blend.color.srcFactor);
+    s[6] = static_cast<uint32_t>(blend.color.dstFactor), s[7] = static_cast<uint32_t>(blend.alpha.operation);
+    s[8] = static_cast<uint32_t>(blend.alpha.srcFactor), s[9] = static_cast<uint32_t>(blend.alpha.dstFactor);
+  }
+  if (c.logic_mode == 8) { // the buffer's color inverted: white times one minus it
+    s[3] = 1, s[4] = s[7] = static_cast<uint32_t>(wgpu::BlendOperation::Add);
+    s[5] = s[8] = static_cast<uint32_t>(wgpu::BlendFactor::OneMinusDst), s[6] = s[9] = static_cast<uint32_t>(wgpu::BlendFactor::Zero);
+  }
+  s[10] = c.depth_write ? 1 : 0;
+  s[11] = static_cast<uint32_t>(c.depth_test ? compare(c.depth_test - 1) : wgpu::CompareFunction::Always);
+  if (c.stencil) {
+    s[12] = 1;
+    s[13] = static_cast<uint32_t>(compare(c.stencil_test & 7));
+    s[14] = static_cast<uint32_t>(stencil_op(c.stencil_op));
+    s[15] = static_cast<uint32_t>(stencil_op(c.stencil_op >> 4));
+    s[16] = static_cast<uint32_t>(stencil_op(c.stencil_op >> 8));
+    s[17] = c.stencil_test >> 24 & 0xFF;
+    s[18] = c.stencil_test >> 8 & 0xFF;
+  }
+  if (c.general) plain_blend(s);
+  return s;
+}
+
+std::string Renderer::id_of(const draw::Config& c) {
+  const std::vector<uint32_t> key = c.general ? c.general_key(state_words(c)) : c.key();
+  return std::string(reinterpret_cast<const char*>(key.data()), key.size() * 4);
+}
+
 constexpr uint64_t kLongestWait = 5000; // milliseconds a draw holds the game for its pipeline, when asked to wait
 
 // the draw's own pipeline, or the general one while it compiles (its state then goes in the uniforms)
@@ -1415,11 +1480,7 @@ wgpu::RenderPipeline Renderer::pipeline_for(const draw::Config& c, const pica::S
   static const auto set = [](const char* name) { const char* v = std::getenv(name); return v && *v && *v != '0'; };
   static const bool only = set("PN_GENERIC_ONLY"), never = set("PN_NO_GENERIC");
   if (never || !c.can_be_general() || (!only && !async_)) return pipeline(c, vs, wait_ ? kLongestWait : 20);
-  const auto id = [](const draw::Config& config) {
-    const std::vector<uint32_t> key = config.key();
-    return std::string(reinterpret_cast<const char*>(key.data()), key.size() * 4);
-  };
-  const std::string own_id = only ? std::string() : id(c);
+  const std::string own_id = only ? std::string() : id_of(c);
   const auto found = only ? pipelines_.end() : pipelines_.find(own_id);
   if (found != pipelines_.end() && found->second.pipeline) return use(own_id, found->second);
   const draw::Config g = c.as_general();
@@ -1428,8 +1489,10 @@ wgpu::RenderPipeline Renderer::pipeline_for(const draw::Config& c, const pica::S
     if (found == pipelines_.end() && wait_) {
       if (const wgpu::RenderPipeline own = pipeline(c, vs, kLongestWait)) return own; // else the general one
     } else if (found == pipelines_.end()) {
-      const std::string general_id = id(g);
-      const bool started = compiling_.count(own_id) != 0;
+      const std::string general_id = id_of(g);
+      const auto under_way = compiling_.find(own_id);
+      const bool started = under_way != compiling_.end();
+      if (started) ++under_way->second;
       // its own under way and the general one there: nothing to look into again for each of its draws, which can be
       // hundreds a picture for the seconds it takes (command_list() sees to those that finished)
       if (const auto there = pipelines_.find(general_id); started && there != pipelines_.end() && there->second.pipeline) {
@@ -1460,7 +1523,7 @@ wgpu::RenderPipeline Renderer::pipeline_for(const draw::Config& c, const pica::S
     return general;
   }
   // the general one failed, or ended an earlier run: the draw's own, whatever comes of it
-  const auto made = pipelines_.find(id(g));
+  const auto made = pipelines_.find(id_of(g));
   return made != pipelines_.end() ? pipeline(c, vs, 0) : nullptr;
 }
 
@@ -1489,8 +1552,7 @@ uint32_t Renderer::inputs_of(uint64_t program, const pica::ShaderUnit& unit) {
 
 // milliseconds: how long to wait for one that is compiling
 wgpu::RenderPipeline Renderer::pipeline(const draw::Config& c, const pica::ShaderUnit& vs, uint64_t milliseconds) {
-  const std::vector<uint32_t> key = c.key();
-  std::string id(reinterpret_cast<const char*>(key.data()), key.size() * 4);
+  const std::string id = id_of(c);
   auto found = pipelines_.find(id);
   if (found != pipelines_.end()) return use(id, found->second);
   if (given_up_.count(id)) milliseconds = 0; // waited for once, as long as it is worth
@@ -1518,53 +1580,11 @@ wgpu::RenderPipeline Renderer::pipeline(const draw::Config& c, const pica::Shade
   const std::string vertex_source = draw::vertex_wgsl(c, translated(c.program, vs)), fragment_source = draw::fragment_wgsl(c);
   const std::string source = vertex_source + fragment_source; // for error reports
   wgpu::RenderPipeline result;
-  Recipe recipe{id, vertex_source, fragment_source, std::vector<uint32_t>(19, 0)};
+  Recipe recipe{id, vertex_source, fragment_source, state_words(c)};
   const std::string error = gpu::checked(gpu_, [&] {
     if (!modules_.count(vertex_source)) ++stats_.vertex_modules;
-    auto& s = recipe.state;
-    // the PICA's culling, seen with y pointing up: 1 drops counter-clockwise, 2 clockwise
-    wgpu::CullMode cull = wgpu::CullMode::None;
-    if (c.cull == 1) cull = c.upside_down ? wgpu::CullMode::Back : wgpu::CullMode::Front;
-    else if (c.cull == 2) cull = c.upside_down ? wgpu::CullMode::Front : wgpu::CullMode::Back;
-    s[0] = static_cast<uint32_t>(cull), s[1] = static_cast<uint32_t>(wgpu::FrontFace::CCW);
-    s[0] |= ((c.layered() ? kLayered : 0u) | (c.shadow_map ? kShadowMap : 0u)) << 8; // the layout it takes (describe)
-    wgpu::ColorWriteMask mask = wgpu::ColorWriteMask::None;
-    if (c.color_mask & 1) mask |= wgpu::ColorWriteMask::Red;
-    if (c.color_mask & 2) mask |= wgpu::ColorWriteMask::Green;
-    if (c.color_mask & 4) mask |= wgpu::ColorWriteMask::Blue;
-    if (c.color_mask & 8) mask |= wgpu::ColorWriteMask::Alpha;
-    if (c.logic_mode == 7 || c.shadow_map) mask = wgpu::ColorWriteMask::None; // no-op: the buffer keeps its color
-    s[2] = static_cast<uint32_t>(mask);
-    wgpu::BlendState blend{};
-    if (c.logic_mode == 0) {
-      blend.color = {blend_op(c.blend), blend_factor(c.blend >> 16), blend_factor(c.blend >> 20)};
-      blend.alpha = {blend_op(c.blend >> 8), blend_factor(c.blend >> 24), blend_factor(c.blend >> 28)};
-      // min and max take no factors
-      if (blend.color.operation == wgpu::BlendOperation::Min || blend.color.operation == wgpu::BlendOperation::Max)
-        blend.color.srcFactor = blend.color.dstFactor = wgpu::BlendFactor::One;
-      if (blend.alpha.operation == wgpu::BlendOperation::Min || blend.alpha.operation == wgpu::BlendOperation::Max)
-        blend.alpha.srcFactor = blend.alpha.dstFactor = wgpu::BlendFactor::One;
-      s[3] = 1;
-      s[4] = static_cast<uint32_t>(blend.color.operation), s[5] = static_cast<uint32_t>(blend.color.srcFactor);
-      s[6] = static_cast<uint32_t>(blend.color.dstFactor), s[7] = static_cast<uint32_t>(blend.alpha.operation);
-      s[8] = static_cast<uint32_t>(blend.alpha.srcFactor), s[9] = static_cast<uint32_t>(blend.alpha.dstFactor);
-    }
-    if (c.logic_mode == 8) { // the buffer's color inverted: white times one minus it
-      s[3] = 1, s[4] = s[7] = static_cast<uint32_t>(wgpu::BlendOperation::Add);
-      s[5] = s[8] = static_cast<uint32_t>(wgpu::BlendFactor::OneMinusDst), s[6] = s[9] = static_cast<uint32_t>(wgpu::BlendFactor::Zero);
-    }
-    s[10] = c.depth_write ? 1 : 0;
-    s[11] = static_cast<uint32_t>(c.depth_test ? compare(c.depth_test - 1) : wgpu::CompareFunction::Always);
-    if (c.stencil) {
-      s[12] = 1;
-      s[13] = static_cast<uint32_t>(compare(c.stencil_test & 7));
-      s[14] = static_cast<uint32_t>(stencil_op(c.stencil_op));
-      s[15] = static_cast<uint32_t>(stencil_op(c.stencil_op >> 4));
-      s[16] = static_cast<uint32_t>(stencil_op(c.stencil_op >> 8));
-      s[17] = c.stencil_test >> 24 & 0xFF;
-      s[18] = c.stencil_test >> 8 & 0xFF;
-    }
     // kept for the next runs (warm_pipelines), once
+    const auto& s = recipe.state;
     if (!recipes_path_.empty() && recipes_known_.insert(id).second) {
       std::ofstream out(recipes_path_, std::ios::binary | std::ios::app);
       put_string(out, recipe.id), put_string(out, recipe.vertex), put_string(out, recipe.fragment);
@@ -1579,7 +1599,7 @@ wgpu::RenderPipeline Renderer::pipeline(const draw::Config& c, const pica::Shade
     }
     // compiled on Dawn's threads: the draws that need it wait (are skipped)
     // until it is ready, and the game goes on meanwhile
-    compiling_.insert(id);
+    compiling_.emplace(id, 0);
     queued_.push_front(recipe);
   });
   if (async_ && error.empty()) {
@@ -1883,11 +1903,21 @@ void Renderer::record(const pica::State& state, bool indexed, const std::vector<
   d.shadow_map = shadow_map;
   if (kept && kept->pipeline && kept->tick + kKeptTicks > tick_ && kept->aligned == config.aligned) {
     d.pipeline = kept->pipeline;
+  } else if (kept && kept->stand_in && kept->made == pipelines_made_ && kept->tick + kKeptTicks > tick_ && kept->aligned == config.aligned) {
+    // nothing has finished since: its own still compiles, and asking for it again costs more than the draw
+    d.pipeline = kept->stand_in;
+    ++*kept->asked, ++stats_.general, ++stats_.waiting;
+    draw::fill_general(config, du);
   } else {
     const uint64_t general = stats_.general;
     d.pipeline = pipeline_for(config, vs, du);
-    if (kept) // (the general one goes with settings of the draw's, and until its own is there only)
-      kept->pipeline = general == stats_.general ? d.pipeline : nullptr, kept->tick = tick_, kept->aligned = config.aligned;
+    if (kept) { // (the general one goes with settings of the draw's, and until its own is there only)
+      const bool own = general == stats_.general;
+      kept->pipeline = own ? d.pipeline : nullptr, kept->tick = tick_, kept->aligned = config.aligned;
+      kept->stand_in = nullptr;
+      if (const auto under_way = own || !d.pipeline ? compiling_.end() : compiling_.find(id_of(config)); under_way != compiling_.end())
+        kept->stand_in = d.pipeline, kept->made = pipelines_made_, kept->asked = &under_way->second;
+    }
   }
   if (!d.pipeline) {
     ++stats_.skipped;

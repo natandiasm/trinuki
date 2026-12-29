@@ -896,6 +896,54 @@ fn cast_shadow(place: vec2u, d: u32, green: u32) {
 
 } // namespace
 
+// The general vertex stage: the arrays' fields and the outputs' places come from the draw's uniforms too (the z and w of
+// its loaders, which nothing else reads: fill_general), so that one shader does for every layout a program is given.
+// w of 0-11 then z of 0-3: an input each; z of 4-9: four outputs' places each; z of 10: the picture upside down
+const char* kGeneralVertex = R"(fn component(a: u32, kind: u32) -> f32 {
+  let low = arena[a >> 2u] >> ((a & 3u) * 8u);
+  if (kind == 0u) { return f32(extractBits(bitcast<i32>(low), 0u, 8u)); }
+  if (kind == 1u) { return f32(low & 0xFFu); }
+  var bits = low;
+  if ((a & 3u) > select(0u, 2u, kind == 2u)) { bits = low | (arena[(a >> 2u) + 1u] << (32u - (a & 3u) * 8u)); }
+  if (kind == 2u) { return f32(extractBits(bitcast<i32>(bits), 0u, 16u)); }
+  return bitcast<f32>(bits);
+}
+var<private> outputs: array<vec4f, 16>;
+fn output(semantic: u32) -> f32 {
+  let place = (dr.loaders[4u + (semantic >> 2u)].z >> ((semantic & 3u) * 8u)) & 0xFFu;
+  if (place > 63u) { return 0.0; }
+  return outputs[place >> 2u][place & 3u];
+}
+@vertex fn vs(@builtin(vertex_index) vi: u32) -> VOut {
+  var v: array<vec4f, 16>;
+  for (var i = 0u; i < 16u; i++) {
+    var f = 0u;
+    if (i < 12u) { f = dr.loaders[i].w; } else { f = dr.loaders[i - 12u].z; }
+    if (f == 0u) {
+      v[i] = dr.defaults[i];
+      continue;
+    }
+    let array_of = dr.loaders[(f >> 20u) & 15u];
+    let at = array_of.x + vi * array_of.y + (f & 0xFFFFu);
+    let kind = (f >> 16u) & 3u;
+    let size = select(4u, 1u << (kind >> 1u), kind < 3u);
+    var value = vec4f(0.0, 0.0, 0.0, 1.0);
+    for (var k = 0u; k <= ((f >> 18u) & 3u); k++) { value[k] = component(at + k * size, kind); }
+    v[i] = value;
+  }
+  outputs = pica_vs(v);
+  let pos = vec4f(output(0u), output(1u), output(2u), output(3u));
+  var vout: VOut;
+  let y = dr.clip.z * pos.y + dr.clip.w * pos.w;
+  vout.position = vec4f(dr.clip.x * pos.x + dr.clip.y * pos.w, select(y, -y, dr.loaders[10].z != 0u), -pos.z, pos.w);
+  vout.color = vec4f(output(8u), output(9u), output(10u), output(11u));
+  vout.uv01 = vec4f(output(12u), output(13u), output(14u), output(15u));
+  vout.uv2 = vec2f(output(22u), output(23u));
+  vout.uv0w = output(16u);
+  vout.quaternion = vec4f(output(4u), output(5u), output(6u), output(7u));
+  vout.view = vec3f(output(18u), output(19u), output(20u));
+)";
+
 std::string vertex_wgsl(const Config& c, const std::string& program) {
   std::ostringstream w;
   w << shadergen::kVertexUniformsWgsl;
@@ -904,6 +952,10 @@ std::string vertex_wgsl(const Config& c, const std::string& program) {
        "@group(0) @binding(2) var<storage, read> arena: array<u32>;\n";
   w << program;
   w << vout_struct(c);
+  if (c.general) {
+    w << kGeneralVertex << (c.clip_plane ? "  vout.clip = dot(dr.clip_plane, pos);\n" : "") << "  return vout;\n}\n";
+    return w.str();
+  }
   // the four bytes from any address
   w << "fn word(a: u32) -> u32 {\n  let s = (a & 3u) * 8u;\n  let low = arena[a >> 2u];\n"
        "  if (s == 0u) { return low; }\n  return (low >> s) | (arena[(a >> 2u) + 1u] << (32u - s));\n}\n";
@@ -1201,12 +1253,8 @@ fn table_value(inputs: ptr<function, array<f32, 8>>, field: u32, table: u32, two
 
 Config Config::as_general() const {
   Config g;
-  g.program = program, g.entry = entry, g.output_mask = output_mask, g.output_total = output_total;
-  std::copy(output_map, output_map + 7, g.output_map);
-  g.loader_count = loader_count;
-  std::copy(loader_fields, loader_fields + 12, g.loader_fields);
-  g.fields = fields, g.aligned = aligned, g.topology = topology, g.plain_depth = plain_depth;
-  g.upside_down = upside_down, g.anisotropy = anisotropy;
+  g.program = program; // its entry point is in it
+  g.plain_depth = plain_depth, g.upside_down = upside_down, g.anisotropy = anisotropy;
   // what the fixed functions make of it
   g.logic_mode = logic_mode == 0 || logic_mode == 7 || logic_mode == kInvertedCopy || logic_mode == kInvert ? logic_mode : 1;
   g.blend = blend, g.color_mask = color_mask, g.depth_test = depth_test, g.depth_write = depth_write;
@@ -1217,7 +1265,31 @@ Config Config::as_general() const {
   return g;
 }
 
+std::vector<uint32_t> Config::general_key(const std::vector<uint32_t>& state) const {
+  std::vector<uint32_t> k{static_cast<uint32_t>(program), static_cast<uint32_t>(program >> 32)};
+  k.insert(k.end(), state.begin(), state.end());
+  k.push_back((plain_depth ? 1u : 0u) | features() << 1 | (logic_mode == kInvertedCopy ? 1u << 8 : 0u) |
+              (logic_mode == kInvert ? 1u << 9 : 0u) | anisotropy << 16);
+  k.insert(k.end(), {0u, 0u, 0u, 0u, 0u, 1u}); // ends as key()'s do
+  return k;
+}
+
 void fill_general(const Config& c, DrawUniforms& du) {
+  // the vertex stage's: see kGeneralVertex
+  for (int i = 0; i < 12; ++i) du.loaders[i][2] = du.loaders[i][3] = 0;
+  size_t field = 0;
+  for (uint32_t l = 0; l < c.loader_count; ++l)
+    for (uint32_t i = 0; i < c.loader_fields[l]; ++i, ++field) {
+      const Field& f = c.fields[field];
+      (f.input < 12 ? du.loaders[f.input][3] : du.loaders[f.input - 12][2]) =
+          1u << 31 | l << 20 | (f.count - 1) << 18 | std::min(f.type, 3u) << 16 | (f.offset & 0xFFFF);
+    }
+  const Semantics s = semantics(c);
+  for (int i = 0; i < 24; ++i) {
+    const uint32_t place = s.slots[i].reg < 0 ? 0xFFu : static_cast<uint32_t>(s.slots[i].reg * 4 + s.slots[i].component);
+    du.loaders[4 + i / 4][2] |= place << (i % 4 * 8);
+  }
+  du.loaders[10][2] = c.upside_down ? 1 : 0;
   for (int s = 0; s < 6; ++s) {
     for (int k = 0; k < 3; ++k) du.general_tev[s][k] = c.tev[s][k];
     du.general_tev[s][3] = c.tev_scale[s] | (passthrough(c, s) ? 0x80000000u : 0u);

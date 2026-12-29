@@ -64,8 +64,8 @@ struct Config {
   bool shadow_map = false;                 // 0x100: the color buffer is a shadow map (depth and strength)
   bool premultiplied = false;              // the source's blend factor is a constant other than the destination's
   bool flat = false;                       // 0x058: a triangle has its last vertex's color
-  // the fragment stage read from the draw's uniforms (DrawUniforms::general) rather than written out for it: one
-  // shader for all, slower to run, there while the draw's own compiles or where a driver cannot compile that one
+  // the vertices' layout and the fragment stage read from the draw's uniforms (DrawUniforms::general) rather than written
+  // out for it: one shader for all a program's draws, slower to run, there while the draw's own compiles or where a driver cannot compile that one
   bool general = false;
 
   uint32_t features() const {
@@ -75,6 +75,7 @@ struct Config {
   bool can_be_general() const { return proctex == 0; }
   Config as_general() const; // the draws the same general pipeline can do have the same one
   std::vector<uint32_t> key() const;
+  std::vector<uint32_t> general_key(const std::vector<uint32_t>& state) const; // of a general one: its fixed functions' words
   void forget_inputs(uint32_t read); // the arrays of the inputs the program does not read (a bit for each it does)
 };
 
@@ -92,7 +93,7 @@ std::string fragment_wgsl(const Config& config);
 // Uniform block of a draw, as the WGSL `Draw` struct lays it out: everything
 // per draw that is not in the key. Built by the renderer.
 struct alignas(16) DrawUniforms {
-  uint32_t loaders[12][4];     // x: byte address of the draw's first vertex in the arena, y: stride, z: size
+  uint32_t loaders[12][4];     // x: byte address of the draw's first vertex in the arena, y: stride; z, w: for the general vertex stage
   float defaults[16][4];       // what each input holds before the arrays
   float clip[4];               // x: x scale, y: x offset, z: y scale, w: y offset (clip-space viewport)
   float depth[4];              // x: scale, y: offset, z: w-buffer (0/1)

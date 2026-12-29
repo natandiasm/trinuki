@@ -26,7 +26,7 @@ final class GamePage extends Page {
     for (Game one : Game.all(t.owner)) if (one.name.equals(name)) j = one;
     if (j == null) return;
     ready = j.ready();
-    module = ready ? "Prepared on this device  ·  " + SaveFiles.sizeText(j.module().length()) : "Not prepared on this device yet";
+    module = ready ? (j.olderCode(t.owner) ? "Prepared by an earlier version  ·  " : "Prepared on this device  ·  ") + SaveFiles.sizeText(j.module().length()) : "Not prepared on this device yet";
     List<File> f = SaveFiles.walk(j.saves());
     long bytes = 0;
     for (File one : f) bytes += one.length();

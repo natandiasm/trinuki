@@ -5,6 +5,8 @@ import android.content.Context;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.IOException;
+import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -61,9 +63,25 @@ final class Game {
     return module().isFile() && new File(folder, "code.bin").isFile() && new File(folder, "exh.bin").isFile();
   }
 
+  /** What the game's code is made with (build.sh writes it): another word, and preparing it again makes another code. */
+  static String recompiler(Context c) {
+    try (InputStream in = c.getAssets().open("recompiler.txt")) {
+      byte[] b = new byte[64];
+      return new String(b, 0, Math.max(0, in.read(b)), StandardCharsets.UTF_8).trim();
+    } catch (IOException e) {
+      return "";
+    }
+  }
+
+  /** Whether another recompiler made it; not known for a game prepared before this was written down: no. */
+  boolean olderCode(Context c) {
+    String made = SaveFiles.tail(new File(folder, "prepared.txt"), 64).trim();
+    return ready() && !made.isEmpty() && !made.equals(recompiler(c));
+  }
+
   /** What the preparation made, so that the next one starts over from the ROM there now (what it compiled is kept). */
   static void forgetPreparation(File folder) {
-    for (String f : new String[] {"lib" + folder.getName() + "_aot.so", "code.bin", "exh.bin", "game.env", "shaders.pnvs"}) new File(folder, f).delete();
+    for (String f : new String[] {"lib" + folder.getName() + "_aot.so", "code.bin", "exh.bin", "game.env", "shaders.pnvs", "prepared.txt"}) new File(folder, f).delete();
   }
 
   /** The game leaves the app; its saves, their backups and its settings stay, for the day it comes back. */

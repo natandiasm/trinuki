@@ -1,6 +1,5 @@
 #pragma once
 
-#include "picanative/pace.hpp"
 #include "picanative/draw.hpp"
 #include "picanative/geometry.hpp"
 #include "picanative/gpu.hpp"
@@ -208,6 +207,9 @@ private:
   wgpu::TextureView empty_cube_;
   // what a pipeline's layout has beside the usual one's: unit 0's texture in layers, a shadow map's buffer
   enum : uint32_t { kLayered = 1, kShadowMap = 2 };
+  static std::vector<uint32_t> state_words(const draw::Config& c);
+  static void plain_blend(std::vector<uint32_t>& state);
+  static std::string id_of(const draw::Config& c);
   const wgpu::PipelineLayout& pipeline_layout(uint32_t kind);
   const wgpu::BindGroupLayout& texture_layout(bool layered);
   const wgpu::BindGroupLayout& shadow_layout();
@@ -231,7 +233,7 @@ private:
   std::set<std::string> given_up_; // those waited for in vain
   uint32_t scale_ = 1;
   int upscale_ = 1;
-  std::set<std::string> compiling_;
+  std::map<std::string, uint32_t> compiling_; // and the draws that a general one did meanwhile
   std::unordered_map<std::string, wgpu::Future> warming_; // pipelines on Dawn's threads, by key
   // what makes a pipeline, as kept in the recipes' file: its sources and its fixed-function state
   struct Recipe {
@@ -246,8 +248,9 @@ private:
   // ahead: before the game starts, when nothing else needs the processor
   static size_t pipeline_threads(bool ahead);
   size_t pipelines_at_once() const; // the same, as measured on this device
-  void timed_pipeline(size_t beside, double milliseconds);
-  Pace pace_;
+  bool warmed_enough();
+  std::chrono::steady_clock::time_point warm_since_{};
+  size_t warm_known(); // the general pipelines known for the game's programs
   bool ahead_ = false;
   std::deque<Recipe> queued_; // the next one first
   bool wait_pipeline(const std::string& id, uint64_t nanoseconds, const std::string* other = nullptr); // whether it (or the other) is there
@@ -391,7 +394,12 @@ private:
     uint64_t tick = 0;
     uint32_t aligned = 0;
     wgpu::RenderPipeline pipeline;
+    // the general one that stands in for it while it compiles, as long as pipelines_made_ is that; where its draws count
+    wgpu::RenderPipeline stand_in;
+    uint64_t made = 0;
+    uint32_t* asked = nullptr;
   };
+  uint64_t pipelines_made_ = 1; // moves when one is ready, or is not waited for any more (compiling_)
   static constexpr size_t kKept = 2048;
   static constexpr uint64_t kKeptTicks = 16;
   std::unordered_map<uint64_t, Kept> kept_;

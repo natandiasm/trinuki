@@ -48,7 +48,7 @@ public final class GameActivity extends fr.portnatif.sm3dl.MainActivity {
   static final String AGAIN = "again.txt"; // for the menu: the game to start again at once
   private static final int CALM = 15000, ADVICE = 20000; // ms without a shader compiling before 60 FPS is judged; the advice on the screen
   private static final int NO_NEWS = 25000; // ms without a word from the engine once the shaders load: given up
-  private static final int LOOK = 250, LINGER = 1500, STUCK = 15000, KEPT = 30; // ms; one ready sooner than KEPT was not compiled, only read
+  private static final int LOOK = 250, LINGER = 1500, STUCK = 15000, KEPT = 30, SAID = 6000; // ms; one ready sooner than KEPT was not compiled, only read
   private TextView fps, shaders;
   private TouchControls touch;
   private GameMenu paused;
@@ -61,7 +61,7 @@ public final class GameActivity extends fr.portnatif.sm3dl.MainActivity {
   private long lastNews;
   private Settings settings;
   private HandlerThread reader;
-  private long readBytes, lastShader; // (the reader's thread's, as the next)
+  private long readBytes, lastShader, noteSince; // (the reader's thread's, as the next)
   private int waitedFor, made, left; // (left: still compiling, as last told)
   private boolean compiling; // the game waits for one
   private static final long SILENT = 45000;
@@ -255,6 +255,7 @@ public final class GameActivity extends fr.portnatif.sm3dl.MainActivity {
       return;
     }
     String rate = null, note = null, own = null;
+    boolean aside = false; // compiled while others draw in their place: nothing is missing, so it is said once
     for (String line : text.split("\n")) {
       Matcher m;
       if ((m = RATE.matcher(line)).find()) rate = String.format(Locale.ROOT, "%.0f FPS", Double.parseDouble(m.group(1)));
@@ -267,7 +268,8 @@ public final class GameActivity extends fr.portnatif.sm3dl.MainActivity {
         left = Math.max(0, Integer.parseInt(m.group(2)) - 1); // (the one ready is still counted)
         if (Double.parseDouble(m.group(1)) >= KEPT) ++made;
         else if (lastShader == 0 && note == null) continue;
-        note = left > 0 ? "Compiling shaders: " + left + " left" : "Shaders ready: " + made + " new";
+        note = left > 0 ? "Finishing shaders in the background: " + left : "Shaders ready: " + made + " new";
+        aside = true;
       } else if (MADE.matcher(line).find()) {
         ++waitedFor;
         note = compilingNote();
@@ -278,7 +280,9 @@ public final class GameActivity extends fr.portnatif.sm3dl.MainActivity {
     }
     long now = SystemClock.uptimeMillis();
     boolean over = note == null && !compiling && lastShader != 0 && now - lastShader > (left > 0 ? STUCK : LINGER); // still there while some compile
+    if (note != null && lastShader == 0) noteSince = now;
     if (note != null) lastShader = now;
+    boolean said = aside && now - noteSince > SAID;
     if (over) {
       lastShader = 0;
       waitedFor = made = left = 0;
@@ -292,7 +296,7 @@ public final class GameActivity extends fr.portnatif.sm3dl.MainActivity {
     runOnUiThread(() -> {
       if (shownRate != null && fps != null) fps.setText(shownRate);
       if (shownNote != null) shaders.setText(shownNote);
-      if (shownNote != null || over) shaders.setVisibility(over ? View.GONE : View.VISIBLE);
+      if (shownNote != null || over) shaders.setVisibility(over || said ? View.GONE : View.VISIBLE);
     });
   }
 

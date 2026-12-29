@@ -1,0 +1,48 @@
+--- a/tools/ctrn.py
++++ b/tools/ctrn.py
+@@ -1139,11 +1139,26 @@
+     return re.sub(r"0x(00[0-9A-Fa-f]{6})(?![0-9A-Fa-f])", move, text)
+ 
+ 
++def state_records(path):
++    """a file of draw states: records of 84 bytes, a program's key and its fixed functions"""
++    data = path.read_bytes() if path.is_file() else b""
++    return [data[i:i + 84] for i in range(0, len(data) - 83, 84)]
++
++
++def translated_programs(path):
++    """the keys (8 bytes each) of the programs in a shaders.pnvs"""
++    data, keys = path.read_bytes(), set()
++    at = 12 + struct.unpack_from("<I", data, 8)[0] if len(data) >= 12 else len(data)
++    while at + 12 <= len(data):
++        keys.add(data[at:at + 8])
++        at += 12 + struct.unpack_from("<I", data, at + 8)[0]
++    return keys
++
++
+ def merge_states(to, source):
+-    """the states of source that to lacks, added to it (records of 84 bytes)"""
+-    split = lambda p: [b[i:i + 84] for b in [p.read_bytes()] for i in range(0, len(b) - 83, 84)] if p.is_file() else []
+-    have = split(to)
+-    new = [r for r in dict.fromkeys(split(source)) if r not in set(have)]
++    """the states of source that to lacks, added to it"""
++    have = state_records(to)
++    new = [r for r in dict.fromkeys(state_records(source)) if r not in set(have)]
+     if new:
+         to.write_bytes(b"".join(have + new))
+     return len(new)
+@@ -1539,6 +1554,14 @@
+     merge_states(game / "pipelines.pnpl.generic", HERE / "known_states" / f"{base_game.name}.generic")
+     if sibling_name != base_game.name:  # its programs are the other region's, but a few
+         merge_states(game / "pipelines.pnpl.generic", HERE / "known_states" / f"{sibling_name}.generic")
++    # another region's or revision's build has the same programs under another name: what is known of them serves it
++    if not (HERE / "known_states" / f"{base_game.name}.generic").is_file() and translated.is_file():
++        own = translated_programs(translated)
++        for known in sorted((HERE / "known_states").glob("*.generic")):
++            theirs = {r[:8] for r in state_records(known)}
++            if 2 * len(theirs & own) >= len(theirs) > 0:
++                added = merge_states(game / "pipelines.pnpl.generic", known)
++                print(f"[ctrn] {added} draw states known from {known.stem[:16]}, which has the same GPU programs", flush=True)
+     # the GPU pipelines of the game's programs compiled now, into the GPU's disk cache, rather than at its first
+     # launch (minutes of a black screen for the games of 500 programs): again when the programs or the engine change
+     warmed = game / "shaders.warmed"

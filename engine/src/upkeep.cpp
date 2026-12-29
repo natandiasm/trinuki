@@ -25,6 +25,7 @@ namespace picanative {
 
 namespace {
 
+constexpr size_t kGeneralId = 28 * 4; // draw::Config::general_key's bytes
 constexpr uint32_t kRecentRuns = 3;    // whose pipelines are made again
 constexpr uint32_t kFirstSeconds = 60; // of play: those drawn with in them, before the first picture
 
@@ -357,7 +358,7 @@ size_t Renderer::warm_pipelines(const std::string& path) {
     std::ofstream out(recipes_path_, std::ios::binary | std::ios::trunc);
     put_string(out, PICANATIVE_RECIPES);
     std::filesystem::remove(recipes_path_ + ".used", error);
-    return 0;
+    return warm_known();
   }
   // records: id, vertex, fragment, state count, state words. Only their places are kept: the texts are megabytes
   const uint64_t size = std::filesystem::file_size(recipes_path_, error);
@@ -370,6 +371,7 @@ size_t Renderer::warm_pipelines(const std::string& path) {
         !in.seekg(n * 4, std::ios::cur) || static_cast<uint64_t>(in.tellg()) > size)
       break;
     whole = static_cast<uint64_t>(in.tellg());
+    if (first_needed(r.id) && r.id.size() > kGeneralId) continue; // an earlier version's general ones, one for each layout
     if (recipes_known_.insert(r.id).second && !pipelines_.count(r.id) && !compiling_.count(r.id)) found.push_back(r);
   }
   in.close();
@@ -422,11 +424,38 @@ size_t Renderer::warm_pipelines(const std::string& path) {
       continue;
     }
     if (!suspects_.empty() && !read_recipe(r)) continue; // alone() looks at the texts
-    compiling_.insert(r.id);
+    compiling_.emplace(r.id, 0);
     queued_.push_back(std::move(r));
   }
+  warm_known();
   if (telling())
     std::fprintf(stderr, "[picanative] of %zu pipelines of earlier runs, %zu now and %zu while the game runs\n", found.size(), queued_.size(), later_.size());
+  return queued_.size();
+}
+
+// The draw states a game is known to use (`<recipes>.generic`, from the engine's tools/known_states: 84 bytes each, a
+// program and its fixed functions' words): with them a game never played here has the general pipelines of its whole length
+// before its first picture. One of each program first, should there be no time for all
+size_t Renderer::warm_known() {
+  std::ifstream in(recipes_path_.substr(0, recipes_path_.size() - 4) + ".generic", std::ios::binary);
+  std::map<uint64_t, uint32_t> met;
+  std::vector<std::pair<uint32_t, Recipe>> known;
+  uint64_t program = 0;
+  std::vector<uint32_t> state(19);
+  while (in.read(reinterpret_cast<char*>(&program), 8) && in.read(reinterpret_cast<char*>(state.data()), 19 * 4)) {
+    const auto text = translations_.find(program);
+    if (text == translations_.end() || state[0] >> 8) continue; // (a shadow map or a cube: made when a draw asks)
+    plain_blend(state);
+    draw::Config c;
+    c.program = program, c.general = c.plain_depth = true;
+    const std::vector<uint32_t> key = c.general_key(state);
+    Recipe r{std::string(reinterpret_cast<const char*>(key.data()), key.size() * 4), draw::vertex_wgsl(c, text->second), draw::fragment_wgsl(c), state};
+    if (pipelines_.count(r.id) || !compiling_.emplace(r.id, 0).second) continue;
+    known.push_back({met[program]++, std::move(r)});
+  }
+  std::stable_sort(known.begin(), known.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+  for (auto& [nth, r] : known) queued_.push_back(std::move(r));
+  if (telling() && !known.empty()) std::fprintf(stderr, "[picanative] %zu general pipelines known for its %zu programs\n", known.size(), met.size());
   return queued_.size();
 }
 
@@ -451,7 +480,7 @@ void Renderer::start_later() {
     later_.pop_front();
     if (pipelines_.count(r.id) || compiling_.count(r.id)) continue;
     if (pipelines_.size() >= pipelines_kept(device_memory()) || !read_recipe(r)) return later_.clear();
-    compiling_.insert(r.id);
+    compiling_.emplace(r.id, 0);
     return start_pipeline(r, true);
   }
 }

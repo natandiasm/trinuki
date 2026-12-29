@@ -49,7 +49,7 @@ L=$STAGE/lib/arm64-v8a; mkdir -p "$L"; cp "$W"/base/lib/arm64-v8a/*.so "$L"
 # official APK's engine alone
 H=$STAGE/host; mkdir -p "$H/src" "$H/engine/SDL3"
 git -C "$W/ctrnative" archive HEAD | tar x -C "$H/src"
-for p in class-loader frame-rate device-script touch-controls fast-cores guard-maperr close-application wait-shaders game-menu new-3ds log-file hardware-float prepare-again; do patch -s -d "$H/src" -p1 < "$ROOT/patches/ctrnative-$p.patch"; done
+for p in class-loader frame-rate device-script touch-controls fast-cores guard-maperr close-application wait-shaders game-menu new-3ds log-file hardware-float prepare-again image-cap; do patch -s -d "$H/src" -p1 < "$ROOT/patches/ctrnative-$p.patch"; done
 if [ $ENGINE = ponpoko ]; then
   # for any 64-bit ARM (the NDK's own calls take the newer atomics where the processor has them), and linked to the
   # official APK's SDL, which stays: its Java side is in that APK's classes
@@ -97,6 +97,7 @@ done
 git -C "$W/ctrnative" archive HEAD tools ':!tools/release' | tar x -C "$P"
 patch -s -d "$P" -p1 < "$ROOT/patches/ctrnative-build-module.patch" # fewer compilers at once on a small memory
 patch -s -d "$P" -p1 < "$ROOT/patches/ctrnative-siblings.patch" # a region's code moved as a whole: what is known of the other
+patch -s -d "$P" -p1 < "$ROOT/patches/ctrnative-known-states.patch" # the draw states known of a game, for its other regions
 # the shaders translated ahead only save a wait: the engine translates what is missing as the game runs
 sed -i 's/\(subprocess.run(\[str(translator), str(translated), str(shaders)\], \)check=True)/\1check=False)/' "$P/tools/ctrn.py"
 grep -q 'str(shaders)\], check=False)' "$P/tools/ctrn.py"
@@ -123,6 +124,7 @@ if [ $ENGINE = ponpoko ]; then # Help names the engine by its license
   cp "$ROOT/engine/LICENSE" "$A/assets/licenses/ponpoko.txt"; cp "$ROOT/engine/LICENSE-dawn" "$A/assets/licenses/dawn.txt"
 fi
 python3 "$ROOT/native/script.py" "$H/src/src/menu/menu.cpp" "$A/assets/prepare.sh" # the menu runs it
+cat "$ROOT"/patches/3dsrecomp-*.patch "$ROOT/patches/ctrnative-build-module.patch" "$P/tools/engine_overrides"/*.c | sha256sum | cut -c1-16 > "$A/assets/recompiler.txt" # what a game's code is made with
 # our Java; the official APK's activity is only seen by the compiler (stubs/), its code comes in classes.dex
 mkdir -p "$A/stubs"
 javac -nowarn --release 11 -cp "$JAR" -d "$A/stubs" "$ROOT"/stubs/fr/portnatif/sm3dl/*.java
