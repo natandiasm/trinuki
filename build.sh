@@ -119,7 +119,6 @@ BUILD=${BUILD:-6}; VERSION=${VERSION:-v0.1.$BUILD} # the workflow gives a higher
 CODE=${VERSION_CODE:-$(( $(tr -dc 0-9 <<< "$CTRN_TAG") * 100 + BUILD ))} # Android only installs a higher code over an app
 sed "s/VERSION_CODE/$CODE/;s/VERSION_NAME/$VERSION/" "$ROOT/AndroidManifest.xml" > "$A/AndroidManifest.xml"
 cp "$W"/ctrnative/sysdata/*.romfs "$A/assets/sysdata/"
-cp -r "$ROOT/words" "$A/assets/words"
 mkdir "$A/assets/licenses"; cp "$ROOT/LICENSE" "$A/assets/licenses/trinuki.txt"
 if [ $ENGINE = ponpoko ]; then # Help names the engine by its license
   cp "$ROOT/engine/LICENSE" "$A/assets/licenses/ponpoko.txt"; cp "$ROOT/engine/LICENSE-dawn" "$A/assets/licenses/dawn.txt"

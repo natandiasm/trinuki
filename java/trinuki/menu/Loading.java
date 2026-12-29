@@ -28,7 +28,7 @@ final class Loading extends View {
     this.skip = skip;
     doing = first ? "Preparing shaders, first time only" : "Loading shaders";
     setClickable(true);
-    setContentDescription(Words.of(doing));
+    setContentDescription(doing);
   }
 
   void progress(int ready, int all) {

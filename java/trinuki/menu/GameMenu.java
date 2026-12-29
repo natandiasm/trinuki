@@ -65,7 +65,7 @@ final class GameMenu extends FrameLayout {
 
   private TextView text(String s, float size, int color, boolean strong) {
     TextView t = new TextView(game);
-    t.setText(Words.of(s));
+    t.setText(s);
     t.setTextSize(size);
     t.setTextColor(color);
     if (strong) t.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
@@ -116,7 +116,7 @@ final class GameMenu extends FrameLayout {
     r.setBackground(GameActivity.rowBackdrop(dp(12)));
     r.setFocusable(true);
     r.setTag(o.key);
-    r.setContentDescription(Words.of(o.name) + ": " + Words.of(o.texts[settings.index(o)]));
+    r.setContentDescription(o.name + ": " + o.texts[settings.index(o)]);
     TextView name = text(o.name.replace("Touch controls: size", "Size").replace("Touch controls: visibility", "Visibility").replace("Small screen: ", "Small: "), 14, INK, true);
     name.setMaxLines(2);
     r.addView(name, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
@@ -138,7 +138,7 @@ final class GameMenu extends FrameLayout {
   private View arrow(String sign, String says, Settings.Option o, int step) {
     TextView t = text(sign, 15, 0xFF6F9FC4, true);
     t.setGravity(Gravity.CENTER);
-    t.setContentDescription(Words.of(says) + ": " + Words.of(o.name));
+    t.setContentDescription(says + ": " + o.name);
     t.setOnClickListener(v -> change(o, step));
     t.setLayoutParams(new LinearLayout.LayoutParams(dp(42), ViewGroup.LayoutParams.MATCH_PARENT));
     return t;
@@ -148,7 +148,7 @@ final class GameMenu extends FrameLayout {
     try {
       settings.change(o, step);
     } catch (IOException e) {
-      android.widget.Toast.makeText(game, Words.of("Could not save: " + e.getMessage()), android.widget.Toast.LENGTH_LONG).show();
+      android.widget.Toast.makeText(game, "Could not save: " + e.getMessage(), android.widget.Toast.LENGTH_LONG).show();
       return;
     }
     boolean focused = findFocus() != null && o.key.equals(findFocus().getTag());

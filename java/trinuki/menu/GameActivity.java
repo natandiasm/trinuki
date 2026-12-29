@@ -71,7 +71,6 @@ public final class GameActivity extends fr.portnatif.sm3dl.MainActivity {
   private long followedSince;
 
   @Override protected void onCreate(Bundle saved) {
-    Words.begin(this);
     File base = getExternalFilesDir(null);
     if (base == null || !new File(base, "menu.txt").isFile()) {
       // brought back by the system after its process ended, with no game to run: the menu, not the engine's own
@@ -236,7 +235,7 @@ public final class GameActivity extends fr.portnatif.sm3dl.MainActivity {
 
   private TextView pill(String text, int edge, int place) {
     TextView t = new TextView(this);
-    t.setText(Words.of(text));
+    t.setText(text);
     t.setTextColor(0xFF3A3B42);
     t.setTextSize(15);
     t.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
@@ -308,7 +307,7 @@ public final class GameActivity extends fr.portnatif.sm3dl.MainActivity {
     String shownRate = rate, shownNote = note;
     runOnUiThread(() -> {
       if (shownRate != null && fps != null) fps.setText(shownRate);
-      if (shownNote != null) shaders.setText(Words.of(shownNote));
+      if (shownNote != null) shaders.setText(shownNote);
       if (shownNote != null || over) shaders.setVisibility(over || said ? View.GONE : View.VISIBLE);
     });
   }
@@ -345,7 +344,7 @@ public final class GameActivity extends fr.portnatif.sm3dl.MainActivity {
     box.setBackground(backdrop(0xF5F6F6F9, 0xFF3FEBAA, dp(18)));
     box.setClickable(true);
     TextView said = new TextView(this);
-    said.setText(Words.of("60 FPS is too much for this phone here, so the game is running slow. The original rate (" + own + " FPS) would play better."));
+    said.setText("60 FPS is too much for this phone here, so the game is running slow. The original rate (" + own + " FPS) would play better.");
     said.setTextColor(0xFF3A3B42);
     said.setTextSize(15);
     said.setGravity(Gravity.CENTER);
@@ -375,7 +374,7 @@ public final class GameActivity extends fr.portnatif.sm3dl.MainActivity {
     try {
       settings.put("fps", "original");
     } catch (IOException e) {
-      android.widget.Toast.makeText(this, Words.of("Could not save: " + e.getMessage()), android.widget.Toast.LENGTH_LONG).show();
+      android.widget.Toast.makeText(this, "Could not save: " + e.getMessage(), android.widget.Toast.LENGTH_LONG).show();
       return;
     }
     changed("fps");
@@ -448,7 +447,7 @@ public final class GameActivity extends fr.portnatif.sm3dl.MainActivity {
 
   View button(String name, int color, Runnable does) {
     Button b = new Button(this);
-    b.setText(Words.of(name));
+    b.setText(name);
     b.setAllCaps(false);
     b.setTextSize(16);
     b.setTextColor(color);

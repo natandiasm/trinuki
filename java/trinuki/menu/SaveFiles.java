@@ -52,7 +52,7 @@ final class SaveFiles {
     return String.format(Locale.ENGLISH, "%.1f GB", bytes / 1e9);
   }
 
-  static String date(long when) { return new SimpleDateFormat(Words.of("MMM d, yyyy HH:mm"), Words.locale()).format(new Date(when)); }
+  static String date(long when) { return new SimpleDateFormat("MMM d, yyyy HH:mm", Locale.ENGLISH).format(new Date(when)); }
 
   static String text(File f) {
     try {

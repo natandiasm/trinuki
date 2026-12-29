@@ -50,7 +50,7 @@ final class SettingsPage extends Page {
       Dialog.notice(t, "Could not save", String.valueOf(e.getMessage()));
     }
     rebuild();
-    t.announceForAccessibility(Words.aloud(item().name));
+    t.announceForAccessibility(item().name);
   }
 
   private void reset() {

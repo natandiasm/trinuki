@@ -52,7 +52,6 @@ public final class MenuActivity extends Activity {
 
   @Override protected void onCreate(Bundle saved) {
     super.onCreate(saved);
-    Words.begin(this);
     Settings.displayRate(getWindowManager().getDefaultDisplay());
     view = new MenuView(this);
     setContentView(view);

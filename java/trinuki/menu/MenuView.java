@@ -89,7 +89,7 @@ final class MenuView extends View {
     wordTitle = title;
     wordText = text;
     wordSince = SystemClock.uptimeMillis();
-    announceForAccessibility(Words.of(title));
+    announceForAccessibility(title);
     invalidate();
   }
 
@@ -149,7 +149,7 @@ final class MenuView extends View {
   void ask(Dialog q) {
     dialog = q;
     q.rebuild();
-    announceForAccessibility(Words.of(q.title) + ". " + Words.of(q.text));
+    announceForAccessibility(q.title + ". " + q.text);
   }
 
   void closeDialog() {
@@ -248,7 +248,7 @@ final class MenuView extends View {
     BatteryManager bat = owner.getSystemService(BatteryManager.class);
     d.battery(c, f - 68, 12, bat.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY), bat.isCharging());
     Date now = new Date();
-    String day = new SimpleDateFormat(Words.of("M/d (EEE)"), Words.locale()).format(now);
+    String day = new SimpleDateFormat("M/d (EEE)", Locale.ENGLISH).format(now);
     float x = f - 88;
     x -= outline(c, new SimpleDateFormat("HH:mm", Locale.ENGLISH).format(now), x, 41, 31, Art.RIGHT) + 26;
     outline(c, day, x, 41, 28, Art.RIGHT);
@@ -482,7 +482,7 @@ final class MenuView extends View {
 
   private void say(Page.Item i) {
     if (i == null) return;
-    setContentDescription(Words.aloud(i.name));
-    announceForAccessibility(Words.aloud(i.name));
+    setContentDescription(i.name);
+    announceForAccessibility(i.name);
   }
 }
