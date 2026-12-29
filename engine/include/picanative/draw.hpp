@@ -18,7 +18,7 @@ struct Field {
 };
 
 // in the key of a general one: another number whenever its text changes, or a saved one would go on drawing with the old
-constexpr uint32_t kGeneralVersion = 3;
+constexpr uint32_t kGeneralVersion = 4;
 
 struct Config {
   // vertex stage
@@ -48,6 +48,7 @@ struct Config {
   // the procedural texture (unit 3): on, its coordinates (0-2), then registers 0A8, 0AC, 0AD
   uint32_t proctex = 0, proctex_coord = 0, proctex_mode = 0, proctex_lut = 0, proctex_offset = 0;
   bool lighting = false;
+  bool one_light = false;    // of a general one: the lighting for simply_lit() draws alone
   uint32_t light_count = 0, light_slots = 0, light_config0 = 0, light_config1 = 0;
   uint32_t light_tables = 0;               // light_slots, of the lights whose number the shader uses
   uint32_t light_flags[8] = {};            // directional, two-sided, geometric 0/1 per light slot

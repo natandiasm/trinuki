@@ -5,6 +5,7 @@
 #include <cctype>
 #include <cmath>
 #include <set>
+#include <cstring>
 #include <sstream>
 #include <algorithm>
 #include <cstdlib>
@@ -1283,22 +1284,25 @@ fn shade(quaternion_in: vec4f, view: vec3f) {
     let inputs = vec4f(dot(normal, half_unit), dot(norm_view, half_unit), dot(normal, norm_view), dot(light_vector, normal));
     var others = vec2f(dot(light_vector, dr.lights[slot][6].xyz), 0.0);
     if (config == 8u) { others.y = dot(half_unit - normal * inputs.x, tangent); }
-    var spot = 1.0;
-    if ((flags & 32u) != 0u) { spot = table_value(inputs, others, 2u, 8u + number, two_sided); }
-    var d0 = 1.0;
-    if ((tables & 1u) != 0u) { d0 = table_value(inputs, others, 0u, 0u, two_sided); }
+    // One reading for every table, not one for each: written out they fill a phone's registers, and what is kept in
+    // memory instead was most of the stage's time. Red, green and blue reflection, fresnel, spot, distributions 1 and 0
+    let last = slot == count - 1u && (tables & 4u) != 0u;
+    var wanted = (tables & 3u) | ((flags & 32u) >> 3u) | select(0u, 8u, last) | ((tables & 32u) >> 1u) | ((tables & 16u) << 1u) | ((tables & 8u) << 3u);
     var refl = vec3f(1.0);
-    if ((tables & 8u) != 0u) { refl = vec3f(table_value(inputs, others, 6u, 6u, two_sided)); }
-    if ((tables & 16u) != 0u) { refl.y = table_value(inputs, others, 5u, 5u, two_sided); }
-    if ((tables & 32u) != 0u) { refl.z = table_value(inputs, others, 4u, 4u, two_sided); }
-    var d1 = 1.0;
-    if ((tables & 2u) != 0u) { d1 = table_value(inputs, others, 1u, 1u, two_sided); }
-    var specular0 = dr.lights[slot][0].xyz * d0;
-    var specular1 = d1 * refl * dr.lights[slot][1].xyz;
-    if (slot == count - 1u && (tables & 4u) != 0u) {
-      let fresnel = table_value(inputs, others, 3u, 3u, two_sided);
-      if (((config0 >> 2u) & 1u) != 0u) { diffuse_sum.w = fresnel; }
-      if (((config0 >> 3u) & 1u) != 0u) { specular_sum.w = fresnel; }
+    var found = vec4f(1.0); // distributions 0 and 1, spot, fresnel
+    while (wanted != 0u) { // (as many times as there are tables: a compiler writes a loop of a known number out)
+      let f = firstLeadingBit(wanted);
+      wanted = wanted ^ (1u << f);
+      let v = table_value(inputs, others, f, select(f, 8u + number, f == 2u), two_sided);
+      refl = select(refl, vec3f(v), vec3<bool>(f == 6u, f >= 5u, f == 6u || f == 4u));
+      found = select(found, vec4f(v), vec4<bool>(f == 0u, f == 1u, f == 2u, f == 3u));
+    }
+    let spot = found.z;
+    var specular0 = dr.lights[slot][0].xyz * found.x;
+    var specular1 = found.y * refl * dr.lights[slot][1].xyz;
+    if (last) {
+      if (((config0 >> 2u) & 1u) != 0u) { diffuse_sum.w = found.w; }
+      if (((config0 >> 3u) & 1u) != 0u) { specular_sum.w = found.w; }
     }
     let toward = dot(light_vector, normal);
     let facing = select(max(toward, 0.0), abs(toward), two_sided);
@@ -1399,6 +1403,16 @@ Config Config::as_worked() const {
   return w;
 }
 
+namespace {
+
+// One light, far away, with neither shadow, bump map, spot nor attenuation: how nearly every lit draw of a game is
+bool simply_lit(const Config& c) {
+  return c.lighting && c.light_count == 1 && (c.light_config0 & 1) == 0 && (c.light_config0 >> 28 & 3) == 0 && (c.light_config0 >> 4 & 15) != 8 &&
+         (c.light_flags[0] & (1 | 16 | 32 | 64)) == 1;
+}
+
+} // namespace
+
 Config Config::as_general() const {
   Config g;
   g.worked = can_be_worked();
@@ -1410,7 +1424,7 @@ Config Config::as_general() const {
   g.stencil = stencil, g.stencil_test = stencil_test, g.stencil_op = stencil_op, g.cull = cull;
   g.clip_plane = clip_plane, g.texture0_type = texture0_type, g.shadow_map = shadow_map;
   g.premultiplied = premultiplied, g.flat = flat;
-  g.lighting = lighting;
+  g.lighting = lighting, g.one_light = simply_lit(*this);
   g.general = true, g.apart = !g.worked && draw::apart(*this);
   return g;
 }
@@ -1419,7 +1433,7 @@ std::vector<uint32_t> Config::general_key(const std::vector<uint32_t>& state) co
   std::vector<uint32_t> k{static_cast<uint32_t>(program), static_cast<uint32_t>(program >> 32)};
   k.insert(k.end(), state.begin(), state.end());
   k.push_back((plain_depth ? 1u : 0u) | features() << 1 | (logic_mode == kInvertedCopy ? 1u << 8 : 0u) |
-              (logic_mode == kInvert ? 1u << 9 : 0u) | (apart ? 1u << 10 : 0u) | (worked ? 1u << 11 : 0u) | (lighting ? 1u << 13 : 0u) | anisotropy << 16 | kGeneralVersion << 24);
+              (logic_mode == kInvert ? 1u << 9 : 0u) | (apart ? 1u << 10 : 0u) | (worked ? 1u << 11 : 0u) | (lighting ? 1u << 13 : 0u) | (one_light ? 1u << 14 : 0u) | anisotropy << 16 | kGeneralVersion << 24);
   k.insert(k.end(), {0u, 0u, 0u, 0u, 0u, 1u}); // ends as key()'s do
   return k;
 }
@@ -1481,6 +1495,20 @@ std::string general_wgsl(const Config& c) {
   // (without it a phone's GPU keeps half as much for each pixel, and works on twice as many at once)
   const std::string lit = "  if ((units & 64u) != 0u) { shade(inp.quaternion, inp.view); }\n";
   if (!c.lighting) text.erase(text.find(lit), lit.size());
+  if (c.one_light) {
+    // before the textures are read, which it needs none of: a phone's GPU has no room to keep them meanwhile
+    text.erase(text.find(lit), lit.size());
+    text.insert(text.find("  if ((units & 1u) != 0u) {"), lit);
+    for (const auto& [some, one] : std::initializer_list<std::pair<const char*, const char*>>{
+             {"let count = dr.general_light.z;", "const count = 1u;"},
+             {"for (var slot = 0u; slot < count; slot++) {", "{\n    const slot = 0u;"},
+             {"let config = (config0 >> 4u) & 15u;", "const config = 0u;"},
+             {"let shadow_on = (config0 & 1u) != 0u;", "const shadow_on = false;"},
+             {"let bump = (config0 >> 28u) & 3u;", "const bump = 0u;"},
+             {"if ((flags & 1u) == 0u)", "if (false)"},
+             {"if ((flags & 16u) != 0u)", "if (false)"}})
+      text.replace(text.find(some), std::strlen(some), one);
+  }
   if (c.clip_plane) text.insert(text.find(start) + start.size(), "  if (inp.clip < 0.0) { discard; }\n");
   return text;
 }

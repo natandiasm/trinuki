@@ -492,10 +492,10 @@ size_t Renderer::warm_known(const std::vector<Recipe>& older) {
     state[0] |= kWorked << 8;
     draw::Config c;
     c.general = c.plain_depth = c.worked = true;
-    for (const bool lit : {false, true}) {
-      c.lighting = lit;
+    for (const uint32_t lit : {0u, 1u, 2u}) { // not, by one light as most are, any way
+      c.lighting = lit != 0, c.one_light = lit == 1;
       const std::vector<uint32_t> key = c.general_key(state);
-      add(nth, {std::string(reinterpret_cast<const char*>(key.data()), key.size() * 4), draw::vertex_wgsl(c, {}), draw::fragment_wgsl(c), state});
+      add(lit == 2 && nth > 1 ? 4 : nth, {std::string(reinterpret_cast<const char*>(key.data()), key.size() * 4), draw::vertex_wgsl(c, {}), draw::fragment_wgsl(c), state});
     }
   };
   while (another()) {
