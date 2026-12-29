@@ -332,7 +332,6 @@ private:
   uint32_t run_ = 1;
   std::chrono::steady_clock::time_point first_use_{}, told_{}, given_back_{};
   Stats told_stats_; // as they were then
-  double told_busy_ = 0;
   bool settled_ = true; // nothing compiled or dropped since the last give_back
   pica::CommandProcessor processor_;
   shadergen::ProgramKeys program_keys_;

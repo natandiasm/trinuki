@@ -169,7 +169,7 @@ bool create(Context& context, std::string& error, wgpu::BackendType backend) {
     if (error.empty()) error = "cannot create a GPU device";
     return false;
   }
-  context.queue.start(context.device.GetQueue(), context.threads);
+  context.queue = context.device.GetQueue();
   return true;
 }
 
@@ -182,7 +182,6 @@ std::vector<uint8_t> read_back(Context& context, const wgpu::Buffer& buffer, uin
   encoder.CopyBufferToBuffer(buffer, 0, staging, 0, descriptor.size);
   const wgpu::CommandBuffer commands = encoder.Finish();
   context.queue.Submit(1, &commands);
-  context.queue.settle();
   std::vector<uint8_t> out(size);
   bool mapped = false;
   wait(context, staging.MapAsync(wgpu::MapMode::Read, 0, descriptor.size, wgpu::CallbackMode::WaitAnyOnly,
@@ -208,7 +207,7 @@ struct Compilers {
   std::mutex lock;
   std::set<pid_t> threads;
   bool aside = false;
-  cpu_set_t every, slow, fast;
+  cpu_set_t every, slow;
   bool both = false; // the processor has slow cores enough
 
   Compilers() {
@@ -221,13 +220,11 @@ struct Compilers {
     }
     CPU_ZERO(&every);
     CPU_ZERO(&slow);
-    CPU_ZERO(&fast);
     if (speeds.empty()) return;
     const auto [low, high] = std::minmax_element(speeds.begin(), speeds.end());
     for (size_t core = 0; core < speeds.size(); ++core) {
       CPU_SET(core, &every);
       if (speeds[core] <= *low + (*high - *low) / 4) CPU_SET(core, &slow); // the host keeps the game to the others
-      else CPU_SET(core, &fast);
     }
     both = CPU_COUNT(&slow) >= 3 && CPU_COUNT(&slow) < CPU_COUNT(&every);
   }
@@ -247,14 +244,6 @@ void compilers_aside(bool aside) {
   if (!c.both || c.aside == aside) return;
   c.aside = aside;
   for (const pid_t thread : c.threads) c.place(thread);
-#endif
-}
-
-void keep_to_fast_cores() {
-#if defined(__linux__)
-  const char* asked = std::getenv("CTRN_FAST_CORES"); // 0: never, as for the host's
-  const Compilers& c = compilers();
-  if (CPU_COUNT(&c.fast) >= 2 && !(asked && *asked == '0')) sched_setaffinity(0, sizeof c.fast, &c.fast);
 #endif
 }
 

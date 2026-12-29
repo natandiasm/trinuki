@@ -1591,7 +1591,6 @@ size_t Renderer::warm_some(size_t count) {
       const wgpu::CommandEncoder encoder = gpu_.device.CreateCommandEncoder();
       const wgpu::CommandBuffer nothing = encoder.Finish();
       gpu_.queue.Submit(1, &nothing);
-      gpu_.queue.settle();
       gpu_.device.Tick();
     }
   }
@@ -2484,13 +2483,10 @@ void Renderer::submit(const std::vector<Surface*>& back) {
   stats_.submit_bytes += arena_.size() + added_luts * 4 + uniforms_.size();
   stats_.arena_bytes += arena_.size(), stats_.lut_bytes += added_luts * 4;
   wgpu::Buffer arena, luts, uniforms;
-  size_t arena_bytes = 0;
   {
     Timed t{stats_.submit_buffers};
     arena_.resize(align_up(static_cast<uint32_t>(arena_.size()), 16), 0); // the whole buffer written: Dawn clears it first otherwise
-    arena_bytes = arena_.size();
-    arena = make_buffer(gpu_, nullptr, arena_bytes, wgpu::BufferUsage::Storage | wgpu::BufferUsage::Index);
-    if (arena_bytes) gpu_.queue.give(arena, arena_);
+    arena = make_buffer(gpu_, arena_.data(), arena_.size(), wgpu::BufferUsage::Storage | wgpu::BufferUsage::Index);
     if (!luts_buffer_) {
       wgpu::BufferDescriptor bd{};
       bd.size = kLutCapacity * 4;
@@ -2502,14 +2498,12 @@ void Renderer::submit(const std::vector<Surface*>& back) {
     luts_uploaded_ += added_luts;
     luts_.clear();
     luts = luts_buffer_;
-    const bool kept = between_ && !pending_.empty(); // keep_draws reads them again
-    uniforms = make_buffer(gpu_, kept ? uniforms_.data() : nullptr, uniforms_.size(), wgpu::BufferUsage::Uniform);
-    if (!kept && !uniforms_.empty()) gpu_.queue.give(uniforms, uniforms_);
+    uniforms = make_buffer(gpu_, uniforms_.data(), uniforms_.size(), wgpu::BufferUsage::Uniform);
   }
   const auto draws_start = std::chrono::steady_clock::now();
   const wgpu::CommandEncoder encoder = gpu_.device.CreateCommandEncoder();
 
-  encode_draws(encoder, pending_, {arena, luts, uniforms, arena_bytes, luts_held() * 4});
+  encode_draws(encoder, pending_, {arena, luts, uniforms, arena_.size(), luts_held() * 4});
   stats_.submit_draws += std::chrono::duration<double>(std::chrono::steady_clock::now() - draws_start).count();
 
   // what was drawn goes back to memory
@@ -2553,7 +2547,6 @@ void Renderer::submit(const std::vector<Surface*>& back) {
   gpu_.queue.Submit(1, &commands);
   stats_.encode += std::chrono::duration<double>(std::chrono::steady_clock::now() - encode_start).count();
   Timed waited{stats_.wait};
-  if (!readbacks.empty()) gpu_.queue.settle();
   for (Readback& rb : readbacks) {
     bool mapped = false;
     gpu::wait(gpu_, rb.buffer.MapAsync(wgpu::MapMode::Read, 0, rb.size, wgpu::CallbackMode::WaitAnyOnly,
@@ -2568,9 +2561,9 @@ void Renderer::submit(const std::vector<Surface*>& back) {
     if (rb.surface->pending && on_pending) rb.surface->pending = false, on_pending(rb.surface->address, rb.surface->bytes(), false);
   }
 
-  if (between_ && !pending_.empty()) keep_draws({arena, luts, uniforms, arena_bytes, luts_held() * 4});
+  if (between_ && !pending_.empty()) keep_draws({arena, luts, uniforms, arena_.size(), luts_held() * 4});
   pending_.clear();
-  arena_most_ = std::max(arena_most_, arena_bytes);
+  arena_most_ = std::max(arena_most_, arena_.size());
   arena_.clear();
   // the tables are kept (and their place, last_luts_at_) unless they grew large
   // full: start over (the tables are added again as draws need them)
@@ -3095,7 +3088,6 @@ wgpu::Buffer Renderer::read_back_buffer(const wgpu::CommandEncoder& encoder, con
 }
 
 wgpu::Future Renderer::start_reading(const wgpu::Buffer& buffer, uint64_t size) {
-  gpu_.queue.settle(); // the copy into it first
   return buffer.MapAsync(wgpu::MapMode::Read, 0, size, wgpu::CallbackMode::WaitAnyOnly,
                          [](wgpu::MapAsyncStatus, wgpu::StringView) {});
 }

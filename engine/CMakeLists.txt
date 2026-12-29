@@ -56,7 +56,7 @@ else ()
   find_package(Threads REQUIRED) # what its targets name
   find_package(Dawn CONFIG REQUIRED)
 endif ()
-add_library(picanative_gpu STATIC src/gpu.cpp src/queue.cpp src/draw.cpp src/renderer.cpp src/between.cpp src/upkeep.cpp)
+add_library(picanative_gpu STATIC src/gpu.cpp src/draw.cpp src/renderer.cpp src/between.cpp src/upkeep.cpp)
 target_include_directories(picanative_gpu PUBLIC include)
 target_link_libraries(picanative_gpu PUBLIC picanative dawn::webgpu_dawn)
 
