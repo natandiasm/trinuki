@@ -43,12 +43,13 @@ import java.util.regex.Pattern;
 // The engine, at the game's end, starts the app again: this menu, on that game's page.
 public final class MenuActivity extends Activity {
   static final String GAME = "trinuki.menu.GAME"; // extra: the page of that game
-  private static final int OPEN_ROM = 1, WRITE_ZIP = 2, OPEN_ZIP = 3, WRITE_REPORT = 4;
+  private static final int OPEN_ROM = 1, WRITE_ZIP = 2, OPEN_ZIP = 3, WRITE_REPORT = 4, OPEN_KEYS = 5;
   private static final int LEARN_IN_A_ROW = 12; // stops learnt in a row before the player is asked
   private static final String RUNNING = "running.txt";
   private final Handler handler = new Handler();
   private MenuView view;
   private String pending; // the game whose zip is being picked
+  private Uri rom; // the file being added: tried again once its keys are here
   private boolean visible;
 
   @Override protected void onCreate(Bundle saved) {
@@ -64,7 +65,10 @@ public final class MenuActivity extends Activity {
       return;
     }
     new Thread(() -> Maj.chercher(this, version())).start(); // the console's system data, put where the games look for it
-    if (saved != null) pending = saved.getString("pending");
+    if (saved != null) {
+      pending = saved.getString("pending");
+      rom = saved.getParcelable("rom");
+    }
     else openRequested(getIntent());
     if (Work.busy() && !(view.page() instanceof GamePage)) view.open(new PreparationPage(view));
   }
@@ -72,6 +76,7 @@ public final class MenuActivity extends Activity {
   @Override protected void onSaveInstanceState(Bundle b) {
     super.onSaveInstanceState(b);
     b.putString("pending", pending);
+    b.putParcelable("rom", rom);
   }
 
   @Override protected void onNewIntent(Intent i) {
@@ -173,7 +178,8 @@ public final class MenuActivity extends Activity {
       Dialog.notice(view, "One at a time", "Wait for this to finish before adding another game.");
       return;
     }
-    // no filter: .3ds and .cci have no type Android knows
+    rom = null;
+    // no filter: .3ds and the others have no type Android knows
     request(new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*"), OPEN_ROM);
   }
 
@@ -190,27 +196,11 @@ public final class MenuActivity extends Activity {
     Uri uri = result == RESULT_OK && data != null ? data.getData() : null;
     if (uri == null) return;
     if (requestCode == OPEN_ROM) {
-      if (Work.busy()) return;
-      new Thread(() -> { // a cloud's file may take its time to open
-        ParcelFileDescriptor f = null;
-        try {
-          f = getContentResolver().openFileDescriptor(uri, "r");
-        } catch (FileNotFoundException | RuntimeException e) {
-          // said below
-        }
-        ParcelFileDescriptor opened = f;
-        String name = nameFor(uri);
-        runOnUiThread(() -> {
-          if (opened == null) {
-            Dialog.notice(view, "The file did not open", "Android did not let us read that file. Copy the ROM to the Downloads folder and try from there.");
-            return;
-          }
-          askForNotifications();
-          Work.importRom(this, opened, name);
-          view.replace(new PreparationPage(view));
-          moved();
-        });
-      }).start();
+      importRom(uri);
+      return;
+    }
+    if (requestCode == OPEN_KEYS) {
+      addKeys(uri);
       return;
     }
     Game j = game(pending);
@@ -238,6 +228,67 @@ public final class MenuActivity extends Activity {
         runOnUiThread(() -> Dialog.notice(view, t, u));
       }).start();
     else if (requestCode == OPEN_ZIP) importZip(j, () -> getContentResolver().openInputStream(uri));
+  }
+
+  private void importRom(Uri uri) {
+    if (Work.busy()) return;
+    new Thread(() -> { // a cloud's file may take its time to open
+      ParcelFileDescriptor f = null;
+      try {
+        f = getContentResolver().openFileDescriptor(uri, "r");
+      } catch (FileNotFoundException | RuntimeException e) {
+        // said below
+      }
+      ParcelFileDescriptor opened = f;
+      String name = nameFor(uri);
+      runOnUiThread(() -> {
+        if (opened == null) {
+          Dialog.notice(view, "The file did not open", "Android did not let us read that file. Copy the ROM to the Downloads folder and try from there.");
+          return;
+        }
+        askForNotifications();
+        rom = uri;
+        Work.importRom(this, opened, name);
+        view.replace(new PreparationPage(view));
+        moved();
+      });
+    }).start();
+  }
+
+  // ---- the console keys the player brings ----
+
+  /** For encrypted games: a file added, or all of them forgotten. */
+  void keys() {
+    boolean some = !Keys.load(Work.keysFolder(this)).isEmpty();
+    Dialog q = new Dialog(view, "Console keys", (some ? "Your console keys are in the app. " : "Only encrypted games need this. ")
+        + "Trinuki comes with no keys. Choose aes_keys.txt, boot9.bin or seeddb.bin, from your own console. They stay on this device, inside the app.");
+    if (some) q.button("Remove", Art.RED, () -> Keys.erase(Work.keysFolder(this)));
+    else q.button("Cancel", Art.GREY, null);
+    view.ask(q.button("Choose file", 0xFF0B7F59, () -> {
+      rom = null; // nothing waits for it
+      chooseKeys();
+    }));
+  }
+
+  private void chooseKeys() { request(new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*"), OPEN_KEYS); }
+
+  private void addKeys(Uri uri) {
+    new Thread(() -> {
+      String title = "Done", text;
+      try (InputStream in = getContentResolver().openInputStream(uri)) {
+        if (in == null) throw new IOException("The file did not open.");
+        text = Keys.add(in, Work.keysFolder(this));
+      } catch (IOException | RuntimeException e) {
+        title = "The keys were not added";
+        text = e.getMessage() == null ? "The file did not open." : e.getMessage();
+      }
+      String t = title, u = text;
+      runOnUiThread(() -> {
+        if (isDestroyed()) return;
+        if (t.equals("Done") && rom != null) importRom(rom); // the game that asked for them
+        else Dialog.notice(view, t, u);
+      });
+    }).start();
   }
 
   private String nameFor(Uri uri) {
@@ -282,6 +333,11 @@ public final class MenuActivity extends Activity {
           compileShaders(j);
         }
       }
+    }
+    if (t != null && t.ended && t.keys) { // an encrypted game: its page of failure is this question
+      Work.dismiss();
+      if (view.page() instanceof PreparationPage) view.exit();
+      view.ask(new Dialog(view, "This game is encrypted", t.error).button("Cancel", Art.GREY, null).button("Choose file", 0xFF0B7F59, this::chooseKeys));
     }
     if (t != null && !t.ended) seen = t;
     if (view.page() != null && !(view.page() instanceof HomePage)) view.page().moved();

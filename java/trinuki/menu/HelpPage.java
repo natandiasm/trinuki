@@ -6,7 +6,7 @@ import android.graphics.RectF;
 // How it works, in a few lines.
 final class HelpPage extends Page {
   private static final String[][] POINTS = {
-    {"1", "Add", "Pick a decrypted .3ds or .cci ROM, dumped from your own cartridge. The app makes a copy of it."},
+    {"1", "Add", "Pick a game dumped from your own console: .3ds, .cci, .cxi, .cia, .3dsx or a .zip with one. The app makes a copy of it."},
     {"2", "Prepare", "This device translates the game and compiles a program of its own. Slow the first time; instant afterwards."},
     {"3", "Play", "Use the buttons on the screen or a gamepad. The 3DS's bottom screen takes touches. Android's Back button lets you leave."},
     {"4", "If the game stops", "When it reaches code not translated yet, the app learns it, recompiles what changed and starts the game again."},
@@ -19,7 +19,10 @@ final class HelpPage extends Page {
     version = "Trinuki " + t.owner.version() + (t.owner.ponpoko() ? "  ·  Ponpoko graphics engine, based on picanative" : "");
   }
 
-  @Override void build(float x0, float x1) { hints.add(new Hint('B', "Back", this::back)); }
+  @Override void build(float x0, float x1) {
+    hints.add(new Hint('B', "Back", this::back));
+    hints.add(new Hint('Y', "Console keys", t.owner::keys));
+  }
 
   @Override void draw(Canvas c, float w, float x0, float x1) {
     SettingsPage.heading(c, d, "Help", "", x0, x1);

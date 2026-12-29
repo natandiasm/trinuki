@@ -25,7 +25,7 @@ final class Rom {
     long ncch = u32(h, 0x120) * 0x200;
     h = chunk(f, ncch, 0x200);
     if (h == null) throw new Refused("The file is incomplete. Copy the ROM again and retry.");
-    if (!magic(h, 0x100, "NCCH")) throw new Refused("The ROM is damaged or encrypted.");
+    if (!magic(h, 0x100, "NCCH")) throw new Refused("The ROM is damaged.");
     if (ncch + u32(h, 0x104) * 0x200 > f.size()) throw new Refused("The file is incomplete. Copy the ROM again and retry.");
     Rom rom = new Rom();
     rom.id = h.getLong(0x108);
@@ -36,7 +36,7 @@ final class Rom {
     ByteBuffer table = chunk(f, exefs, 0x200);
     // decrypted: the NoCrypto flag, or an ExeFS that reads in clear (some tools decrypt and leave the flag)
     if (table == null || (h.get(0x18F) & 4) == 0 && !magic(table, 0, ".code\0\0\0"))
-      throw new Refused("This ROM is encrypted. Decrypt your cartridge's dump on the 3DS (with GodMode9, for example) and try again.");
+      throw new Refused("The ROM is damaged.");
     for (int i = 0; i < 10; ++i) {
       if (!magic(table, i * 16, "icon\0\0\0\0") || u32(table, i * 16 + 12) < 0x36C0) continue;
       ByteBuffer smdh = chunk(f, exefs + 0x200 + u32(table, i * 16 + 8), 0x36C0);
