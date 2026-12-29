@@ -215,8 +215,8 @@ void CommandProcessor::write(uint32_t reg, uint32_t value, uint32_t mask) {
     }
   } else if (reg >= kRegLightData && reg <= kRegLightDataEnd) {
     const uint32_t index = regs[kRegLightIndex], entry = index & 0xFF;
-    uint32_t& kept = state_.light_tables[index >> 8 & 0x1F][entry];
-    if (kept != merged) kept = merged, ++tables_written;
+    const uint32_t table = index >> 8 & 0x1F;
+    keep_light(table << 8 | entry, merged);
     regs[kRegLightIndex] = (index & ~0xFFu) | ((entry + 1) & 0xFF);
   } else if (reg >= kRegProcTexData && reg <= kRegProcTexDataEnd) {
     const uint32_t index = regs[kRegProcTexIndex], entry = index & 0xFF;
@@ -224,8 +224,9 @@ void CommandProcessor::write(uint32_t reg, uint32_t value, uint32_t mask) {
     regs[kRegProcTexIndex] = (index & ~0xFFu) | ((entry + 1) & 0xFF);
   } else if (reg >= kRegFogData && reg <= kRegFogDataEnd) {
     const uint32_t index = regs[kRegFogIndex];
-    uint32_t& kept = state_.fog_table[index % state_.fog_table.size()];
-    if (kept != merged) kept = merged, ++tables_written;
+    const uint32_t entry = index % state_.fog_table.size();
+    uint32_t& kept = state_.fog_table[entry];
+    if (kept != merged) tables ^= entry_part(kFogPart + entry, kept) ^ entry_part(kFogPart + entry, merged), kept = merged;
     regs[kRegFogIndex] = index + 1;
   } else if (reg >= kRegGsBlock && reg < kRegGsBlock + kShaderBlockSize) {
     configure(state_.gs, reg - kRegGsBlock, merged);
@@ -253,14 +254,8 @@ bool CommandProcessor::write_many(uint32_t reg, const uint32_t* values, uint32_t
   if (within(reg, last, kRegLightData, kRegLightDataEnd)) {
     keep();
     uint32_t index = regs[kRegLightIndex];
-    auto& table = state_.light_tables[index >> 8 & 0x1F];
-    bool changed = false;
-    for (uint32_t k = 0; k < count; ++k) {
-      uint32_t& kept = table[(index + k) & 0xFF];
-      changed |= kept != values[k];
-      kept = values[k];
-    }
-    if (changed) ++tables_written;
+    const uint32_t table = index & 0x1F00;
+    for (uint32_t k = 0; k < count; ++k) keep_light(table | ((index + k) & 0xFF), values[k]);
     regs[kRegLightIndex] = (index & ~0xFFu) | ((index + count) & 0xFF);
     return true;
   }
@@ -416,7 +411,9 @@ bool CommandProcessor::load(const uint8_t* in, size_t size) {
   fixed_words_ = c.fixed_words, immediate_next_ = c.immediate_next, attributes_ = c.attributes;
   immediate_.clear();
   state_.vs.key_stale = state_.gs.key_stale = true;
-  ++tables_written;
+  tables = 0;
+  for (uint32_t i = 0; i < kLightEntries; ++i) tables ^= entry_part(i, state_.light_tables[i >> 8][i & 0xFF]);
+  for (uint32_t i = 0; i < state_.fog_table.size(); ++i) tables ^= entry_part(kFogPart + i, state_.fog_table[i]);
   shape = 0;
   for (uint32_t r = 0; r < kRegisterCount; ++r)
     if (kShapes[r]) shape ^= part(r, 0) ^ part(r, state_.regs[r]);

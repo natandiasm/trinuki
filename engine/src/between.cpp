@@ -26,7 +26,11 @@ void Renderer::keep_frames(bool on) {
 void Renderer::keep_draws(const DrawBuffers& buffers) {
   Between& b = *between_;
   if (b.now.size() >= 64) b.now.clear(), b.cut = true; // nothing shown on the top screen for long
-  b.now.push_back({std::move(pending_), buffers, std::move(uniforms_), {}});
+  const size_t draws = pending_.size(), bytes = uniforms_.size();
+  b.now.emplace_back(std::move(pending_), buffers, std::move(uniforms_));
+  // given away with their room: as much again at once, or each grows from nothing, copied every time
+  pending_ = {}, uniforms_ = {};
+  pending_.reserve(draws + draws / 8), uniforms_.reserve(bytes + bytes / 8);
 }
 
 void Renderer::keep_loaded(Surface& s) { between_->loaded.insert(&s); }

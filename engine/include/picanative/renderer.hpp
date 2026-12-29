@@ -450,8 +450,7 @@ private:
   static constexpr uint64_t kKeptTicks = 16;
   std::unordered_map<uint64_t, Kept> kept_;
   uint32_t last_vs_offset_ = UINT32_MAX, last_draw_offset_ = UINT32_MAX; // the last draw's blocks in it
-  uint64_t last_tables_ = 0; // processor_.tables_written then
-  std::vector<uint32_t> last_light_tables_, last_fog_table_;
+  uint64_t last_tables_ = 0; // processor_.tables then
   uint32_t last_luts_at_ = UINT32_MAX;
 };
 

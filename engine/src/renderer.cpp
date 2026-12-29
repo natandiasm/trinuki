@@ -16,6 +16,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <span>
 
 namespace picanative {
 
@@ -548,20 +549,13 @@ uint32_t Renderer::arena_copy(uint32_t address, uint32_t size) {
 
 uint32_t Renderer::lookup_tables(const pica::State& state) {
   // the same tables as the last draw's (the usual case): already uploaded
-  if (last_luts_at_ != UINT32_MAX && last_tables_ == processor_.tables_written) return last_luts_at_;
-  last_tables_ = processor_.tables_written;
-  const uint32_t* lights_now = state.light_tables[0].data(); // 24 tables of 256, one after the other
-  if (last_luts_at_ != UINT32_MAX && std::memcmp(last_light_tables_.data(), lights_now, 24 * 256 * 4) == 0 &&
-      std::memcmp(last_fog_table_.data(), state.fog_table.data(), 128 * 4) == 0)
-    return last_luts_at_;
-  last_light_tables_.assign(lights_now, lights_now + 24 * 256);
-  last_fog_table_.assign(state.fog_table.begin(), state.fog_table.end());
+  if (last_luts_at_ != UINT32_MAX && last_tables_ == processor_.tables) return last_luts_at_;
+  last_tables_ = processor_.tables;
   // the same tables met before (materials take turns): their place again
-  const uint64_t hash = fnv(reinterpret_cast<const uint8_t*>(last_fog_table_.data()), last_fog_table_.size() * 4,
-                            fnv(reinterpret_cast<const uint8_t*>(last_light_tables_.data()), last_light_tables_.size() * 4));
+  const uint64_t hash = last_tables_ ^ 0x6C75747361743234ull;
   if (const auto seen = luts_known_.find(hash); seen != luts_known_.end()) return last_luts_at_ = seen->second;
-  const std::vector<uint32_t>& lights = last_light_tables_;
-  const std::vector<uint32_t>& fog = last_fog_table_;
+  const uint32_t* first = state.light_tables[0].data(); // 24 tables of 256, one after the other
+  const std::span<const uint32_t> lights{first, 24 * 256}, fog{state.fog_table};
   const uint32_t at = static_cast<uint32_t>(luts_held() / 2);
   for (uint32_t w : lights) {
     const float step = static_cast<float>(w >> 12 & 0x7FF) / 2047.0f;
@@ -2183,17 +2177,19 @@ void Renderer::record(const pica::State& state, bool indexed, const std::vector<
   // the uniform blocks; one the same as the last draw's is that one again (consecutive draws often share
   // all their constants): less to copy and to send
   {
-    uint8_t vsu[kVsUniformsSize] = {};
-    std::memcpy(vsu, vs.float_uniforms.data(), 96 * 16);
-    for (int i = 0; i < 4; ++i) std::memcpy(vsu + 96 * 16 + i * 4, vs.int_uniforms[i].data(), 4);
+    constexpr uint32_t kVectors = 96 * 16;
+    uint8_t rest[align_up(kVsUniformsSize, kUniformAlign) - kVectors] = {};
+    for (int i = 0; i < 4; ++i) std::memcpy(rest + i * 4, vs.int_uniforms[i].data(), 4);
     const uint32_t bools = vs.bool_uniforms;
-    std::memcpy(vsu + 96 * 16 + 16, &bools, 4);
-    if (last_vs_offset_ != UINT32_MAX && std::memcmp(uniforms_.data() + last_vs_offset_, vsu, sizeof vsu) == 0) {
+    std::memcpy(rest + 16, &bools, 4);
+    const auto* vectors = reinterpret_cast<const uint8_t*>(vs.float_uniforms.data());
+    if (last_vs_offset_ != UINT32_MAX && std::memcmp(uniforms_.data() + last_vs_offset_ + kVectors, rest, sizeof rest) == 0 &&
+        std::memcmp(uniforms_.data() + last_vs_offset_, vectors, kVectors) == 0) {
       d.vs_offset = last_vs_offset_;
     } else {
       d.vs_offset = last_vs_offset_ = static_cast<uint32_t>(uniforms_.size());
-      uniforms_.insert(uniforms_.end(), vsu, vsu + sizeof vsu);
-      uniforms_.resize(d.vs_offset + align_up(kVsUniformsSize, kUniformAlign), 0);
+      uniforms_.insert(uniforms_.end(), vectors, vectors + kVectors);
+      uniforms_.insert(uniforms_.end(), rest, rest + sizeof rest);
     }
   }
   if (last_draw_offset_ != UINT32_MAX && std::memcmp(uniforms_.data() + last_draw_offset_, &du, sizeof du) == 0) {
@@ -2477,6 +2473,7 @@ void Renderer::submit(const std::vector<Surface*>& back) {
   wgpu::Buffer arena, luts, uniforms;
   {
     Timed t{stats_.submit_buffers};
+    arena_.resize(align_up(static_cast<uint32_t>(arena_.size()), 16), 0); // the whole buffer written: Dawn clears it first otherwise
     arena = make_buffer(gpu_, arena_.data(), arena_.size(), wgpu::BufferUsage::Storage | wgpu::BufferUsage::Index);
     if (!luts_buffer_) {
       wgpu::BufferDescriptor bd{};

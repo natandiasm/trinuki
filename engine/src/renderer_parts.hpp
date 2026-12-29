@@ -11,7 +11,7 @@ namespace picanative {
 constexpr uint32_t kVsUniformsSize = 96 * 16 + 32; // a vertex shader's: 96 vectors, 4 integers, the booleans
 constexpr uint32_t kUniformAlign = 256;
 
-inline uint32_t align_up(uint32_t value, uint32_t to) { return (value + to - 1) / to * to; }
+constexpr uint32_t align_up(uint32_t value, uint32_t to) { return (value + to - 1) / to * to; }
 void put_string(std::ofstream& out, const std::string& s); // the recipes' file
 bool first_needed(const std::string& id);
 bool soon_made(const std::string& id); // renderer.cpp: a draw's own fragment stage, vertices from a buffer
@@ -89,6 +89,9 @@ struct Renderer::Between {
     std::vector<PendingDraw> draws;
     DrawBuffers buffers;
     std::vector<uint8_t> uniforms;
+    Batch(std::vector<PendingDraw> d, const DrawBuffers& b, std::vector<uint8_t> u) : draws(std::move(d)), buffers(b), uniforms(std::move(u)) {}
+    Batch(Batch&&) noexcept = default; // (or a growing vector copies them)
+    Batch& operator=(Batch&&) = default;
     std::vector<int64_t> before; // each draw's vertex uniforms in the frame before (batch << 32 | offset), or -1
   };
   struct Frame {
