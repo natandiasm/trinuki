@@ -100,7 +100,9 @@ final class PreparationPage extends Page {
     d.text(c, copying ? "Adding the game" : ta.after != null ? "Learning new code" : "Preparing the game", e, b.top + 62, 36, Art.INK, true, Art.LEFT, l);
     float y = b.top + 112;
     if (!copying) {
-      String[] steps = {"Unpack the tools", "Translate the 3DS code", "Compile for this device", "Link the module", "Compile the shaders", "Finish"};
+      String[] steps = {"Unpack the tools", "Translate the 3DS code", "Compile for this device", "Link the module",
+          // a game never played may have none known: nothing to compile here, then
+          j != null && !GameActivity.hasShaders(j.folder) ? "Shaders: compiled as you first play" : "Compile the shaders", "Finish"};
       for (int i = 0; i < steps.length; ++i, y += 41) {
         // the module's last touches are part of its linking; the shaders have their own screen, once this work ended
         int phase = ta.ended ? 4 : Math.min(ta.phase.ordinal() - 1, 3);

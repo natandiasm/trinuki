@@ -1,0 +1,98 @@
+--- a/src/discover.rs
++++ b/src/discover.rs
+@@ -241,6 +241,15 @@
+         discovery.queue.extend(starts.into_iter().map(|address| (address, Mode::Arm, Source::Scan, false)));
+         discovery.run();
+     }
++    // then Thumb, in what ARM left
++    loop {
++        let starts = discovery.thumb_gap_starts();
++        if starts.is_empty() {
++            break;
++        }
++        discovery.queue.extend(starts.into_iter().map(|address| (address, Mode::Thumb, Source::Scan, false)));
++        discovery.run();
++    }
+     discovery.split_huge();
+     discovery.label_joins();
+     discovery.analysis
+@@ -472,6 +481,62 @@
+         starts
+     }
+ 
++    /// likely Thumb functions in the text nothing reached: a push of lr right
++    /// where some code or its literals end, or after another one found so. data
++    /// has such a halfword anywhere, seldom there, and seldom leads to a return
++    /// with nothing undefined on the way.
++    fn thumb_gap_starts(&self) -> Vec<u32> {
++        let mut starts = Vec::new();
++        let mut before = Byte::Literal;
++        for address in (self.text.base.next_multiple_of(2)..).step_by(2) {
++            let Some(halfword) = self.text.read16(address) else { break };
++            let offset = (address - self.text.base) as usize;
++            let kind = self.analysis.map[offset];
++            // the halfword that pads a function to the next word is passed over
++            let padding = kind == Byte::Unknown && (halfword == 0 || halfword == 0x46C0 || halfword == 0xBF00) && address & 2 != 0;
++            if kind == Byte::Unknown && before != Byte::Unknown && halfword & 0xFF00 == 0xB500
++                && !self.analysis.functions.contains_key(&address)
++                && !self.rejected.contains(&(address, Mode::Thumb))
++                && self.thumb_ends_well(address)
++            {
++                starts.push(address);
++            }
++            if !padding {
++                before = kind;
++            }
++        }
++        starts
++    }
++
++    /// whether the Thumb code from address on goes to an unconditional end, all of it defined.
++    fn thumb_ends_well(&self, start: u32) -> bool {
++        const LONGEST: usize = 2048;
++        let mut address = start;
++        let mut furthest = start; // a branch ahead: the code goes on at least to there
++        for _ in 0..LONGEST {
++            if self.text.contains(address) && self.byte(address) != Byte::Unknown {
++                return false;
++            }
++            let Some((instruction, size)) = self.decode(address, Mode::Thumb) else { return false };
++            match instruction.flow {
++                Flow::Undefined => return false,
++                Flow::Branch { target, .. } | Flow::CallOtherMode { target } if !self.text.contains(target) => return false,
++                Flow::Branch { target, link: false } => {
++                    if target > address && target - start < 2 * LONGEST as u32 {
++                        furthest = furthest.max(target);
++                    }
++                    if !instruction.is_conditional() && furthest <= address {
++                        return true;
++                    }
++                }
++                Flow::Return | Flow::BranchRegister { link: false, .. } | Flow::IndirectJump if furthest <= address => return true,
++                _ => {}
++            }
++            address += size;
++        }
++        false
++    }
++
+     /// whether the word at address may hold a code address.
+     fn may_point(&self, address: u32) -> bool {
+         self.slots.is_none_or(|slots| slots.contains(&address))
+@@ -954,6 +1019,16 @@
+     /// a guess whose code is mostly conditional is not ARM a compiler made,
+     /// so it is no function, the bytes it decoded are not code, and a call
+     /// in it leads nowhere.
++    /// Thumb functions only data leads to are found after the code before them, text there is not
++    #[test]
++    fn thumb_functions_in_the_gaps_are_found() {
++        // bx lr; push {r4, lr}; movs r0, #0; pop {r4, pc}; nothing; push {lr}; pop {pc}; then words that are no code
++        let analysis = analyze_words(&[0xE12F_FF1E, 0x2000_B510, 0x0000_BD10, 0xBD00_B500, 0xDE00_DE00, 0xDE00_B510]);
++        assert_eq!(analysis.functions[&(BASE + 4)].mode, Mode::Thumb);
++        assert_eq!(analysis.functions[&(BASE + 12)].mode, Mode::Thumb);
++        assert!(!analysis.functions.contains_key(&(BASE + 20)));
++    }
++
+     #[test]
+     fn a_guess_that_is_not_code_leads_nowhere() {
+         let mut words = vec![0xE12F_FF1E]; // bx lr, the entry

@@ -1,0 +1,22 @@
+--- a/src/menu/menu.cpp
++++ b/src/menu/menu.cpp
+@@ -267,6 +267,11 @@
+ for f in $G/modules/*.cro; do
+   [ -f "$f" ] && [ ! -f $D/modules/${f##*/} ] && { mkdir -p $D/modules; cp $f $D/modules/; rm -f $D/module.so; }
+ done; : # (the last file's test false: no stop under set -e)
++# what it learned before, one stop of the game at a time: kept beside its saves when the game is removed, taken again
++T=$G/learned-${D##*/}.txt
++if [ -f $T ]; then
++  for a in $(cat $T); do grep -qx $a $D/hints.txt 2>/dev/null || echo $a >> $D/hints.txt; done
++fi
+ if [ -n "$A" ]; then # as the PC's launcher does when the game stops there (tools/ctrn.py): learnt, then rebuilt
+   case "$A" in
+   "no recompiled code at "*)
+@@ -280,6 +285,7 @@
+         || { echo "[prep] $H is outside the game's code (a loaded module, data): no hint for it"; exit 1; }
+       echo "[prep] $H was not translated: added to the hints, rebuilding"
+       echo $H >> $D/hints.txt
++      echo $H >> $T
+     fi;;
+   "module "*)
+     C=${A#module }; C=${C% saved for translation}
