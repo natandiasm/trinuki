@@ -96,20 +96,15 @@ public:
   // a native operation's mark (kRegNativeOperation), in the order the list has it
   std::function<void(uint32_t operation)> on_native;
   uint64_t draws = 0, immediate_vertices = 0, command_lists = 0;
-  // a hash of what the light tables (the 24 there are) and the fog table hold, kept as each entry is written: the
-  // 25 KB are not read again to tell
+  // a hash of what the light tables (the 24 there are) and the fog table hold, kept as each entry is written, so that
+  // the 25 KB are not read again to tell: each value times its place's own number, added up
   uint64_t tables = 0;
-  static uint64_t entry_part(uint32_t at, uint32_t value) {
-    uint64_t x = (uint64_t{at} << 32 | value) * 0x9E3779B97F4A7C15ull;
-    x = (x ^ x >> 30) * 0xBF58476D1CE4E5B9ull;
-    x = (x ^ x >> 27) * 0x94D049BB133111EBull;
-    return value ? x ^ x >> 31 : 0;
-  }
-  static constexpr uint32_t kLightEntries = 24 * 256, kFogPart = 0x10000;
+  static constexpr uint32_t kLightEntries = 24 * 256, kFogPart = kLightEntries;
+  static const std::array<uint64_t, kFogPart + 128> kPlaces;
   void keep_light(uint32_t at, uint32_t value) { // at: table << 8 | entry
     uint32_t& kept = state_.light_tables[at >> 8][at & 0xFF];
     if (kept == value) return;
-    if (at < kLightEntries) tables ^= entry_part(at, kept) ^ entry_part(at, value);
+    if (at < kLightEntries) tables += (uint64_t{value} - kept) * kPlaces[at];
     kept = value;
   }
   uint64_t shape = 0; // a hash of the registers that say how to draw, rather than what and where: back to what it was with them

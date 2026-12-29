@@ -226,7 +226,7 @@ void CommandProcessor::write(uint32_t reg, uint32_t value, uint32_t mask) {
     const uint32_t index = regs[kRegFogIndex];
     const uint32_t entry = index % state_.fog_table.size();
     uint32_t& kept = state_.fog_table[entry];
-    if (kept != merged) tables ^= entry_part(kFogPart + entry, kept) ^ entry_part(kFogPart + entry, merged), kept = merged;
+    if (kept != merged) tables += (uint64_t{merged} - kept) * kPlaces[kFogPart + entry], kept = merged;
     regs[kRegFogIndex] = index + 1;
   } else if (reg >= kRegGsBlock && reg < kRegGsBlock + kShaderBlockSize) {
     configure(state_.gs, reg - kRegGsBlock, merged);
@@ -244,6 +244,18 @@ void CommandProcessor::write(uint32_t reg, uint32_t value, uint32_t mask) {
 // What a command sends in one go to a shader's program, descriptors or uniforms, or to the lighting tables: the same as
 // a write() for each word, but told apart once. False: it is none of those, nothing was done. Follows a write() of the
 // command's first word, so that nothing is left to draw
+const std::array<uint64_t, CommandProcessor::kFogPart + 128> CommandProcessor::kPlaces = [] {
+  std::array<uint64_t, kFogPart + 128> all{};
+  uint64_t seed = 0;
+  for (uint64_t& one : all) { // splitmix64
+    uint64_t x = seed += 0x9E3779B97F4A7C15ull;
+    x = (x ^ x >> 30) * 0xBF58476D1CE4E5B9ull;
+    x = (x ^ x >> 27) * 0x94D049BB133111EBull;
+    one = (x ^ x >> 31) | 1;
+  }
+  return all;
+}();
+
 bool CommandProcessor::write_many(uint32_t reg, const uint32_t* values, uint32_t count, bool consecutive) {
   const uint32_t last = consecutive ? reg + count - 1 : reg;
   auto& regs = state_.regs;
@@ -412,8 +424,8 @@ bool CommandProcessor::load(const uint8_t* in, size_t size) {
   immediate_.clear();
   state_.vs.key_stale = state_.gs.key_stale = true;
   tables = 0;
-  for (uint32_t i = 0; i < kLightEntries; ++i) tables ^= entry_part(i, state_.light_tables[i >> 8][i & 0xFF]);
-  for (uint32_t i = 0; i < state_.fog_table.size(); ++i) tables ^= entry_part(kFogPart + i, state_.fog_table[i]);
+  for (uint32_t i = 0; i < kLightEntries; ++i) tables += state_.light_tables[i >> 8][i & 0xFF] * kPlaces[i];
+  for (uint32_t i = 0; i < state_.fog_table.size(); ++i) tables += state_.fog_table[i] * kPlaces[kFogPart + i];
   shape = 0;
   for (uint32_t r = 0; r < kRegisterCount; ++r)
     if (kShapes[r]) shape ^= part(r, 0) ^ part(r, state_.regs[r]);
