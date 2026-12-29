@@ -323,7 +323,7 @@ final class Homebrew extends Import {
     b.putLong(0x1C8, id); // itself, when it starts again
     b.putLong(0x200, id);
     b.putInt(0x208, 2);
-    b.put(0x20E, (byte) 0x20); // 96 MB of memory: what the most demanding of the old 3DS's programs have
+    b.put(0x20E, (byte) 0x30); // 80 MB of memory, over the usual 64. Not 96: the engine then has none left for the system's part
     b.put(0x20F, (byte) 0x30);
     b.putInt(0x248, 0x80); // the SD card
     String[] services = {"APT:U", "ac:u", "am:net", "boss:U", "cam:u", "cecd:u", "cfg:u", "csnd:SND", "dsp::DSP", "frd:u", "fs:USER", "gsp::Gpu", "gsp::Lcd",
