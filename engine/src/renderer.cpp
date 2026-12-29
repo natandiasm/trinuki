@@ -850,6 +850,7 @@ wgpu::TextureView Renderer::texture(const pica::State& state, int unit, uint32_t
   // drawn into in this command list: memory has to get it first
   {
     Timed t{stats_.tex_writeback};
+    why_ = "texture";
     write_back(address, bytes, false);
   }
   {
@@ -1316,7 +1317,44 @@ void Renderer::gpu_took(double seconds) {
 // own resolution, a quarter of the pixels at twice it, until nothing is drawn with the general shader any more. Where not even
 // that is, only the first of the draws that wait for their own shaders, half as many each time, then more again as the
 // GPU has the time: some objects missing for some seconds rather than a game that stands still. PN_KEEP_SCALE=1: neither
+// A scene the GPU takes most of the time over, everything compiled: the vertex programs in a compute pass and the draws
+// with their fragment stages alone, against the whole pipelines, each for some seconds. A driver may make far slower code
+// of one than of the other, and which is not told by the device's name. The faster stays, for the next runs too
+void Renderer::weigh() {
+  static const bool never = std::getenv("PN_NO_WEIGHING") != nullptr;
+  if (never || !async_ || weighed_ == Weighed::Done) return;
+  const auto now = std::chrono::steady_clock::now();
+  const double lasted = std::chrono::duration<double>(now - weighed_at_).count();
+  if (!compiling_.empty() || lasted > 30) { // not while something compiles; a pause
+    if (weighed_ == Weighed::Halves && weighed_made_ != pipelines_made_) weighed_made_ = pipelines_made_, kept_.clear();
+    weighed_at_ = now, weighed_wait_ = stats_.wait, weighed_draws_ = stats_.draws;
+    return;
+  }
+  if (lasted < 6) return;
+  const double share = (stats_.wait - weighed_wait_) / lasted;
+  const double rate = static_cast<double>(stats_.draws - weighed_draws_) / lasted;
+  weighed_at_ = now, weighed_wait_ = stats_.wait, weighed_draws_ = stats_.draws;
+  const bool log = std::getenv("PN_LOG_SLOW") != nullptr;
+  if (weighed_ == Weighed::Not) {
+    static const char* asked = std::getenv("PN_WEIGH"); // from that share of the time on, for tests
+    if (share < (asked ? std::atof(asked) : 0.5) || rate < 1) return;
+    weighed_rate_ = rate, weighed_ = Weighed::Halves, weighed_made_ = pipelines_made_;
+    kept_.clear();
+    if (log) std::fprintf(stderr, "[picanative] the GPU waited for %.0f%% of the time, %.0f draws a second: in two halves, to compare\n", share * 100, rate);
+    return;
+  }
+  const bool better = rate > weighed_rate_ * 1.1;
+  if (log) std::fprintf(stderr, "[picanative] in two halves %.0f draws a second, whole %.0f: %s\n", rate, weighed_rate_, better ? "halves" : "whole");
+  if (better) {
+    std::ofstream(gpu::cache_dir() / "halves") << "faster\n";
+    weighed_kept_ = true;
+  } else {
+    weighed_ = Weighed::Done, kept_.clear();
+  }
+}
+
 void Renderer::spare_gpu() {
+  if (!weighed_kept_) weigh();
   static const bool never = std::getenv("PN_KEEP_SCALE") != nullptr;
   if (never) return;
   const auto now = std::chrono::steady_clock::now();
@@ -1437,7 +1475,7 @@ void Renderer::learn_pace(const std::string& id, double seconds) {
     const uint64_t of = hash_of(id);
     out.write(reinterpret_cast<const char*>(&of), 8);
   }
-  if (pace_ != Pace::Unknown || seconds < kRead) return;
+  if (pace_ == Pace::Slow || seconds < kRead || (pace_ == Pace::Fast && seconds < kSlow)) return; // (one easy one says little)
   pace_ = seconds >= kSlow ? Pace::Slow : Pace::Fast;
   std::ofstream(gpu::cache_dir() / "pace") << (pace_ == Pace::Slow ? "slow\n" : "fast\n");
   std::fprintf(stderr, "[picanative] a whole pipeline took %.1f s here: %s\n", seconds, pace_ == Pace::Slow ? "drawn with in two halves" : "made whole");
@@ -1454,6 +1492,7 @@ void Renderer::read_pace() {
   std::ifstream(gpu::cache_dir() / "pace") >> said;
   static const char* asked = std::getenv("PN_PACE"); // slow, fast: as if it had been found so
   if (asked && *asked) said = asked;
+  if (std::filesystem::exists(gpu::cache_dir() / "halves")) weighed_ = Weighed::Halves, weighed_kept_ = true;
   pace_ = said == "slow" ? Pace::Slow : said == "fast" ? Pace::Fast : Pace::Unknown;
   std::ifstream in(gpu::cache_dir() / "wholes", std::ios::binary);
   for (uint64_t of; in.read(reinterpret_cast<char*>(&of), 8);) wholes_made_.insert(of);
@@ -1774,7 +1813,20 @@ wgpu::RenderPipeline Renderer::pipeline_for(const draw::Config& c, const pica::S
   if (never || !c.can_be_general() || (!only && !always && !async_)) return pipeline(c, vs, wait_ ? kLongestWait : 20);
   const std::string own_id = only ? std::string() : id_of(c);
   const auto found = only ? pipelines_.end() : pipelines_.find(own_id);
-  if (found != pipelines_.end() && found->second.pipeline) return use(own_id, found->second);
+  if (found != pipelines_.end() && found->second.pipeline) {
+    if (weighed_ != Weighed::Halves || !c.can_be_worked()) return use(own_id, found->second);
+    // the halves drawn with though the whole is there (weigh)
+    const draw::Config half = c.as_worked();
+    const std::string half_id = id_of(half);
+    const wgpu::ComputePipeline made = worker_for(c, vs);
+    if (const auto at = pipelines_.find(half_id); at == pipelines_.end()) pipeline(half, vs, 0);
+    else if (made && at->second.pipeline) {
+      worker = made, ++stats_.worked;
+      draw::fill_general(c, uniforms);
+      return use(half_id, at->second);
+    }
+    return use(own_id, found->second);
+  }
   // two halves where the whole takes long to compile; until that is known, one whole at a time tells
   const bool halves = always || (async_ && !only && c.can_be_worked() && !compiling_.count(own_id) &&
                                  (pace_ == Pace::Slow ? !wholes_made_.count(hash_of(own_id)) : pace_ == Pace::Unknown && probing()));
@@ -2234,7 +2286,8 @@ void Renderer::record(const pica::State& state, bool indexed, const std::vector<
   } else if (kept && kept->stand_in && kept->made == pipelines_made_ && kept->tick + kKeptTicks > tick_ && kept->aligned == config.aligned) {
     // nothing has finished since: its own still compiles, and asking for it again costs more than the draw
     d.pipeline = kept->stand_in, d.worker = kept->worker;
-    ++*kept->asked, ++(kept->stand_in_general ? stats_.general : stats_.worked), ++stats_.waiting;
+    if (kept->asked) ++*kept->asked;
+    ++(kept->stand_in_general ? stats_.general : stats_.worked), ++stats_.waiting;
     draw::fill_general(config, du);
   } else {
     const uint64_t general = stats_.general, worked = stats_.worked;
@@ -2245,6 +2298,8 @@ void Renderer::record(const pica::State& state, bool indexed, const std::vector<
       kept->stand_in = nullptr;
       if (const auto under_way = own || !d.pipeline ? compiling_.end() : compiling_.find(id_of(config)); under_way != compiling_.end())
         kept->stand_in = d.pipeline, kept->worker = d.worker, kept->stand_in_general = general != stats_.general, kept->made = pipelines_made_, kept->asked = &under_way->second;
+      else if (!own && d.pipeline && general == stats_.general) // the halves, for good
+        kept->stand_in = d.pipeline, kept->worker = d.worker, kept->stand_in_general = false, kept->made = pipelines_made_, kept->asked = nullptr;
     }
   }
   if (!d.pipeline || (with_general != stats_.general && general_drawn_++ >= general_most_)) { // (spare_gpu)
@@ -2320,6 +2375,58 @@ void Renderer::flush(bool write_back) {
 }
 
 // draws into passes, with the buffers their offsets are in
+// the next pass of a submit that is timed
+const wgpu::PassTimestampWrites* Renderer::clock_pass(uint32_t width, uint32_t height) {
+  if (!clock_ || !clock_->recording || clock_->passes.size() >= Clock::kPasses) return nullptr;
+  Clock& c = *clock_;
+  const auto n = static_cast<uint32_t>(c.passes.size());
+  c.passes.push_back({width, height, 0, 0, 0, 0});
+  c.writes.querySet = c.times, c.writes.beginningOfPassWriteIndex = 2 * n, c.writes.endOfPassWriteIndex = 2 * n + 1;
+  return &c.writes;
+}
+
+// a submit in some seconds, one with something in it: how long each pass took the GPU, the longest told
+void Renderer::start_clock(size_t draws) {
+  static const bool log = std::getenv("PN_LOG_SLOW") != nullptr;
+  if (!log || draws < 20 || !gpu_.device.HasFeature(wgpu::FeatureName::TimestampQuery)) return;
+  const auto now = std::chrono::steady_clock::now();
+  if (clock_ && clock_->mapped.id) { // the last one told first
+    if (gpu_.instance.WaitAny(clock_->mapped, 0) != wgpu::WaitStatus::Success) return;
+    Clock& c = *clock_;
+    c.mapped = {};
+    if (const auto* t = static_cast<const uint64_t*>(c.read.GetConstMappedRange(0, Clock::kPasses * 16))) {
+      std::vector<std::pair<uint64_t, size_t>> took;
+      uint64_t all = 0;
+      for (size_t i = 0; i < c.passes.size(); ++i) took.push_back({t[2 * i + 1] > t[2 * i] ? t[2 * i + 1] - t[2 * i] : 0, i}), all += took.back().first;
+      std::sort(took.rbegin(), took.rend());
+      std::string said;
+      for (size_t k = 0; k < took.size() && k < 4; ++k) {
+        const Clock::Pass& p = c.passes[took[k].second];
+        char text[160];
+        std::snprintf(text, sizeof text, "%s %.1f ms %s %ux%u, %u draws (%u in halves), %u vertices (most %u)", k ? ";" : "", static_cast<double>(took[k].first) / 1e6,
+                      p.width ? "drawing" : "vertices", p.width, p.height, p.draws, p.halves, p.vertices, p.longest);
+        said += text;
+      }
+      std::fprintf(stderr, "[picanative] the GPU took %.1f ms for %zu passes:%s\n", static_cast<double>(all) / 1e6, c.passes.size(), said.c_str());
+    }
+    c.read.Unmap();
+  }
+  if (now - clocked_at_ < std::chrono::seconds(3)) return;
+  clocked_at_ = now;
+  if (!clock_) {
+    clock_ = std::make_shared<Clock>();
+    wgpu::QuerySetDescriptor qd{};
+    qd.type = wgpu::QueryType::Timestamp, qd.count = Clock::kPasses * 2;
+    clock_->times = gpu_.device.CreateQuerySet(&qd);
+    wgpu::BufferDescriptor bd{};
+    bd.size = Clock::kPasses * 16, bd.usage = wgpu::BufferUsage::QueryResolve | wgpu::BufferUsage::CopySrc;
+    clock_->resolved = gpu_.device.CreateBuffer(&bd);
+    bd.usage = wgpu::BufferUsage::MapRead | wgpu::BufferUsage::CopyDst;
+    clock_->read = gpu_.device.CreateBuffer(&bd);
+  }
+  clock_->passes.clear(), clock_->recording = true;
+}
+
 // The vertices of the draws whose pipelines take them from a buffer, all before the first pass: a GPU that draws by
 // tiles would have to leave one for them. places: where each draw's are
 void Renderer::work_vertices(const wgpu::CommandEncoder& encoder, const std::vector<PendingDraw>& draws, const DrawBuffers& with, std::vector<uint32_t>& places) {
@@ -2346,7 +2453,13 @@ void Renderer::work_vertices(const wgpu::CommandEncoder& encoder, const std::vec
   wgpu::BindGroupDescriptor bd{};
   bd.layout = worker_layout_, bd.entryCount = 4, bd.entries = e;
   const wgpu::BindGroup group = gpu_.device.CreateBindGroup(&bd);
-  const wgpu::ComputePassEncoder pass = encoder.BeginComputePass();
+  wgpu::ComputePassDescriptor cp{};
+  uint32_t vertices = 0, dispatches = 0;
+  for (const PendingDraw& d : draws)
+    if (d.worker) vertices += d.vertices, ++dispatches;
+  cp.timestampWrites = clock_pass(0, 0);
+  if (cp.timestampWrites) clock_->passes.back().draws = dispatches, clock_->passes.back().vertices = vertices;
+  const wgpu::ComputePassEncoder pass = encoder.BeginComputePass(&cp);
   void* set = nullptr;
   for (size_t i = 0; i < draws.size(); ++i) {
     const PendingDraw& d = draws[i];
@@ -2364,7 +2477,7 @@ void Renderer::encode_draws(const wgpu::CommandEncoder& encoder, const std::vect
   work_vertices(encoder, draws, with, places);
   wgpu::RenderPassEncoder pass;
   Surface *pass_color = nullptr, *pass_depth = nullptr;
-  bool pass_depth_only = false;
+  bool pass_depth_only = false, clocked = false;
   auto end_pass = [&] {
     if (pass) pass.End();
     pass = nullptr;
@@ -2409,6 +2522,8 @@ void Renderer::encode_draws(const wgpu::CommandEncoder& encoder, const std::vect
     rp.colorAttachmentCount = color ? 1 : 0;
     rp.colorAttachments = color ? &ca : nullptr;
     rp.depthStencilAttachment = depth ? &da : nullptr;
+    rp.timestampWrites = clock_pass((color ? color : depth)->width, (color ? color : depth)->height);
+    clocked = rp.timestampWrites != nullptr;
     pass = encoder.BeginRenderPass(&rp);
     pass_color = color;
     pass_depth = depth;
@@ -2513,6 +2628,10 @@ void Renderer::encode_draws(const wgpu::CommandEncoder& encoder, const std::vect
     if (!same_textures) pass.SetBindGroup(1, texture_group(d.views, d.samplers, d.layered));
     if (!last || std::memcmp(last->scissor, d.scissor, sizeof d.scissor))
       pass.SetScissorRect(d.scissor[0], d.scissor[1], d.scissor[2], d.scissor[3]);
+    if (clocked) {
+      Clock::Pass& p = clock_->passes.back();
+      ++p.draws, p.vertices += d.vertex_count, p.halves += d.worker != nullptr, p.longest = std::max(p.longest, d.vertex_count);
+    }
     if (d.worker) pass.SetVertexBuffer(0, worked_, places[static_cast<size_t>(&d - draws.data())], d.vertices * draw::kWorkedVectors * 16);
     if (!last || last->stencil_reference != d.stencil_reference) pass.SetStencilReference(d.stencil_reference);
     if (!last || std::memcmp(last->blend_constant, d.blend_constant, sizeof d.blend_constant)) {
@@ -2571,7 +2690,13 @@ void Renderer::submit(const std::vector<Surface*>& back) {
   const auto draws_start = std::chrono::steady_clock::now();
   const wgpu::CommandEncoder encoder = gpu_.device.CreateCommandEncoder();
 
+  start_clock(pending_.size());
   encode_draws(encoder, pending_, {arena, luts, uniforms, arena_.size(), luts_held() * 4});
+  const bool timed = clock_ && std::exchange(clock_->recording, false) && !clock_->passes.empty();
+  if (timed) {
+    encoder.ResolveQuerySet(clock_->times, 0, static_cast<uint32_t>(clock_->passes.size()) * 2, clock_->resolved, 0);
+    encoder.CopyBufferToBuffer(clock_->resolved, 0, clock_->read, 0, Clock::kPasses * 16);
+  }
   stats_.submit_draws += std::chrono::duration<double>(std::chrono::steady_clock::now() - draws_start).count();
 
   // what was drawn goes back to memory
@@ -2613,6 +2738,7 @@ void Renderer::submit(const std::vector<Surface*>& back) {
   }
   const wgpu::CommandBuffer commands = encoder.Finish();
   gpu_.queue.Submit(1, &commands);
+  if (timed) clock_->mapped = start_reading(clock_->read, Clock::kPasses * 16);
   stats_.encode += std::chrono::duration<double>(std::chrono::steady_clock::now() - encode_start).count();
   Timed waited{stats_.wait};
   for (Readback& rb : readbacks) {
@@ -2655,7 +2781,13 @@ void Renderer::write_back(uint32_t address, uint32_t size, bool forget) {
     }
   }
   // nothing drawn there: the pending work can wait
-  if (!back.empty()) submit(back);
+  if (!back.empty()) {
+    const double before = stats_.wait;
+    submit(back);
+    auto& [times, seconds] = waits_[{why_, back.front()->address}];
+    ++times, seconds += stats_.wait - before;
+  }
+  why_ = "other";
 }
 
 void Renderer::set_scale(uint32_t scale) {
@@ -2848,6 +2980,12 @@ void Renderer::display_transfer(uint32_t input, uint32_t output, uint32_t input_
       }
       return;
     }
+    static const bool log = std::getenv("PN_LOG_SLOW") != nullptr;
+    static std::set<std::array<uint32_t, 5>> told; // the transfers left to the processor, the first of each kind
+    if (log && told.size() < 24 && told.insert({input, output, input_dimensions, output_dimensions, flags}).second)
+      std::fprintf(stderr, "[picanative] transfer %08x %ux%u to %08x %ux%u, flags %08x, by the processor\n", input, input_dimensions & 0xFFFF,
+                   input_dimensions >> 16, output, output_dimensions & 0xFFFF, output_dimensions >> 16, flags);
+    why_ = "transfer";
     write_back(output, output_bytes, true);
     forget_textures(output, output_bytes);
     write_back(input, input_bytes, false);

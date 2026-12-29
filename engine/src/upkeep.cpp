@@ -195,6 +195,10 @@ void Renderer::tell_memory() {
                ms(&Stats::encode), more(&Stats::draws), more(&Stats::draws_alike), more(&Stats::general), more(&Stats::worked), ms(&Stats::wait), more(&Stats::passes), more(&Stats::textures_decoded),
                more(&Stats::textures_compressed));
   told_stats_ = stats_;
+  for (const auto& [of, spent] : waits_)
+    if (spent.second > 0.05)
+      std::fprintf(stderr, "[picanative] pixels read back for a %s: %08x, %u times, %.0f ms\n", of.first.c_str(), of.second, spent.first, spent.second * 1000);
+  waits_.clear();
   uint64_t surfaces = 0, shadows = 0, textures = 0, copies = 0;
   for (const auto& [key, s] : surfaces_) surfaces += s->held();
   if (between_)
@@ -400,7 +404,7 @@ size_t Renderer::warm_pipelines(const std::string& path) {
       recipes_known_.insert(r.id);
       continue;
     }
-    if (pace_ == Pace::Unknown && can_be_halved(r.id, first_word)) halved_.insert(r.id); // dropped if they prove slow
+    if (pace_ != Pace::Slow && can_be_halved(r.id, first_word)) halved_.insert(r.id); // dropped if they prove slow
     if (recipes_known_.insert(r.id).second && !pipelines_.count(r.id) && !compiling_.count(r.id)) found.push_back(r);
   }
   in.close();

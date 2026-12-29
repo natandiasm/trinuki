@@ -13,6 +13,18 @@ constexpr uint32_t kUniformAlign = 256;
 
 constexpr uint32_t align_up(uint32_t value, uint32_t to) { return (value + to - 1) / to * to; }
 void put_string(std::ofstream& out, const std::string& s); // the recipes' file
+// what the GPU took for the passes of one submit (PN_LOG_SLOW, every few seconds)
+struct Renderer::Clock {
+  static constexpr uint32_t kPasses = 60;
+  wgpu::QuerySet times;
+  wgpu::Buffer resolved, read;
+  wgpu::Future mapped{};
+  wgpu::PassTimestampWrites writes{};
+  struct Pass { uint32_t width, height, draws, vertices, halves, longest; };
+  std::vector<Pass> passes; // the first is the vertices' compute pass, if any
+  bool recording = false;
+};
+
 uint64_t hash_of(const std::string& id); // upkeep.cpp
 bool first_needed(const std::string& id);
 bool soon_made(const std::string& id); // renderer.cpp: a draw's own fragment stage, vertices from a buffer

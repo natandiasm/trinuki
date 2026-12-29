@@ -268,6 +268,22 @@ private:
   void learn_pace(const std::string& id, double seconds);
   void read_pace();
   bool probing() const;
+  enum class Weighed { Not, Halves, Done } weighed_ = Weighed::Not; // which draws faster (weigh)
+  bool weighed_kept_ = false;                                       // the halves, found out
+  std::chrono::steady_clock::time_point weighed_at_{};
+  double weighed_wait_ = 0, weighed_rate_ = 0;
+  uint64_t weighed_draws_ = 0;
+  uint64_t weighed_made_ = 0;
+  void weigh();
+  // PN_LOG_SLOW: who waited for the GPU's pixels, and for how long
+  const char* why_ = "other";
+  std::map<std::pair<std::string, uint32_t>, std::pair<uint32_t, double>> waits_;
+  // PN_LOG_SLOW: what the GPU takes for each pass of a submit now and then
+  struct Clock;
+  const wgpu::PassTimestampWrites* clock_pass(uint32_t width, uint32_t height);
+  void start_clock(size_t draws);
+  std::shared_ptr<Clock> clock_;
+  std::chrono::steady_clock::time_point clocked_at_{};
   wgpu::BindGroupLayout worker_layout_;
   wgpu::PipelineLayout worker_pipeline_layout_;
   wgpu::Buffer worked_; // the vertices they made for the submit under way
