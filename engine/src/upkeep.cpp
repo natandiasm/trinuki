@@ -290,7 +290,7 @@ void Renderer::forget_old_pipelines() {
   if (pipelines_.size() <= kept) return;
   std::vector<std::tuple<bool, uint64_t, const std::string*>> old; // general, last used
   for (const auto& [id, made] : pipelines_)
-    if (made.pipeline && made.used + 2 * patience() < tick_) old.push_back({first_needed(id), made.used, &id});
+    if ((made.pipeline || made.worker) && made.used + 2 * patience() < tick_) old.push_back({first_needed(id), made.used, &id});
   std::sort(old.begin(), old.end());
   old.resize(std::min(old.size(), pipelines_.size() - kept));
   for (const auto& [general, used, id] : old) pipelines_.erase(pipelines_.find(*id));
@@ -300,7 +300,7 @@ void Renderer::forget_old_pipelines() {
 
 const wgpu::RenderPipeline& Renderer::use(const std::string& id, Made& made) {
   made.used = tick_;
-  if (!made.drawn && made.pipeline) {
+  if (!made.drawn && (made.pipeline || made.worker)) {
     made.drawn = true;
     if (!recipes_path_.empty()) {
       const auto now = std::chrono::steady_clock::now();
@@ -414,6 +414,10 @@ size_t Renderer::warm_pipelines(const std::string& path) {
     } else if (last.empty()) { // no record of what was used: the general ones, then the others as they were met
       order.push_back({general ? 0u : 1u, 0, 0, i});
     } else if (general) {
+      if (program_of(found[i].id) == 0) { // any program's: a few that draw everything
+        order.push_back({0, 0, 0, i});
+        continue;
+      }
       const auto p = programs.find(program_of(found[i].id));
       order.push_back(p == programs.end() ? Order{4, 0, 0, i} : Order{p->second < kFirstSeconds ? 0u : 2u, 0, p->second, i});
     } else if (const Use* u = recent(found[i])) {
@@ -453,23 +457,47 @@ size_t Renderer::warm_known(const std::vector<Recipe>& older) {
   uint64_t program = 0;
   std::vector<uint32_t> state(19);
   size_t next = 0;
+  std::set<std::string> recipes_new; // not in the file
   const auto another = [&] {
     if (next >= older.size()) return in.read(reinterpret_cast<char*>(&program), 8) && in.read(reinterpret_cast<char*>(state.data()), 19 * 4);
     program = program_of(older[next].id), state = older[next].state, ++next;
     return true;
   };
+  // one an earlier run made is among those already, at its place in the order
+  const auto add = [&](uint32_t nth, Recipe r) {
+    if (pipelines_.count(r.id) || compiling_.count(r.id) || recipes_known_.count(r.id) || !recipes_new.insert(r.id).second) return;
+    known.push_back({nth, std::move(r)});
+  };
+  const auto add_worker = [&](uint32_t nth, uint64_t of, const std::string& text) {
+    draw::Config w;
+    w.program = of, w.general = true;
+    add(nth, worker_recipe(w, text));
+  };
+  const auto add_general = [&](uint32_t nth) {
+    plain_blend(state);
+    state[0] |= kWorked << 8;
+    draw::Config c;
+    c.general = c.plain_depth = c.worked = true;
+    const std::vector<uint32_t> key = c.general_key(state);
+    add(nth, {std::string(reinterpret_cast<const char*>(key.data()), key.size() * 4), draw::vertex_wgsl(c, {}), draw::fragment_wgsl(c), state});
+  };
   while (another()) {
     const auto text = translations_.find(program);
-    if (text == translations_.end() || state[0] >> 8) continue; // (a shadow map or a cube: made when a draw asks)
-    plain_blend(state);
-    draw::Config c;
-    c.program = program, c.general = c.plain_depth = true;
-    const std::vector<uint32_t> key = c.general_key(state);
-    Recipe r{std::string(reinterpret_cast<const char*>(key.data()), key.size() * 4), draw::vertex_wgsl(c, text->second), draw::fragment_wgsl(c), state};
-    // one an earlier run made is among those already, at its place in the order
-    if (pipelines_.count(r.id) || compiling_.count(r.id) || recipes_known_.count(r.id)) continue;
-    known.push_back({met[program]++, std::move(r)});
+    if (text == translations_.end() || (state[0] >> 8 & ~kWorked)) continue; // (a shadow map or a cube: made when a draw asks)
+    add_general(1);
+    if (met[program]++ == 0) add_worker(0, program, text->second);
   }
+  // Then what any game may draw with: all the vertex programs found in this one, and the usual ways to put a triangle
+  // on the screen (either side of it or both; over what was there, blended, added; against the depth or not)
+  for (const auto& [of, text] : translations_) add_worker(3, of, text);
+  constexpr uint32_t kBlends[][3] = {{0, 0, 0}, {5, 6, 1}, {5, 2, 1}}; // source, destination, on: none, by alpha, added by alpha
+  constexpr uint32_t kDepths[][2] = {{1, 2}, {0, 2}, {0, 8}};          // written; less, or always
+  for (const auto& blend : kBlends)
+    for (const auto& depth : kDepths)
+      for (uint32_t cull = 1; cull <= 3; ++cull) {
+        state = {cull, 1, 15, blend[2], blend[2], blend[0], blend[1], blend[2], blend[0], blend[1], depth[0], depth[1], 0, 0, 0, 0, 0, 0, 0};
+        add_general(2);
+      }
   std::stable_sort(known.begin(), known.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
   const size_t most = pipelines_kept(device_memory());
   size_t taken = 0;
@@ -478,7 +506,7 @@ size_t Renderer::warm_known(const std::vector<Recipe>& older) {
     if (!compiling_.emplace(r.id, 0).second) continue;
     queued_.push_back(std::move(r)), ++taken;
   }
-  if (telling() && !known.empty()) std::fprintf(stderr, "[picanative] %zu general pipelines known for its %zu programs, %zu made ahead\n", known.size(), met.size(), taken);
+  if (telling() && !known.empty()) std::fprintf(stderr, "[picanative] %zu general pipelines and vertex programs known (%zu programs), %zu made ahead\n", known.size(), translations_.size(), taken);
   return queued_.size();
 }
 

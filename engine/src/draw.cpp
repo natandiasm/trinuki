@@ -592,7 +592,7 @@ std::vector<uint32_t> Config::key() const {
   // two words more, where no other key has the same length (a field is four)
   if (const uint32_t more = features()) k.insert(k.end(), {0x4D4F5245u, more});
   k.insert(k.end(), {proctex, proctex_coord, proctex_mode, proctex_lut,
-                     proctex_offset, general});
+                     proctex_offset, general ? 1u : worked ? 2u : 0u});
   return k;
 }
 
@@ -1042,8 +1042,29 @@ bool apart(const Config& c) {
 
 } // namespace
 
+std::string worked_wgsl(const Config& c, const std::string& program) {
+  std::string text = vertex_wgsl(c, program);
+  const std::string stage = "@vertex fn vs(@builtin(vertex_index) vi: u32) -> VOut {";
+  text.replace(text.find(stage), stage.size(), "fn vs(vi: u32) -> VOut {");
+  return text + "@group(0) @binding(3) var<storage, read_write> worked: array<vec4f>;\n"
+                "@compute @workgroup_size(64) fn cs(@builtin(global_invocation_id) id: vec3u) {\n"
+                "  if (id.x >= dr.loaders[11].z) { return; }\n"
+                "  let o = vs(id.x);\n  let at = id.x * 6u;\n"
+                "  worked[at] = o.position;\n  worked[at + 1u] = o.color;\n  worked[at + 2u] = o.uv01;\n"
+                "  worked[at + 3u] = o.quaternion;\n  worked[at + 4u] = vec4f(o.view, o.uv0w);\n"
+                "  worked[at + 5u] = vec4f(o.uv2, " + (c.clip_plane ? "o.clip" : "0.0") + ", 0.0);\n}\n";
+}
+
 std::string vertex_wgsl(const Config& c, const std::string& program) {
   std::ostringstream w;
+  if (c.worked) {
+    w << vout_struct(c) << "@vertex fn vs(@location(0) position: vec4f, @location(1) color: vec4f, @location(2) uv01: vec4f,\n"
+         "              @location(3) quaternion: vec4f, @location(4) view: vec4f, @location(5) uv2: vec4f) -> VOut {\n"
+         "  var vout: VOut;\n  vout.position = position;\n  vout.color = color;\n  vout.uv01 = uv01;\n  vout.uv2 = uv2.xy;\n"
+         "  vout.quaternion = quaternion;\n  vout.view = view.xyz;\n  vout.uv0w = view.w;\n"
+      << (c.clip_plane ? "  vout.clip = uv2.z;\n" : "") << "  return vout;\n}\n";
+    return w.str();
+  }
   w << shadergen::kVertexUniformsWgsl;
   w << draw_struct(c);
   w << "@group(0) @binding(0) var<uniform> vsu: PicaVsUniforms;\n"
@@ -1368,9 +1389,20 @@ fn table_value(inputs: vec4f, others: vec2f, field: u32, table: u32, two_sided: 
   fout.color = px / 255.0;
 )";
 
+Config Config::as_worked() const {
+  Config w = *this;
+  w.program = 0, w.entry = w.output_mask = w.output_total = w.loader_count = w.aligned = 0;
+  std::fill(std::begin(w.output_map), std::end(w.output_map), 0u);
+  std::fill(std::begin(w.loader_fields), std::end(w.loader_fields), 0u);
+  w.fields.clear();
+  w.worked = true;
+  return w;
+}
+
 Config Config::as_general() const {
   Config g;
-  g.program = program; // its entry point is in it
+  g.worked = can_be_worked();
+  if (!g.worked) g.program = program; // its entry point is in it
   g.plain_depth = plain_depth, g.upside_down = upside_down, g.anisotropy = anisotropy;
   // what the fixed functions make of it
   g.logic_mode = logic_mode == 0 || logic_mode == 7 || logic_mode == kInvertedCopy || logic_mode == kInvert ? logic_mode : 1;
@@ -1378,7 +1410,7 @@ Config Config::as_general() const {
   g.stencil = stencil, g.stencil_test = stencil_test, g.stencil_op = stencil_op, g.cull = cull;
   g.clip_plane = clip_plane, g.texture0_type = texture0_type, g.shadow_map = shadow_map;
   g.premultiplied = premultiplied, g.flat = flat;
-  g.general = true, g.apart = draw::apart(*this);
+  g.general = true, g.apart = !g.worked && draw::apart(*this);
   return g;
 }
 
@@ -1386,7 +1418,7 @@ std::vector<uint32_t> Config::general_key(const std::vector<uint32_t>& state) co
   std::vector<uint32_t> k{static_cast<uint32_t>(program), static_cast<uint32_t>(program >> 32)};
   k.insert(k.end(), state.begin(), state.end());
   k.push_back((plain_depth ? 1u : 0u) | features() << 1 | (logic_mode == kInvertedCopy ? 1u << 8 : 0u) |
-              (logic_mode == kInvert ? 1u << 9 : 0u) | (apart ? 1u << 10 : 0u) | anisotropy << 16 | kGeneralVersion << 24);
+              (logic_mode == kInvert ? 1u << 9 : 0u) | (apart ? 1u << 10 : 0u) | (worked ? 1u << 11 : 0u) | anisotropy << 16 | kGeneralVersion << 24);
   k.insert(k.end(), {0u, 0u, 0u, 0u, 0u, 1u}); // ends as key()'s do
   return k;
 }

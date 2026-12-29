@@ -60,6 +60,8 @@ struct Renderer::Texture {
 
 struct Renderer::PendingDraw {
   wgpu::RenderPipeline pipeline;
+  wgpu::ComputePipeline worker; // what makes its vertices before the pass, if the pipeline does not
+  uint32_t vertices = 0;        // how many
   Surface* color;
   Surface* depth;
   bool depth_upload = false; // not a draw: load the depth surface from the arena

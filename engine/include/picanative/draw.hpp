@@ -18,7 +18,7 @@ struct Field {
 };
 
 // in the key of a general one: another number whenever its text changes, or a saved one would go on drawing with the old
-constexpr uint32_t kGeneralVersion = 2;
+constexpr uint32_t kGeneralVersion = 3;
 
 struct Config {
   // vertex stage
@@ -71,12 +71,18 @@ struct Config {
   // out for it: one shader for all a program's draws, slower to run, there while the draw's own compiles or where a driver cannot compile that one
   bool general = false;
   bool apart = false; // of a general one: outputs that go together lie in different registers
+  // The vertex program takes a phone's compiler ten times as long as the rest, for every pipeline it is in. So that a
+  // new draw is there soon, it can run by itself before the pass (worked_wgsl: one for all that a program draws), and
+  // the pipeline then reads what it made: the same picture, for a little more work each time than in one piece
+  bool worked = false;
 
   uint32_t features() const {
     return (clip_plane ? 1u : 0u) | texture0_type << 1 | (shadow_map ? 16u : 0u) | (premultiplied ? 32u : 0u) | (flat ? 64u : 0u);
   }
   bool layered() const { return texture0_type == 1 || texture0_type == 4; } // unit 0's texture has the cube's six faces
   bool can_be_general() const { return proctex == 0; }
+  bool can_be_worked() const { return can_be_general() && !shadow_map; }
+  Config as_worked() const;  // its own fragment stage, whatever the program and the vertices' layout
   Config as_general() const; // the draws the same general pipeline can do have the same one
   std::vector<uint32_t> key() const;
   std::vector<uint32_t> general_key(const std::vector<uint32_t>& state) const; // of a general one: its fixed functions' words
@@ -93,6 +99,10 @@ Config configure(const pica::State& state, const vertex::Layout& layout);
 // program: shadergen::vertex_function of the draw's unit, with the uniforms named "vsu"
 std::string vertex_wgsl(const Config& config, const std::string& program);
 std::string fragment_wgsl(const Config& config);
+// The vertex program by itself, entry point `cs`: what the vertex stage would give for each of the draw's vertices (as
+// many as DrawUniforms::loaders[11].z says), six vectors each, for the pipelines with `worked`
+std::string worked_wgsl(const Config& general, const std::string& program);
+constexpr uint32_t kWorkedVectors = 6;
 
 // Uniform block of a draw, as the WGSL `Draw` struct lays it out: everything
 // per draw that is not in the key. Built by the renderer.

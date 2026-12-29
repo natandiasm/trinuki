@@ -105,6 +105,7 @@ public:
     uint64_t lists_run = 0;
     uint64_t draws = 0, skipped = 0, passes = 0, pipelines = 0, textures_decoded = 0, textures_compressed = 0, flushes = 0;
     uint64_t shader_errors = 0, vertex_modules = 0, waiting = 0, gpu_transfers = 0, pictures_fetched = 0, textures_dropped = 0, general = 0; // general: draws done with the general pipeline // waiting: draws skipped while their pipeline compiles
+    uint64_t worked = 0; // draws whose vertices were made before the pass, with their own fragment stage
     // vertex programs: translations loaded (load_translations), programs translated while running
     uint64_t programs_ahead = 0, programs_translated = 0;
     double translating = 0; // seconds, part of pipelines_time
@@ -217,7 +218,13 @@ private:
   wgpu::TextureView cube_texture(const pica::State& state, uint32_t uniforms[4], float border[4], float lod[4]);
   wgpu::TextureView empty_cube_;
   // what a pipeline's layout has beside the usual one's: unit 0's texture in layers, a shadow map's buffer
-  enum : uint32_t { kLayered = 1, kShadowMap = 2 };
+  enum : uint32_t { kLayered = 1, kShadowMap = 2, kWorked = 4 }; // (or its vertices in a buffer: Config::worked)
+  // what makes a pipeline, as kept in the recipes' file: its sources and its fixed-function state
+  struct Recipe {
+    std::string id, vertex, fragment;
+    std::vector<uint32_t> state; // cull, front, mask, blending (on, 6), depth (write, compare), stencil (on, 6)
+    uint64_t at = 0;             // where in the file, while the sources and the state are left there: 0, they are here
+  };
   static std::vector<uint32_t> state_words(const draw::Config& c);
   static void plain_blend(std::vector<uint32_t>& state);
   static std::string id_of(const draw::Config& c);
@@ -231,7 +238,16 @@ private:
   uint32_t linear_fog(const pica::State& state);
   wgpu::Sampler sampler(uint32_t config);
   wgpu::BindGroup texture_group(const wgpu::TextureView views[3], const wgpu::Sampler samplers[3], bool layered = false);
-  wgpu::RenderPipeline pipeline_for(const draw::Config& config, const pica::ShaderUnit& vs, draw::DrawUniforms& uniforms);
+  wgpu::RenderPipeline pipeline_for(const draw::Config& config, const pica::ShaderUnit& vs, draw::DrawUniforms& uniforms, wgpu::ComputePipeline& worker);
+  // the vertex program by itself (Config::worked), null while it compiles
+  static draw::Config worker_config(const draw::Config& config);
+  static Recipe worker_recipe(const draw::Config& worker, const std::string& program);
+  wgpu::ComputePipeline worker_for(const draw::Config& config, const pica::ShaderUnit& vs);
+  void work_vertices(const wgpu::CommandEncoder& encoder, const std::vector<PendingDraw>& draws, const DrawBuffers& with, std::vector<uint32_t>& places);
+  void keep_recipe(const Recipe& recipe);
+  wgpu::BindGroupLayout worker_layout_;
+  wgpu::PipelineLayout worker_pipeline_layout_;
+  wgpu::Buffer worked_; // the vertices they made for the submit under way
   wgpu::RenderPipeline pipeline(const draw::Config& config, const pica::ShaderUnit& vs, uint64_t milliseconds);
   uint32_t arena_copy(uint32_t address, uint32_t size);
   uint32_t lookup_tables(const pica::State& state);
@@ -246,12 +262,6 @@ private:
   int upscale_ = 1;
   std::map<std::string, uint32_t> compiling_; // and the draws that a general one did meanwhile
   std::unordered_map<std::string, wgpu::Future> warming_; // pipelines on Dawn's threads, by key
-  // what makes a pipeline, as kept in the recipes' file: its sources and its fixed-function state
-  struct Recipe {
-    std::string id, vertex, fragment;
-    std::vector<uint32_t> state; // cull, front, mask, blending (on, 6), depth (write, compare), stencil (on, 6)
-    uint64_t at = 0;             // where in the file, while the sources and the state are left there: 0, they are here
-  };
   struct Described;
   wgpu::RenderPipelineDescriptor* describe(const Recipe& recipe, Described& out);
   void start_pipeline(const Recipe& recipe, bool quiet = false); // quiet: nothing waits for it
@@ -348,6 +358,7 @@ private:
   std::unordered_map<uint32_t, wgpu::Sampler> samplers_;
   struct Made {
     wgpu::RenderPipeline pipeline; // null: it failed, or is refused
+    wgpu::ComputePipeline worker;  // or this, for a vertex program by itself
     uint64_t used = 0;             // tick_ of its last draw
     bool drawn = false;            // in this run
   };
@@ -407,6 +418,8 @@ private:
     wgpu::RenderPipeline pipeline;
     // the general one that stands in for it while it compiles, as long as pipelines_made_ is that; where its draws count
     wgpu::RenderPipeline stand_in;
+    wgpu::ComputePipeline worker;
+    bool stand_in_general = false; // rather than the draw's own fragment stage
     uint64_t made = 0;
     uint32_t* asked = nullptr;
   };
