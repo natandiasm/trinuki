@@ -23,7 +23,7 @@ void texel(uint32_t format, const uint8_t* b, uint8_t* o) {
   case 3: o[0] = e5(v >> 11 & 0x1F), o[1] = e6(v >> 5 & 0x3F), o[2] = e5(v & 0x1F), o[3] = 0xFF; break;
   case 4: o[0] = e4(v >> 12 & 0xF), o[1] = e4(v >> 8 & 0xF), o[2] = e4(v >> 4 & 0xF), o[3] = e4(v & 0xF); break;
   case 5: o[0] = o[1] = o[2] = b[1], o[3] = b[0]; break;
-  case 6: o[0] = 0, o[1] = b[1], o[2] = b[0], o[3] = 0xFF; break; // HILO8: (0, g, r, 1)
+  case 6: o[0] = b[1], o[1] = b[0], o[2] = 0, o[3] = 0xFF; break; // HILO8: two channels, red and green
   case 7: o[0] = o[1] = o[2] = b[0], o[3] = 0xFF; break;
   case 8: o[0] = o[1] = o[2] = 0, o[3] = b[0]; break;
   case 9: o[0] = o[1] = o[2] = e4(b[0] >> 4), o[3] = e4(b[0] & 0xF); break;

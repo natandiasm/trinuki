@@ -103,7 +103,11 @@ void indices(const pica::State& state, Memory& memory, std::vector<uint32_t>& ou
   out.resize(count);
   const uint8_t* bytes = memory.map(address, static_cast<uint32_t>(size_t{count} * (wide ? 2 : 1)));
   if (!bytes) return void(std::fill(out.begin(), out.end(), 0));
-  if (wide) for (uint32_t i = 0; i < count; ++i) out[i] = bytes[i * 2] | bytes[i * 2 + 1] << 8;
+  if (wide) for (uint32_t i = 0; i < count; ++i) {
+    uint16_t index; // little-endian, as every machine this runs on
+    std::memcpy(&index, bytes + size_t{i} * 2, 2);
+    out[i] = index;
+  }
   else for (uint32_t i = 0; i < count; ++i) out[i] = bytes[i];
 }
 

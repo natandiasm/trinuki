@@ -1903,7 +1903,7 @@ void Renderer::record(const pica::State& state, bool indexed, const std::vector<
   // the lookup tables' buffer could not take one more set: the draws so far sent with it, then it starts over
   // (checked here, before this draw puts anything in the submit: Koopa Cape added more sets in one submit than
   // the buffer holds, the write overflowed and the GPU device was lost)
-  if (luts_held() + 2 * (24 * 256 + 2 * 128 + 5 * 256) > kLutCapacity) {
+  if (luts_held() + 2 * (24 * 256 + 3 * 128 + 5 * 256 + 3) > kLutCapacity) {
     if (!pending_.empty()) flush(false);
     restart_luts();
   }
@@ -2110,22 +2110,34 @@ void Renderer::record(const pica::State& state, bool indexed, const std::vector<
     const auto& tables = state.proctex_tables;
     std::vector<uint32_t> content;
     for (int t = 2; t < 6; ++t) content.insert(content.end(), tables[t].begin(), tables[t].end());
+    const bool noise = config.proctex_mode >> 15 & 1;
+    if (noise) content.insert(content.end(), tables[0].begin(), tables[0].begin() + 128), content.insert(content.end(), &r[0x0A9], &r[0x0AC]);
     uint64_t hash = 0x9E3779B97F4A7C15ull;
     for (uint32_t w : content) hash = (hash ^ w) * 0x100000001B3ull;
     if (const auto seen = luts_known_.find(hash); seen != luts_known_.end()) {
       du.lut[2] = seen->second;
     } else {
       du.lut[2] = static_cast<uint32_t>(luts_held() / 2);
-      for (int t = 2; t < 4; ++t)
+      const auto map = [&](const auto& table) {
         for (int i = 0; i < 128; ++i) {
-          luts_.push_back(static_cast<float>(tables[t][i] & 0xFFF) / 4095.0f);
-          luts_.push_back(static_cast<float>(static_cast<int32_t>(tables[t][i] << 8) >> 20) / 4095.0f);
+          luts_.push_back(static_cast<float>(table[i] & 0xFFF) / 4095.0f);
+          luts_.push_back(static_cast<float>(static_cast<int32_t>(table[i] << 8) >> 20) / 4095.0f);
         }
+      };
+      map(tables[2]), map(tables[3]);
       for (int i = 0; i < 256; ++i)
         for (int k = 0; k < 4; ++k) {
           luts_.push_back(static_cast<float>(tables[4][i] >> (8 * k) & 0xFF) / 255.0f);
           luts_.push_back(static_cast<float>(static_cast<int8_t>(tables[5][i] >> (8 * k))) / 255.0f * 2.0f);
         }
+      if (noise) {
+        map(tables[0]);
+        for (const uint32_t reg : {0x0A9u, 0x0AAu}) {
+          luts_.push_back(static_cast<float>(static_cast<int16_t>(r[reg] & 0xFFFF)) / 4095.0f);
+          luts_.push_back(pica_float(r[reg] >> 16, 10, 5));
+        }
+        luts_.push_back(pica_float(r[0x0AB] & 0xFFFF, 10, 5)), luts_.push_back(pica_float(r[0x0AB] >> 16, 10, 5));
+      }
       luts_known_[hash] = du.lut[2];
     }
   }
@@ -2562,7 +2574,7 @@ void Renderer::submit(const std::vector<Surface*>& back) {
   arena_.clear();
   // the tables are kept (and their place, last_luts_at_) unless they grew large
   // full: start over (the tables are added again as draws need them)
-  if (luts_held() + 2 * (24 * 256 + 2 * 128 + 5 * 256) > kLutCapacity)
+  if (luts_held() + 2 * (24 * 256 + 3 * 128 + 5 * 256 + 3) > kLutCapacity)
     restart_luts();
   uniforms_.clear();
   last_vs_offset_ = last_draw_offset_ = UINT32_MAX;

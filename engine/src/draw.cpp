@@ -377,7 +377,8 @@ std::string texture_functions(int unit, bool anisotropic) {
 }
 
 // the procedural texture: its coordinates wrapped, combined into one value, which a map then a table of colors turn
-// into a color. lut_data at dr.lut.z: 128 of the color map, 128 of the alpha map, then 256 colors of 4 (value, slope)
+// into a color. lut_data at dr.lut.z: 128 of the color map, 128 of the alpha map, then 256 colors of 4 (value, slope);
+// with noise, 128 of its map and three pairs: its amplitude and phase along u, along v, and its two frequencies
 std::string proctex_function(const Config& c) {
   const uint32_t m = c.proctex_mode;
   auto wrap = [](const std::string& v, uint32_t mode) -> std::string {
@@ -420,8 +421,27 @@ std::string proctex_function(const Config& c) {
     << u(c.proctex_offset & 0xFF) << ", 255u);\n  var o: vec4f;\n"
     << "  for (var k = 0u; k < 4u; k++) { let e = lut_data[at + k]; o[k] = e.x" << (linear ? " + e.y * (p - i)" : "")
     << "; }\n  return clamp(o, vec4f(0.0), vec4f(1.0));\n}\n";
-  w << "fn proctex(coords: vec2f) -> vec4f {\n  let a = abs(coords);\n  let su = a.x + " << shift("a.y", m >> 16 & 3, cu)
-    << ";\n  let sv = a.y + " << shift("a.x", m >> 18 & 3, cv) << ";\n  let u = " << wrap("su", cu) << ";\n  let v = "
+  const bool noise = m >> 15 & 1;
+  // the unit's own noise: at each corner of a grid a slope drawn from the corner's place, by two small tables of
+  // the hardware's (their 16 numbers of 4 bits, the first lowest), then the four mixed by the noise map
+  if (noise)
+    w << "fn pt_pick(low: u32, high: u32, i: u32) -> u32 { return (select(low, high, i > 7u) >> (4u * (i & 7u))) & 15u; }\n"
+         "fn pt_random(v: u32) -> u32 { return (((v % 9u + 2u) * 3u) & 15u) ^ pt_pick(0xC7948A40u, 0xB2FBEDF5u, (v / 9u) & 15u); }\n"
+         "fn pt_slope(x: u32, y: u32) -> f32 {\n  let a = pt_random(x);\n  var b = pt_random(y);\n"
+         "  b += select(0u, 4u, (a & 3u) == 1u);\n  b ^= (a & 1u) * 6u;\n  b = (b + 10u + a) & 15u;\n"
+         "  return f32(b ^ pt_pick(0x54708F2Au, 0xE39D62D5u, a)) * (2.0 / 15.0) - 1.0;\n}\n"
+         "fn pt_noise(at: vec2f) -> vec2f {\n  let n = dr.lut.z + 1280u;\n  let pu = lut_data[n + 128u];\n"
+         "  let pv = lut_data[n + 129u];\n  let place = abs(at + vec2f(pu.y, pv.y)) * lut_data[n + 130u] * 9.0;\n"
+         "  let corner = vec2u(floor(place));\n  let p = place - floor(place);\n  let sum = p.x + p.y;\n"
+         "  let a = pt_slope(corner.x, corner.y) * sum;\n  let b = pt_slope(corner.x + 1u, corner.y) * (sum - 1.0);\n"
+         "  let c = pt_slope(corner.x, corner.y + 1u) * (sum - 1.0);\n  let d = pt_slope(corner.x + 1u, corner.y + 1u) * (sum - 2.0);\n"
+         "  let x = pt_map(1280u, p.x);\n  let y = pt_map(1280u, p.y);\n"
+         "  return mix(mix(a, b, x), mix(c, d, x), y) * vec2f(pu.x, pv.x);\n}\n";
+  const std::string moved = noise ? "n" : "a";
+  w << "fn proctex(coords: vec2f) -> vec4f {\n  let a = abs(coords);\n";
+  if (noise) w << "  let n = abs(a + pt_noise(a));\n";
+  w << "  let su = " << moved << ".x + " << shift("a.y", m >> 16 & 3, cu)
+    << ";\n  let sv = " << moved << ".y + " << shift("a.x", m >> 18 & 3, cv) << ";\n  let u = " << wrap("su", cu) << ";\n  let v = "
     << wrap("sv", cv) << ";\n  var o = pt_color(pt_map(0u, " << mix(m >> 6 & 0xF) << "));\n";
   if (m >> 14 & 1) w << "  o.a = pt_map(128u, " << mix(m >> 10 & 0xF) << ");\n";
   w << "  return o;\n}\n";
@@ -815,9 +835,10 @@ fn unit0(uvw: vec3f) -> vec4f {
 const char* kShadowTexel = R"(
 fn wrapped(mode: u32, at: i32, size: i32) -> i32 {
   switch mode {
-    case 2u, 6u, 7u: { return ((at % size) + size) % size; }
+    // (the division of whole numbers is hundreds of instructions on some GPUs; these fit a float)
+    case 2u, 6u, 7u: { return at - size * i32(floor(f32(at) / f32(size))); }
     case 3u: {
-      let m = ((at % (2 * size)) + 2 * size) % (2 * size);
+      let m = at - 2 * size * i32(floor(f32(at) / f32(2 * size)));
       return select(m, 2 * size - 1 - m, m >= size);
     }
     default: { return clamp(at, 0, size - 1); }

@@ -63,14 +63,16 @@ void execute(const ShaderUnit& unit, const std::array<Vec4, 16>& v, std::array<V
       from = at >= 0 && at < pica::kFloatUniforms ? &unit.float_uniforms[at] : &zero;
     }
     const uint32_t pattern = descriptor >> shifts[which] & 0xFF;
-    Vec4 out;
-    for (int c = 0; c < 4; ++c) out[c] = (*from)[pattern >> (6 - c * 2) & 3];
+    const Vec4& in = *from;
+    Vec4 out = in; // most read it as it is, 0x1B
+    if (pattern != 0x1B) out = {in[pattern >> 6], in[pattern >> 4 & 3], in[pattern >> 2 & 3], in[pattern & 3]};
     if (descriptor >> (shifts[which] - 1) & 1)
       for (float& c : out) c = -c;
     return out;
   };
   const auto store = [&](uint32_t reg, uint32_t mask, const Vec4& value) {
     Vec4& to = reg < 0x10 ? o[reg] : r[reg - 0x10];
+    if ((mask & 0xF) == 0xF) return void(to = value);
     for (int c = 0; c < 4; ++c)
       if (mask & (8 >> c)) to[c] = value[c];
   };
