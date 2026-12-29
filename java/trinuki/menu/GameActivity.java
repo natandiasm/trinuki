@@ -50,7 +50,7 @@ public final class GameActivity extends fr.portnatif.sm3dl.MainActivity {
   private static final String[] LISTS = {"pipelines.pnpl", "pipelines.pnpl.own"}; // the official engine's, and that of engine/
   static final String AGAIN = "again.txt"; // for the menu: the game to start again at once
   private static final int CALM = 15000, ADVICE = 20000; // ms without a shader compiling before 60 FPS is judged; the advice on the screen
-  private static final int NO_NEWS = 25000; // ms without a word from the engine once the shaders load: given up
+  private static final int NO_NEWS = 120000; // ms without a word from the engine once the shaders load: given up. One alone took 20 s on a Snapdragon 695
   private static final int LOOK = 250, LINGER = 1500, STUCK = 15000, KEPT = 30, SAID = 6000; // ms; one ready sooner than KEPT was not compiled, only read
   private TextView fps, shaders;
   private TouchControls touch;
