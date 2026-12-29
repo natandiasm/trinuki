@@ -64,6 +64,22 @@ final class PreparationPage extends Page {
         .button("Continue", 0xFF0B7F59, null).button("Cancel", Art.RED, ta::stopWork));
   }
 
+  static final int SHADERS = 4, NEW_CODE = 5;
+
+  /** The steps of a preparation, now at the one of that number; where they end. */
+  static float steps(Canvas c, Art d, float x, float y, int phase, float wide) {
+    String[] steps = {"Unpack the tools", "Translate the 3DS code", "Compile for this device", "Link the module", "Compile the shaders", "Find new code", "Finish"};
+    for (int i = 0; i < steps.length; ++i, y += 37) {
+      boolean finished = i < phase, now = i == phase;
+      RectF o = new RectF(x, y - 16, x + 32, y + 16);
+      d.box(c, o, 16, finished ? Art.GREEN : now ? Art.ORANGE : 0xFFC2BFBA);
+      if (finished) d.drawGlyph(c, Art.Glyph.CHECK, o.centerX(), o.centerY(), 25, 0xFFFFFFFF);
+      else d.text(c, String.valueOf(i + 1), o.centerX(), y + 8, 21, 0xFFFFFFFF, true, Art.CENTERED, 0);
+      d.text(c, steps[i], x + 50, y + 9, 26, now || finished ? Art.INK : 0xFF7E7C78, now, Art.LEFT, wide - 60);
+    }
+    return y;
+  }
+
   @Override void draw(Canvas c, float w, float x0, float x1) {
     if (ta == null) return;
     boolean copying = ta.kind == Work.Kind.IMPORT, failed = ta.ended && ta.error != null;
@@ -100,18 +116,9 @@ final class PreparationPage extends Page {
     d.text(c, copying ? "Adding the game" : ta.after != null ? "Learning new code" : "Preparing the game", e, b.top + 62, 36, Art.INK, true, Art.LEFT, l);
     float y = b.top + 112;
     if (!copying) {
-      String[] steps = {"Unpack the tools", "Translate the 3DS code", "Compile for this device", "Link the module", "Compile the shaders", "Finish"};
-      for (int i = 0; i < steps.length; ++i, y += 41) {
-        // the module's last touches are part of its linking; the shaders have their own screen, once this work ended
-        int phase = ta.ended ? 4 : Math.min(ta.phase.ordinal() - 1, 3);
-        boolean finished = i < phase, now = i == phase;
-        RectF o = new RectF(e, y - 17, e + 34, y + 17);
-        d.box(c, o, 17, finished ? Art.GREEN : now ? Art.ORANGE : 0xFFC2BFBA);
-        if (finished) d.drawGlyph(c, Art.Glyph.CHECK, o.centerX(), o.centerY(), 26, 0xFFFFFFFF);
-        else d.text(c, String.valueOf(i + 1), o.centerX(), y + 8, 22, 0xFFFFFFFF, true, Art.CENTERED, 0);
-        d.text(c, steps[i], e + 52, y + 9, 27, now || finished ? Art.INK : 0xFF7E7C78, now, Art.LEFT, l - 60);
-      }
-      y += 14;
+      // the module's last touches are part of its linking; the shaders and the new code come once this work ended (Loading)
+      y = steps(c, d, e, y, ta.ended ? 4 : Math.min(ta.phase.ordinal() - 1, 3), l);
+      y += 12;
     } else y = b.top + 220;
     d.bar(c, new RectF(e, y, b.right - 40, y + 38), ta.part(), ta.part() < 0 ? t.stripe() : 0);
     d.text(c, ta.ended ? "Done" : Texts.status(ta), e, y + 78, 27, Art.INK, true, Art.LEFT, l);

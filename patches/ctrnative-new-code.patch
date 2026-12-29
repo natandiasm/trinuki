@@ -1,0 +1,404 @@
+diff --git a/src/host/android.cpp b/src/host/android.cpp
+index d036187..b7d58ec 100644
+--- a/src/host/android.cpp
++++ b/src/host/android.cpp
+@@ -6,6 +6,7 @@
+ #include <android/log.h>
+ #include <cerrno>
+ #include <cstring>
++#include <dlfcn.h>
+ #include <fcntl.h>
+ #include <unistd.h>
+ #include <SDL3/SDL.h>
+@@ -328,6 +329,28 @@ extern "C" __attribute__((visibility("default"))) int SDL_main(int, char**) {
+       fs::copy_file(from, to, fs::copy_options::overwrite_existing, error);
+     if (!error) setenv("CTRN_MODULE_FILE", to.c_str(), 1);
+     std::printf("[android] module %s%s\n", from.c_str(), error ? (": not copied, " + error.message()).c_str() : ", copied in");
++    // code its preparation did not find, compiled while the game waits (Module::make_piece), with the preparation's
++    // tools (menu.cpp's script unpacked them) and flags. $1: the pieces' folder, $2: the library to make
++    if (Dl_info self; dladdr(reinterpret_cast<void*>(&ctrn_android_game_over), &self) && self.dli_fname && !error) {
++      static std::string script = "L='" + fs::path(self.dli_fname).parent_path().string() + "' P='" + internal + "/prep' G='" + game + R"SH('
++set -e
++X=$P/tx/usr W=$1/src
++[ -d $X ] || { echo "the tools are not unpacked"; exit 1; }
++mkdir -p $P/bin; ln -sf $L/liblld.so $P/bin/ld.lld
++export LD_LIBRARY_PATH=$P/py/lib:$X/lib NDK_TRANSLATION_GUEST_LD_LIBRARY_PATH=$P/py/lib HOME=$P TMPDIR=$P/tmp
++F="-O1 -ffp-contract=off -fno-math-errno -w -fPIC --target=aarch64-linux-android29 -resource-dir $X/lib/clang/21 --sysroot=$P/tx"
++rm -rf $W
++$L/lib3dsrecomp.so generate $G/rom.3ds $W --hints $1/want.txt --there $1/there.bin
++for f in $W/*.c; do $L/libclang.so $F -c -I$W -o ${f%.c}.o $f & done
++wait
++$L/libclang.so $F -shared -o $2.part $W/*.o --ld-path=$P/bin/ld.lld -Wl,-Bsymbolic -nostdlib $X/lib/crtbegin_so.o $X/lib/clang/21/lib/linux/libclang_rt.builtins-aarch64-android.a /system/lib64/libc.so /system/lib64/libm.so /system/lib64/libdl.so $X/lib/crtend_so.o
++mv $2.part $2
++rm -rf $W
++)SH";
++      setenv("CTRN_PIECE_SCRIPT", script.c_str(), 0);
++      setenv("CTRN_PIECES_DIR", (std::string(internal) + "/pieces/" + name).c_str(), 0);
++      setenv("CTRN_PIECES_LEARNED", (game + "/to-learn.txt").c_str(), 0); // for its next preparation
++    }
+   }
+   char* argv[] = {name.data(), module.data(), code.data(), exheader.data(), nullptr};
+   return host_main(4, argv);
+diff --git a/src/host/kernel.cpp b/src/host/kernel.cpp
+index bdef3a1..057f7a1 100644
+--- a/src/host/kernel.cpp
++++ b/src/host/kernel.cpp
+@@ -4,6 +4,8 @@
+ #include "savestate.hpp"
+ #include "rom.hpp"
+ 
++#include <unordered_set>
++#include <set>
+ #include <filesystem>
+ #include <fstream>
+ 
+@@ -723,6 +725,61 @@ void Kernel::print_threads(bool calls) {
+   std::fflush(stdout);
+ }
+ 
++std::vector<uint32_t> Kernel::also_missing() const {
++  const auto [first, end] = module_.range();
++  uint8_t* const* pages = memory_.read_pages();
++  const auto word = [&](uint32_t at) {
++    uint32_t w = 0;
++    if (const uint8_t* page = pages[at >> 12]) std::memcpy(&w, page + (at & 0xFFC), 4);
++    return w;
++  };
++  const auto half = [&](uint32_t at) { return word(at) >> (at & 2) * 8 & 0xFFFF; };
++  // a number that happens to fall in the code must not be taken for a function: it saves the return address first
++  // thing, or stands right after another's end
++  const auto starts = [&](uint32_t address) {
++    const uint32_t at = address & ~1u;
++    if (address & 1) {
++      // not in the middle of ARM code: what was recompiled just before it says which kind stands there
++      for (uint32_t back = 2; back <= 0x200 && at - back >= first; back += 2) {
++        if (module_.lookup((at - back) | 1)) break;
++        if (module_.lookup(at - back)) return false;
++      }
++      const uint32_t before = half(at - 2);
++      return (half(at) & 0xFF00) == 0xB500 || ((before == 0x4770 || (before & 0xFF00) == 0xBD00) && (half(at) & 0xFE00) == 0xB400);
++    }
++    if (at & 2) return false;
++    const uint32_t now = word(at), before = word(at - 4);
++    if ((now & 0xFFFF4000) == 0xE92D4000 || now == 0xE52DE004) return true; // push {.., lr}
++    const bool ended = before == 0xE12FFF1E || (before & 0xFFFF8000) == 0xE8BD8000 || before == 0xE49DF004; // bx lr, pop {.., pc}
++    return ended && now >> 28 == 0xE && now != 0xE12FFF1E;
++  };
++  // a short function that saves nothing and stands after data shows only by the company it keeps: in a table, beside
++  // a function that is sure
++  const auto listed = [&](uint32_t address, const uint8_t* page, uint32_t i) {
++    if (address & 3 || word(address) >> 28 != 0xE) return false;
++    for (const uint32_t beside : {i - 4, i + 4}) {
++      if (beside >= 0x1000) continue;
++      uint32_t w;
++      std::memcpy(&w, page + beside, 4);
++      if (w >= first && w < end && !(w & 3) && starts(w)) return true;
++    }
++    return false;
++  };
++  std::set<uint32_t> found;
++  std::unordered_set<const uint8_t*> seen; // memory shows at several addresses
++  for (uint32_t page = 0; page < 0x100000 && found.size() < 4096; ++page) {
++    const uint8_t* bytes = pages[page];
++    if (!bytes || (page << 12) + 0x1000 > first && (page << 12) < end || !seen.insert(bytes).second) continue; // (the code's own words were looked at by the recompiler)
++    for (uint32_t i = 0; i < 0x1000; i += 4) {
++      uint32_t w;
++      std::memcpy(&w, bytes + i, 4);
++      if (w < first + 4 || w >= end || found.count(w)) continue;
++      if (!module_.lookup(w) && !module_.lookup(w ^ 1) && (starts(w) || listed(w, bytes, i))) found.insert(w);
++    }
++  }
++  return {found.begin(), found.end()};
++}
++
+ void Kernel::stop(const std::string& why) {
+   // with or without the lock: only flags here
+   if (!stopped_.exchange(true)) why_ = why;
+diff --git a/src/host/kernel.hpp b/src/host/kernel.hpp
+index dd3db0a..60dbca2 100644
+--- a/src/host/kernel.hpp
++++ b/src/host/kernel.hpp
+@@ -170,6 +170,9 @@ public:
+   // code reached that has no translation: true when the host has it now (code the game wrote at run time, translated
+   // again from what is there), the thread then goes on
+   std::function<bool(uint32_t address)> on_missing_code;
++  // once it stopped for want of code: the other functions the game holds pointers to that were not recompiled either,
++  // odd for Thumb, to learn them all with the one it reached rather than one stop at a time
++  std::vector<uint32_t> also_missing() const;
+   // the instruction cache invalidated over [address, address + size) (svc 0x93, 0x94): code written may run now
+   std::function<void(uint32_t address, uint32_t size)> on_code_written;
+   // the game's Store/FlushProcessDataCache (address, size): what its CPU wrote, for the GPU to see
+diff --git a/src/host/main.cpp b/src/host/main.cpp
+index 21ac0b5..1a71cde 100644
+--- a/src/host/main.cpp
++++ b/src/host/main.cpp
+@@ -623,7 +623,7 @@ int main(int argc, char** argv) {
+     std::fprintf(stderr, "[host] earlier pipelines left 0\n");
+     std::printf("[host] GPU pipelines made ahead and kept, the game not run (CTRN_WARM_ONLY)\n");
+     std::fflush(stdout);
+-    return 0;
++    if (!std::getenv("CTRN_TRIAL")) return 0;
+   }
+   // the internal resolution: CTRN_SCALE times the console's (1 by default, the console's pixels: an improvement is an option)
+   const char* scale_env = std::getenv("CTRN_SCALE");
+@@ -789,6 +789,10 @@ int main(int argc, char** argv) {
+   kernel.load(image);
+   services.read_jump(kernel);
+   services.load_plugin(kernel);
++  // code of the game its preparation did not find: made while the game waits (Module::make_piece)
++  kernel.on_missing_code = [&module, &kernel, before = kernel.on_missing_code](uint32_t address) {
++    return (before && before(address)) || (kernel.game_code(address & ~1u) && module.make_piece(address, kernel.also_missing()));
++  };
+   std::printf("[host] %u recompiled entries; running natively (no emulator, no interpreter)\n", module.entry_count());
+   std::fflush(stdout);
+ #if defined(_WIN32)
+@@ -2101,6 +2105,17 @@ int main(int argc, char** argv) {
+     engine_frame_counter.store(frames + 1, std::memory_order_relaxed);
+     ++frames;
+     if (limit && frames >= limit) kernel.stop("frame limit reached");
++    // CTRN_TRIAL=n: the game run out of sight once prepared, for n seconds and until it asks for no more code its
++    // preparation did not find (15 seconds without any, five times n at most): made now, not as the player plays
++    static const uint64_t trial = std::getenv("CTRN_TRIAL") ? std::strtoull(std::getenv("CTRN_TRIAL"), nullptr, 10) * 60 : 0;
++    if (trial && frames % 60 == 0) {
++      static uint32_t had = 0;
++      static uint64_t since = 0;
++      if (const uint32_t now = module.pieces(); now != had) had = now, since = frames;
++      std::printf("[host] trial %llu of %llu s, %u pieces\n", static_cast<unsigned long long>(frames / 60),
++                  static_cast<unsigned long long>(trial / 60), had);
++      if (frames >= trial * 5 || (frames >= trial && frames - since >= 15 * 60)) kernel.stop("the trial is over");
++    }
+     // CTRN_TEST_CRASH=n: a crash at frame n, to try the crash report
+     static const uint64_t test_crash = std::getenv("CTRN_TEST_CRASH") ? std::strtoull(std::getenv("CTRN_TEST_CRASH"), nullptr, 10) : 0;
+     if (test_crash && frames == test_crash) *static_cast<volatile int*>(nullptr) = 0;
+diff --git a/src/host/module.cpp b/src/host/module.cpp
+index 0d62b8a..056f72a 100644
+--- a/src/host/module.cpp
++++ b/src/host/module.cpp
+@@ -2,6 +2,8 @@
+ #include "savestate.hpp"
+ 
+ #include <algorithm>
++#include <atomic>
++#include <fstream>
+ #include <chrono>
+ #include <cstring>
+ #include <vector>
+@@ -13,7 +15,14 @@
+ #define NOMINMAX
+ #include <windows.h>
+ #else
++#include <cerrno>
++#include <csignal>
+ #include <dlfcn.h>
++#include <fcntl.h>
++#include <spawn.h>
++#include <sys/wait.h>
++#include <unistd.h>
++extern char** environ;
+ #endif
+ 
+ namespace host {
+@@ -75,7 +84,12 @@ bool Module::load(const std::string& path, const uint8_t* code, uint32_t base, u
+   // every entry by its address, one slot per byte (Thumb entries are odd): an indirect jump of the game found in one
+   // read (the binary search was 6 % of the Thor's time); built once, read by all the game's threads. Not past a
+   // spread of 16 MiB (128 MiB of slots: lookup searches then)
+-  const uint32_t first = entries_[0].address, span = entries_[count_ - 1].address - first;
++  uint32_t first = entries_[0].address, span = entries_[count_ - 1].address - first;
++  const bool pieces = !partial && std::getenv("CTRN_PIECES_DIR");
++  if (pieces && base <= first && size) { // room for those before the first and after the last
++    const uint32_t end = static_cast<uint32_t>(std::min<uint64_t>(uint64_t{base} + size, uint64_t{first} + span + 0x10000));
++    span = std::max(end - 1, first + span) - base, first = base;
++  }
+   if (span < (16u << 20)) {
+     dense_base_ = first;
+     dense_.assign(span + 1, nullptr);
+@@ -89,7 +103,128 @@ bool Module::load(const std::string& path, const uint8_t* code, uint32_t base, u
+   }
+   std::printf("[host] entries %08x-%08x: %s\n", first, first + span,
+               dense_.empty() ? "searched (too spread)" : "found in one read");
++  if (pieces) take_pieces(file && *file ? file : path, code, base, size);
++  return true;
++}
++
++bool Module::take_piece(const std::string& path, const uint8_t* code, uint32_t base, uint32_t size, std::string& error) {
++#if defined(_WIN32)
++  return error = "not on Windows", false;
++#else
++  void* library = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL); // never closed: a thread may be inside it
++  if (!library) return error = dlerror(), false;
++  const auto* abi = static_cast<const uint32_t*>(dlsym(library, "recomp_abi"));
++  const auto* count = static_cast<const uint32_t*>(dlsym(library, "recomp_entry_count"));
++  const auto* entries = static_cast<const Entry*>(dlsym(library, "recomp_entries"));
++  const auto* origins = static_cast<const Origins*>(dlsym(library, "recomp_origins"));
++  if (!abi || *abi != RECOMP_ABI || !count || !entries || !origins || !origins->pieces) return error = "not a module", false;
++  if (code)
++    for (uint32_t i = 0; i < origins->piece_count; ++i) {
++      const Piece& p = origins->pieces[i];
++      if (p.start < base || p.end < p.start || p.end > base + size || fnv(code + (p.start - base), p.end - p.start) != p.hash)
++        return error = "made from other code", false;
++    }
++  // the game's threads look here without a lock: each slot goes from nothing to its code in one store
++  for (uint32_t i = 0; i < *count; ++i)
++    if (const uint32_t at = entries[i].address - dense_base_; at < dense_.size() && !dense_[at])
++      std::atomic_ref<Code>(dense_[at]).store(entries[i].code, std::memory_order_release);
++  ++pieces_;
+   return true;
++#endif
++}
++
++void Module::take_pieces(const std::string& module, const uint8_t* code, uint32_t base, uint32_t size) {
++  namespace fs = std::filesystem;
++  std::error_code e;
++  const fs::path dir = std::getenv("CTRN_PIECES_DIR");
++  // those of this very module: another preparation has them in it, or has other code
++  const std::string mark = std::to_string(fs::file_size(module, e)) + " " +
++                           std::to_string(static_cast<long long>(fs::last_write_time(module, e).time_since_epoch().count()));
++  std::string kept;
++  std::getline(std::ifstream(dir / "module.txt"), kept);
++  if (kept != mark) {
++    if (fs::exists(dir / "module.txt", e)) fs::remove_all(dir, e);
++    fs::create_directories(dir, e);
++    std::ofstream(dir / "module.txt") << mark << "\n";
++    return;
++  }
++  for (const auto& entry : fs::directory_iterator(dir, e)) {
++    std::string error;
++    if (entry.path().extension() == ".so" && !take_piece(entry.path().string(), code, base, size, error))
++      std::printf("[host] %s: %s\n", entry.path().string().c_str(), error.c_str());
++  }
++  if (pieces_) std::printf("[host] %u pieces of code made as it was played before\n", pieces_.load());
++}
++
++bool Module::make_piece(uint32_t address, const std::vector<uint32_t>& also) {
++#if defined(_WIN32)
++  return false;
++#else
++  const char *script = std::getenv("CTRN_PIECE_SCRIPT"), *folder = std::getenv("CTRN_PIECES_DIR");
++  if (!script || !folder || dense_.empty() || address - dense_base_ >= dense_.size()) return false;
++  std::lock_guard lock(piece_lock_);
++  if (lookup(address)) return true; // another thread wanted it too
++  const auto began = std::chrono::steady_clock::now();
++  const std::string dir = folder;
++  char name[16];
++  std::snprintf(name, sizeof name, "%08X", address);
++  std::vector<uint32_t> there;
++  for (uint32_t i = 0; i < dense_.size(); ++i)
++    if (dense_[i]) there.push_back(dense_base_ + i);
++  std::ofstream(dir + "/there.bin", std::ios::binary)
++      .write(reinterpret_cast<const char*>(there.data()), static_cast<std::streamsize>(there.size() * 4));
++  std::printf("[host] new code at %08x: compiling\n", address);
++  // in a game being played as little as can be, it waits; before that as much (CTRN_TRIAL)
++  const size_t more = std::min<size_t>(also.size(), std::getenv("CTRN_TRIAL") ? 256 : 4);
++  {
++    std::ofstream want(dir + "/want.txt");
++    want << name << "\n";
++    char other[16];
++    for (size_t i = 0; i < more; ++i) std::snprintf(other, sizeof other, "%08X\n", also[i]), want << other;
++  }
++  const std::string to = dir + "/" + name + ".so", log = dir + "/log.txt";
++  posix_spawn_file_actions_t actions;
++  posix_spawn_file_actions_init(&actions);
++  posix_spawn_file_actions_addopen(&actions, 0, "/dev/null", O_RDONLY, 0);
++  posix_spawn_file_actions_addopen(&actions, 1, log.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0660);
++  posix_spawn_file_actions_adddup2(&actions, 1, 2);
++  posix_spawnattr_t attributes;
++  posix_spawnattr_init(&attributes);
++  posix_spawnattr_setflags(&attributes, POSIX_SPAWN_SETPGROUP);
++  posix_spawnattr_setpgroup(&attributes, 0);
++  const char* argv[] = {"sh", "-c", script, "sh", dir.c_str(), to.c_str(), nullptr};
++  pid_t process = -1;
++#if defined(__ANDROID__)
++  const char* shell = "/system/bin/sh";
++#else
++  const char* shell = "/bin/sh";
++#endif
++  const int failed = posix_spawn(&process, shell, &actions, &attributes, const_cast<char**>(argv), environ);
++  posix_spawn_file_actions_destroy(&actions);
++  posix_spawnattr_destroy(&attributes);
++  int status = 1;
++  bool done = false;
++  while (!failed && !done && std::chrono::steady_clock::now() - began < std::chrono::seconds(std::getenv("CTRN_TRIAL") ? 300 : 30)) {
++    const pid_t got = waitpid(process, &status, WNOHANG);
++    if (got == process) done = true;
++    else if (got < 0 && errno != EINTR) break;
++    else usleep(2000);
++  }
++  if (!failed && !done) kill(-process, SIGKILL), waitpid(process, &status, 0);
++  std::string error = "not compiled";
++  const bool made = done && WIFEXITED(status) && WEXITSTATUS(status) == 0 && take_piece(to, nullptr, 0, 0, error) && lookup(address);
++  std::printf("[host] code at %08x not in the module, nor %zu others: %s (%.0f ms)\n", address, more, made ? "made now, the game goes on" : error.c_str(),
++              std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - began).count());
++  if (!made) {
++    std::ifstream in(log);
++    std::string line;
++    for (int i = 0; i < 8 && std::getline(in, line); ++i) std::printf("[host]   %s\n", line.c_str());
++    std::remove(to.c_str());
++    return false;
++  }
++  if (const char* learned = std::getenv("CTRN_PIECES_LEARNED")) std::ofstream(learned, std::ios::app) << name << "\n";
++  return true;
++#endif
+ }
+ 
+ Module::~Module() {
+diff --git a/src/host/module.hpp b/src/host/module.hpp
+index cbd7bcb..5f3b652 100644
+--- a/src/host/module.hpp
++++ b/src/host/module.hpp
+@@ -4,8 +4,10 @@
+ // checked against that code before anything runs.
+ #include "abi.hpp"
+ 
++#include <atomic>
+ #include <cstdint>
+ #include <memory>
++#include <mutex>
+ #include <string>
+ #include <vector>
+ 
+@@ -23,6 +25,16 @@ public:
+   // the recompiled code for an address (bit 0 set for Thumb), in the executable or a placed CRO module, or null
+   Code lookup(uint32_t address) const;
+   uint32_t entry_count() const { return count_; }
++  // the addresses its own code runs between (0, 0: too spread to say)
++  std::pair<uint32_t, uint32_t> range() const {
++    return dense_.empty() ? std::pair<uint32_t, uint32_t>{0, 0} : std::pair<uint32_t, uint32_t>{entries_[0].address, entries_[count_ - 1].address + 1};
++  }
++  // code of the game its preparation did not find, translated and compiled while the game waits (a second, not a stop
++  // and a preparation again): CTRN_PIECE_SCRIPT does it, sh with CTRN_PIECES_DIR as its folder. Kept there for the
++  // next starts, and its address in CTRN_PIECES_LEARNED for the next preparation. False: not made
++  // also: others the game may go to next, made with it
++  bool make_piece(uint32_t address, const std::vector<uint32_t>& also);
++  uint32_t pieces() const { return pieces_; }
+   // a CRO module ldr:ro loaded at base (0: unloaded): its translated code runs there; false when there is none
+   bool place(const std::string& name, uint32_t base);
+   // more code translated apart (what the game loads that is not a CRO: Luma's plugin, the function that unpacks it),
+@@ -57,6 +69,10 @@ private:
+   uint32_t count_ = 0;
+   std::vector<Code> dense_; // entries_ by address - dense_base_, null where none (load)
+   uint32_t dense_base_ = 0;
++  std::atomic<uint32_t> pieces_{0};
++  std::mutex piece_lock_;
++  bool take_piece(const std::string& path, const uint8_t* code, uint32_t base, uint32_t size, std::string& error);
++  void take_pieces(const std::string& module, const uint8_t* code, uint32_t base, uint32_t size);
+   const ::Module* modules_ = nullptr; // the CRO modules' code, by name (3dsrecomp's recomp_modules)
+   uint32_t module_count_ = 0;
+   struct Placed {
+diff --git a/src/menu/menu.cpp b/src/menu/menu.cpp
+index 7e1eaea..820f86b 100644
+--- a/src/menu/menu.cpp
++++ b/src/menu/menu.cpp
+@@ -272,6 +272,13 @@ T=$G/learned-${D##*/}.txt
+ if [ -f $T ]; then
+   for a in $(cat $T); do grep -qx $a $D/hints.txt 2>/dev/null || echo $a >> $D/hints.txt; done
+ fi
++# and what was compiled as it was played (Module::make_piece): in the module from now on
++if [ -f $G/to-learn.txt ]; then
++  for a in $(cat $G/to-learn.txt); do
++    grep -qx $a $D/hints.txt 2>/dev/null || { echo $a >> $D/hints.txt; echo $a >> $T; rm -f $D/module.so; }
++  done
++  rm -f $G/to-learn.txt
++fi
+ if [ -n "$A" ]; then # as the PC's launcher does when the game stops there (tools/ctrn.py): learnt, then rebuilt
+   case "$A" in
+   "no recompiled code at "*)

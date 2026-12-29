@@ -38,7 +38,7 @@ BT=$W/bt/android-15; JAR=$W/plat/android-35/android.jar; PY=$W/py-arm
 [ -d "$W/ctrnative" ] || git clone -q --depth 1 -b $CTRN_TAG https://github.com/zeranemesis/ctrnative "$W/ctrnative"
 [ -d "$W/3dsrecomp" ] || git clone -q https://github.com/zeranemesis/3dsrecomp "$W/3dsrecomp"
 git -C "$W/3dsrecomp" checkout -q --force --detach $RECOMP
-git -C "$W/3dsrecomp" apply "$ROOT"/patches/3dsrecomp-*.patch
+git -C "$W/3dsrecomp" apply "$ROOT"/patches/3dsrecomp-*.patch "$ROOT"/patches/recompiler-pieces.patch # (the last changes nothing in a whole game's code)
 
 [ -d "$W/SDL-release-3.4.10" ] || tar xzf "$DL/sdl.tgz" -C "$W" SDL-release-3.4.10/include
 STAGE=$(mktemp -d "$W/stage.XXXXXX"); trap 'rm -rf "${STAGE:?}"' EXIT # what this run assembles
@@ -49,7 +49,7 @@ L=$STAGE/lib/arm64-v8a; mkdir -p "$L"; cp "$W"/base/lib/arm64-v8a/*.so "$L"
 # official APK's engine alone
 H=$STAGE/host; mkdir -p "$H/src" "$H/engine/SDL3"
 git -C "$W/ctrnative" archive HEAD | tar x -C "$H/src"
-for p in class-loader frame-rate device-script touch-controls fast-cores guard-maperr close-application wait-shaders game-menu new-3ds log-file hardware-float prepare-again keep-learned image-cap; do patch -s -d "$H/src" -p1 < "$ROOT/patches/ctrnative-$p.patch"; done
+for p in class-loader frame-rate device-script touch-controls fast-cores guard-maperr close-application wait-shaders game-menu new-3ds log-file hardware-float prepare-again keep-learned image-cap new-code; do patch -s -d "$H/src" -p1 < "$ROOT/patches/ctrnative-$p.patch"; done
 if [ $ENGINE = ponpoko ]; then
   # for any 64-bit ARM (the NDK's own calls take the newer atomics where the processor has them), and linked to the
   # official APK's SDL, which stays: its Java side is in that APK's classes

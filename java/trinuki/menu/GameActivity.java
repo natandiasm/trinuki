@@ -47,6 +47,10 @@ public final class GameActivity extends fr.portnatif.sm3dl.MainActivity {
   private static final Pattern TOO_MUCH = Pattern.compile("\\[fps\\] 60 does not hold: the game's own rate is ([0-9]+)");
   private static final Pattern FIRST = Pattern.compile("\\[host\\] first picture after");
   private static final Pattern UNDER_WAY = Pattern.compile("\\[host\\] command list (under way|over)");
+  // code its preparation did not find, compiled as the game waits; the game run out of sight to find it (CTRN_TRIAL)
+  private static final Pattern NEW_CODE = Pattern.compile("\\[host\\] new code at ");
+  private static final String CODE_MADE = "made now, the game goes on";
+  private static final Pattern TRIAL = Pattern.compile("\\[host\\] trial (\\d+) of (\\d+) s, (\\d+) pieces");
   private static final String KNOWN = "pipelines.pnpl.generic";
   private static final String[] LISTS = {"pipelines.pnpl", "pipelines.pnpl.own"}; // the official engine's, and that of engine/
   static final String AGAIN = "again.txt"; // for the menu: the game to start again at once
@@ -65,6 +69,7 @@ public final class GameActivity extends fr.portnatif.sm3dl.MainActivity {
   private File underWay;
   private int toLoad, loadedOnes; // (the reader's thread's)
   private long lastNews;
+  private int pieces; // of new code (the reader's thread's)
   private boolean only; // the shaders compiled, and back to the menu
   private Settings settings;
   private HandlerThread reader;
@@ -97,7 +102,7 @@ public final class GameActivity extends fr.portnatif.sm3dl.MainActivity {
     underWay.delete();
     boolean earlier = new File(game, LISTS[0]).length() > 0 || new File(game, LISTS[1]).length() > 100; // (less: its heading alone)
     // a new game's: those the preparation knows it draws with
-    boolean ahead = !without && (earlier || new File(game, KNOWN).length() > 0);
+    boolean ahead = only || !without && (earlier || new File(game, KNOWN).length() > 0);
     if (ahead && !only) {
       try {
         SaveFiles.write(underWay, failed + 1 + "\n");
@@ -122,8 +127,8 @@ public final class GameActivity extends fr.portnatif.sm3dl.MainActivity {
     draw();
     shaders = pill("", 0xFF6FB6E8, Gravity.TOP | Gravity.CENTER_HORIZONTAL);
     if (ahead) {
-      loading = only ? new Loading(this, name, "Compiling shaders", "Stop", this::skip)
-          : new Loading(this, name, earlier ? "Loading shaders" : "Preparing shaders, first time only", "Skip", this::skip);
+      loading = only ? new Loading(this, name, "Compiling shaders", "Skip", true, this::skip)
+          : new Loading(this, name, earlier ? "Loading shaders" : "Preparing shaders, first time only", "Skip", false, this::skip);
       if (only) getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
       addContentView(loading, new ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
       wholeScreen();
@@ -320,6 +325,8 @@ public final class GameActivity extends fr.portnatif.sm3dl.MainActivity {
       else if ((m = AHEAD.matcher(line)).find()) note = "Preparing shaders: " + m.group(1) + " of " + m.group(2);
       else if ((m = EARLIER.matcher(line)).find()) note = "Loading shaders: " + m.group(1);
       else if ((m = LEFT.matcher(line)).find()) note = "Preparing shaders: " + m.group(1) + " left";
+      else if (NEW_CODE.matcher(line).find()) note = "New code: compiling…";
+      else if (line.contains(CODE_MADE)) note = "New code: " + ++pieces + (pieces == 1 ? " piece" : " pieces") + " compiled";
       else if ((m = TOO_MUCH.matcher(line)).find()) own = m.group(1);
       else if ((m = READY.matcher(line)).find()) {
         if (Double.parseDouble(m.group(1)) >= KEPT) compiledAt = SystemClock.uptimeMillis();
@@ -366,7 +373,13 @@ public final class GameActivity extends fr.portnatif.sm3dl.MainActivity {
       Matcher m;
       if ((m = EARLIER.matcher(line)).find()) toLoad = Integer.parseInt(m.group(1));
       else if (READY.matcher(line).find()) ++loadedOnes;
-      else if (FIRST.matcher(line).find()) first = true;
+      else if (FIRST.matcher(line).find()) first = !only; // (out of sight then)
+      else if ((m = TRIAL.matcher(line)).find()) {
+        int seconds = Integer.parseInt(m.group(1)), enough = Integer.parseInt(m.group(2)), some = Integer.parseInt(m.group(3));
+        runOnUiThread(() -> {
+          if (loading != null) loading.newCode(seconds, enough, some);
+        });
+      }
     }
     if (!text.isEmpty() || toLoad == 0) lastNews = now; // before they start to load: the game's own start, long on some phones
     boolean over = first, stuck = now - lastNews > (only ? NO_NEWS_ONLY : NO_NEWS);

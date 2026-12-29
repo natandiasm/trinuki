@@ -32,6 +32,7 @@ import java.text.Normalizer;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.Date;
 import java.util.List;
 import java.util.Locale;
@@ -324,7 +325,7 @@ public final class MenuActivity extends Activity {
         ((HomePage) view.page()).choose(j.name);
         view.replace(new GamePage(view, j.name));
       } else if (t.after != null && seen == t) {
-        run(j, t.after);
+        run(j, t.after, t.after.contains(SHADERS_ONLY));
         return;
       } else {
         if (view.page() instanceof PreparationPage) view.replace(new GamePage(view, j.name));
@@ -414,18 +415,33 @@ public final class MenuActivity extends Activity {
       return;
     }
     ownLists(j);
-    if (!GameActivity.hasShaders(j.folder)) return;
     List<String> variables = Settings.of(this, j).variables();
-    variables.add("CTRN_WARM_ONLY=1");
+    variables.add(SHADERS_ONLY);
+    // then the game out of sight for a while, to compile the code its preparation did not find: with saves of its own,
+    // and the buttons that lead on from a title pressed
+    File trial = new File(j.folder, "trial"), presses = new File(trial, "presses.txt");
+    SaveFiles.erase(trial);
+    StringBuilder text = new StringBuilder();
+    for (int at = 300, i = 0; at < 60 * 300; at += 90, ++i) text.append(at).append(' ').append(at + 6).append(i % 5 == 4 ? " START\n" : " A\n");
+    try {
+      if (!trial.isDirectory() && !trial.mkdirs()) throw new IOException("no folder");
+      SaveFiles.write(presses, text.toString());
+      Collections.addAll(variables, "CTRN_TRIAL=45", "CTRN_HEADLESS=1", "CTRN_USER_DIR=" + trial, "CTRN_INPUT_SCRIPT=" + presses);
+    } catch (IOException e) {
+      if (!GameActivity.hasShaders(j.folder)) return; // the shaders alone, then
+    }
     run(j, variables, true);
   }
 
+  private static final String SHADERS_ONLY = "CTRN_WARM_ONLY=1";
+
   // after "Compile shaders"
   private void compiled(Game j) {
-    String log = String.valueOf(SaveFiles.tail(new File(Game.base(this), "host.log"), 16384));
+    String log = String.valueOf(SaveFiles.tail(new File(Game.base(this), "host.log"), 1 << 20));
+    SaveFiles.erase(new File(j.folder, "trial"));
     if (log.contains("GPU pipelines made ahead and kept")) {
       seenTo(j);
-      view.ask(new Dialog(view, "Shaders ready", j.rom.title + " is ready to play.").button("Later", Art.GREY, null).button("Play", 0xFF0B7F59, () -> startGame(j)));
+      view.ask(new Dialog(view, "Ready to play", j.rom.title + " is prepared: its code and the shaders known so far.").button("Later", Art.GREY, null).button("Play", 0xFF0B7F59, () -> startGame(j)));
     } else Toast.makeText(this, "Stopped. The shaders already compiled are kept", Toast.LENGTH_LONG).show();
   }
 

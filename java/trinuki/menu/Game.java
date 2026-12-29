@@ -90,8 +90,9 @@ final class Game {
     if (everything != null)
       for (File f : everything)
         if (!f.getName().equals("user") && !f.getName().equals("backups") && !f.getName().equals(Settings.FILE)
-            && !f.getName().startsWith("learned-")) SaveFiles.erase(f); // (the last: code the game stopped at, for its next preparation)
+            && !f.getName().startsWith("learned-") && !f.getName().equals("to-learn.txt")) SaveFiles.erase(f); // (the last two: code the game stopped at, for its next preparation)
     new File(c.getFilesDir(), "lib" + name + "_aot.so").delete(); // the engine's own copy
+    SaveFiles.erase(new File(c.getFilesDir(), "pieces/" + name));
     String id = String.format(Locale.ROOT, "%016X-", rom.id);
     File[] translations = new File(c.getFilesDir(), "jeux/games").listFiles((d, n) -> n.startsWith(id));
     if (translations != null) for (File f : translations) SaveFiles.erase(f);

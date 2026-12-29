@@ -1,0 +1,175 @@
+diff --git a/src/build.rs b/src/build.rs
+index 986f5fb..0e47050 100644
+--- a/src/build.rs
++++ b/src/build.rs
+@@ -2,6 +2,7 @@
+ //! installing the library, for the command line and for programs that run
+ //! it themselves and follow it through its events.
+ 
++use std::collections::HashSet;
+ use std::path::{Path, PathBuf};
+ use std::sync::atomic::{AtomicBool, Ordering};
+ use std::time::{Duration, Instant};
+@@ -95,7 +96,7 @@ pub fn generate(
+     let mut analyses: Vec<Analysis> = programs.iter().map(|(_, program)| discover::analyze(program)).collect();
+     let functions = apply_hints(&title, &mut programs, &mut analyses);
+     if functions > 0 {
+-        events(Event::Note(format!("{functions} of the places Zakuro interpreted start new functions")));
++        events(Event::Note(format!("{functions} functions learned as the game was played")));
+     }
+     for item in &replaced {
+         let index = programs.iter().position(|(name, _)| Some(name.as_str()) == item.module.as_deref()).unwrap_or(0);
+@@ -142,6 +143,28 @@ pub fn generate(
+     Ok(Generated { title, dir, sources })
+ }
+ 
++/// writes as C the functions at the hinted addresses and what they lead to
++/// that is not among there, the code a game being played has already.
++pub fn generate_piece(rom: &Path, dir: &Path, mods: Mods, there: &HashSet<u32>) -> Result<(), String> {
++    let title = Title::load(rom).map_err(|error| format!("could not load {}, {error}", rom.display()))?;
++    let image = match mods.code {
++        Some(code) => crate::image::Image::from_code(&title.exheader, code),
++        None => crate::image::Image::from_title(&title).map_err(|error| format!("could not read the code, {error}"))?,
++    };
++    let mut program = image.into_program(&[], &[]);
++    program.seeds = hints(title.program_id()).into_iter().map(|address| (address, Source::Hint)).collect();
++    let analysis = discover::analyze_piece(&program, there);
++    if analysis.functions.is_empty() {
++        return Err("no code there".to_owned());
++    }
++    let generated = codegen::generate(&[codegen::Unit { module: None, program: &program, analysis: &analysis }], &[]);
++    std::fs::create_dir_all(dir).map_err(|error| format!("could not create {}, {error}", dir.display()))?;
++    for (name, contents) in &generated {
++        std::fs::write(dir.join(name), contents).map_err(|error| format!("could not write {name}, {error}"))?;
++    }
++    Ok(())
++}
++
+ /// recompiles the title at rom into a library and returns where it ended
+ /// up, installed when the options name no dir.
+ pub fn build(rom: &Path, options: &Options, events: &(dyn Fn(Event) + Sync)) -> Result<PathBuf, String> {
+diff --git a/src/discover.rs b/src/discover.rs
+index 46009a0..4ea473d 100644
+--- a/src/discover.rs
++++ b/src/discover.rs
+@@ -2,7 +2,7 @@
+ //! by following calls and branches, and from words elsewhere that point into
+ //! the code, which is where vtables and callbacks live.
+ 
+-use std::collections::{BTreeMap, BTreeSet, VecDeque};
++use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
+ 
+ use crate::arm::{self, Flow, Instruction};
+ use crate::image::Segment;
+@@ -193,9 +193,22 @@ struct Discovery<'a> {
+     /// where the paths of a function that came from a guess stop, because
+     /// the code there is another function's, kept for exploring it again.
+     cuts: BTreeMap<u32, BTreeSet<u32>>,
++    /// code there already, which is called rather than taken in: what a game
++    /// being played has, when only a piece it lacks is wanted.
++    there: Option<&'a HashSet<u32>>,
+ }
+ 
+ pub fn analyze(program: &Program) -> Analysis {
++    analyze_beside(program, None)
++}
++
++/// only what the seeds of program lead to that is not there already, by
++/// address, odd for Thumb.
++pub fn analyze_piece(program: &Program, there: &HashSet<u32>) -> Analysis {
++    analyze_beside(program, Some(there))
++}
++
++fn analyze_beside(program: &Program, there: Option<&HashSet<u32>>) -> Analysis {
+     let mut discovery = Discovery {
+         text: &program.text,
+         slots: program.slots.as_ref(),
+@@ -217,6 +230,7 @@ pub fn analyze(program: &Program) -> Analysis {
+         modes: vec![0; program.text.bytes.len()],
+         joins: BTreeSet::new(),
+         cuts: BTreeMap::new(),
++        there,
+     };
+     // where relocations say the code holds data, it cannot be code
+     for &slot in program.slots.iter().flatten() {
+@@ -231,6 +245,11 @@ pub fn analyze(program: &Program) -> Analysis {
+         discovery.code_pointer(address, source);
+     }
+     discovery.run();
++    if there.is_some() {
++        discovery.split_huge();
++        discovery.label_joins();
++        return discovery.analysis;
++    }
+     // once nothing surer is left, the gaps get looked at for how functions
+     // begin, each round of them can lead to more
+     loop {
+@@ -551,13 +570,19 @@ impl Discovery<'_> {
+         } else {
+             return;
+         };
+-        if self.text.contains(address) && !self.analysis.functions.contains_key(&address) {
++        // beside code that is there, a pointer is followed once the game goes there
++        let wanted = self.there.is_none() || source == Source::Hint;
++        if wanted && self.text.contains(address) && !self.analysis.functions.contains_key(&address) {
+             self.lead(address, mode, source);
+         }
+     }
+ 
++    fn is_there(&self, target: u32, mode: Mode) -> bool {
++        self.there.is_some_and(|there| there.contains(&(target | (mode == Mode::Thumb) as u32)))
++    }
++
+     fn call(&mut self, target: u32, mode: Mode) {
+-        if self.text.contains(target) && !self.analysis.functions.contains_key(&target) {
++        if self.text.contains(target) && !self.analysis.functions.contains_key(&target) && !self.is_there(target, mode) {
+             self.lead(target, mode, Source::Call);
+         }
+     }
+@@ -646,7 +671,8 @@ impl Discovery<'_> {
+                     Flow::Branch { target, link: false } => {
+                         let far = target < entry || target.abs_diff(address) > FAR;
+                         let tail_call = target != entry
+-                            && self.entries.as_ref().is_some_and(|entries| entries.contains(&target) || far);
++                            && self.entries.as_ref().is_some_and(|entries| entries.contains(&target) || far)
++                            || target != entry && self.is_there(target, mode);
+                         if tail_call && self.text.contains(target) {
+                             if let Some(entries) = self.entries.as_mut() {
+                                 if entries.insert(target) {
+diff --git a/src/main.rs b/src/main.rs
+index 0fb7aee..d8f848c 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -44,6 +44,8 @@ struct Options {
+     code: Option<PathBuf>,
+     /// a mod's RomFS folder (Luma's luma/titles/<id>/romfs): its files in place of the title's.
+     romfs_dir: Option<PathBuf>,
++    /// only the code at the hints: the addresses, as 32-bit words, of what is there already.
++    there: Option<PathBuf>,
+ }
+ 
+ fn main() {
+@@ -71,6 +73,7 @@ fn main() {
+             "--name" => options.name = Some(value()),
+             "--zakuro" => options.zakuro = Some(value().into()),
+             "--modules" => options.modules = Some(value().into()),
++            "--there" => options.there = Some(value().into()),
+             "--code" => options.code = Some(value().into()),
+             "--romfs-dir" => options.romfs_dir = Some(value().into()),
+             other if other.starts_with("--") => {
+@@ -107,6 +110,15 @@ fn main() {
+                 romfs: options.romfs_dir.as_ref().map(|_| romfs_ref),
+                 ..Mods::default()
+             };
++            if let Some(there) = &options.there {
++                let words = std::fs::read(there).unwrap_or_else(|e| { eprintln!("{}: {e}", there.display()); exit(1) });
++                let there = words.chunks_exact(4).map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]])).collect();
++                if let Err(error) = build::generate_piece(Path::new(rom), Path::new(dir), mods, &there) {
++                    eprintln!("{error}");
++                    exit(1);
++                }
++                return;
++            }
+             if let Err(error) = build::generate(Path::new(rom), |_| PathBuf::from(dir), options.overrides.as_deref(), mods, &print_event) {
+                 eprintln!("{error}");
+                 exit(1);
