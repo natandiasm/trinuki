@@ -478,8 +478,11 @@ size_t Renderer::warm_known(const std::vector<Recipe>& older) {
     state[0] |= kWorked << 8;
     draw::Config c;
     c.general = c.plain_depth = c.worked = true;
-    const std::vector<uint32_t> key = c.general_key(state);
-    add(nth, {std::string(reinterpret_cast<const char*>(key.data()), key.size() * 4), draw::vertex_wgsl(c, {}), draw::fragment_wgsl(c), state});
+    for (const bool lit : {false, true}) {
+      c.lighting = lit;
+      const std::vector<uint32_t> key = c.general_key(state);
+      add(nth, {std::string(reinterpret_cast<const char*>(key.data()), key.size() * 4), draw::vertex_wgsl(c, {}), draw::fragment_wgsl(c), state});
+    }
   };
   while (another()) {
     const auto text = translations_.find(program);
@@ -502,7 +505,7 @@ size_t Renderer::warm_known(const std::vector<Recipe>& older) {
   const size_t most = pipelines_kept(device_memory());
   size_t taken = 0;
   for (auto& [nth, r] : known) {
-    if (queued_.size() + later_.size() >= most) break;
+    if (queued_.size() + later_.size() >= (nth > 1 ? most / 2 : most)) break; // (what may never be drawn with leaves room for what is)
     if (!compiling_.emplace(r.id, 0).second) continue;
     queued_.push_back(std::move(r)), ++taken;
   }

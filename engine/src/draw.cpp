@@ -1410,6 +1410,7 @@ Config Config::as_general() const {
   g.stencil = stencil, g.stencil_test = stencil_test, g.stencil_op = stencil_op, g.cull = cull;
   g.clip_plane = clip_plane, g.texture0_type = texture0_type, g.shadow_map = shadow_map;
   g.premultiplied = premultiplied, g.flat = flat;
+  g.lighting = lighting;
   g.general = true, g.apart = !g.worked && draw::apart(*this);
   return g;
 }
@@ -1418,7 +1419,7 @@ std::vector<uint32_t> Config::general_key(const std::vector<uint32_t>& state) co
   std::vector<uint32_t> k{static_cast<uint32_t>(program), static_cast<uint32_t>(program >> 32)};
   k.insert(k.end(), state.begin(), state.end());
   k.push_back((plain_depth ? 1u : 0u) | features() << 1 | (logic_mode == kInvertedCopy ? 1u << 8 : 0u) |
-              (logic_mode == kInvert ? 1u << 9 : 0u) | (apart ? 1u << 10 : 0u) | (worked ? 1u << 11 : 0u) | anisotropy << 16 | kGeneralVersion << 24);
+              (logic_mode == kInvert ? 1u << 9 : 0u) | (apart ? 1u << 10 : 0u) | (worked ? 1u << 11 : 0u) | (lighting ? 1u << 13 : 0u) | anisotropy << 16 | kGeneralVersion << 24);
   k.insert(k.end(), {0u, 0u, 0u, 0u, 0u, 1u}); // ends as key()'s do
   return k;
 }
@@ -1477,6 +1478,9 @@ std::string general_wgsl(const Config& c) {
   }
   text.insert(text.rfind("  var fout: FOut;"), last_steps(c));
   const std::string start = "@fragment fn fs(inp: VOut) -> FOut {\n";
+  // (without it a phone's GPU keeps half as much for each pixel, and works on twice as many at once)
+  const std::string lit = "  if ((units & 64u) != 0u) { shade(inp.quaternion, inp.view); }\n";
+  if (!c.lighting) text.erase(text.find(lit), lit.size());
   if (c.clip_plane) text.insert(text.find(start) + start.size(), "  if (inp.clip < 0.0) { discard; }\n");
   return text;
 }
