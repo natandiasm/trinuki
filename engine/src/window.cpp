@@ -302,7 +302,10 @@ struct pn_window {
   int ticks = 0;                              // pictures shown since it
   float part = -1;                            // the one shown last: between two of the game's, or its own (negative)
   // pictures between the game's give way to the game: none for a time where the GPU or this thread cannot keep up
-  wgpu::Future sent{};                        // the GPU's work up to the last picture shown
+  wgpu::Future sent{};                        // the GPU's work up to the last picture shown: there once `handed` is done
+  uint64_t handed = 0;                        // the job that gives the window its picture (gpu::Queue::after)
+  double handing = 0;                         // how long that took
+  bool sent_old = false;                      // not to be waited for any more
   int extra = 0, rests = 0, late = 0, good = 0; // times it stopped; turns missed or before that work was done, less the others; in time since
   // where showing the pictures spends its time, in seconds
   struct Spent {
@@ -432,6 +435,7 @@ struct pn_window {
     return true;
   }
   void detach() {
+    engine->gpu.queue.settle();
     if (surface) surface.Unconfigure();
     surface = nullptr;
   }
@@ -459,6 +463,7 @@ struct pn_window {
       second_configure();
       return;
     }
+    engine->gpu.queue.settle();
     if (second_surface) second_surface.Unconfigure();
     second_surface = nullptr;
     if (second_window) ANativeWindow_release(second_window);
@@ -498,6 +503,7 @@ struct pn_window {
     config.width = static_cast<uint32_t>(std::max(second_width, 1));
     config.height = static_cast<uint32_t>(std::max(second_height, 1));
     config.presentMode = second_mode;
+    engine->gpu.queue.settle();
     second_surface.Configure(&config);
   }
 #endif
@@ -511,6 +517,7 @@ struct pn_window {
     config.width = static_cast<uint32_t>(std::max(width, 1));
     config.height = static_cast<uint32_t>(std::max(height, 1));
     config.presentMode = mode; // Fifo: paced by the display; or the host paces it
+    engine->gpu.queue.settle();
     surface.Configure(&config);
   }
 };
@@ -648,6 +655,7 @@ void pn_window_close(pn_window* w) {
   Hold hold(w->engine->lock);
   if (w->audio) SDL_DestroyAudioStream(w->audio);
   w->pads = nullptr;
+  w->engine->gpu.queue.settle();
   w->surface = nullptr;
   if (w->window) SDL_DestroyWindow(w->window), SDL_Quit();
   delete w;
@@ -662,6 +670,7 @@ namespace {
 // the window's next frame, or false with nothing to draw into
 bool acquire(pn_window* w, wgpu::SurfaceTexture& frame) {
   if (!w->surface) return false; // in the background (Android): no window to draw into
+  w->engine->gpu.queue.settle(w->handed); // the one before given back
   w->surface.GetCurrentTexture(&frame);
   if (frame.status == wgpu::SurfaceGetCurrentTextureStatus::SuccessOptimal ||
       frame.status == wgpu::SurfaceGetCurrentTextureStatus::SuccessSuboptimal)
@@ -748,7 +757,8 @@ bool wait_for_gpu(pn_window* w) {
       Hold hold(w->engine->lock);
       const double now = seconds_now();
       w->spent.tell(now);
-      if (!w->sent.id || now - from > kLongest || w->engine->gpu.instance.WaitAny(w->sent, 0) == wgpu::WaitStatus::Success) {
+      if (now - from > kLongest || (w->engine->gpu.queue.done(w->handed) &&
+                                    (!w->sent.id || w->sent_old || w->engine->gpu.instance.WaitAny(w->sent, 0) == wgpu::WaitStatus::Success))) {
         if (behind) ++w->spent.behind, w->spent.gpu += now - from, w->spent.longest = std::max(w->spent.longest, now - from);
         w->waited = behind ? now - from : 0;
         return behind;
@@ -760,11 +770,16 @@ bool wait_for_gpu(pn_window* w) {
 
 // the window's picture to the display. When it was asked for, was there, and was drawn
 void hand_over(pn_window* w, double asked, double acquired, double drawn) {
-  w->surface.Present();
-  const double handing = seconds_now() - drawn; // a driver may wait for the GPU here as well
+  const double handing = std::exchange(w->handing, 0); // the one before's: a driver may wait for the GPU here as well
   w->engine->renderer->gpu_took(std::exchange(w->waited, 0) + handing);
   ++w->spent.pictures, w->spent.window += acquired - asked, w->spent.drawing += drawn - acquired, w->spent.handing += handing;
-  w->sent = w->engine->gpu.queue.OnSubmittedWorkDone(wgpu::CallbackMode::WaitAnyOnly, [](wgpu::QueueWorkDoneStatus, wgpu::StringView) {});
+  w->sent_old = false;
+  w->handed = w->engine->gpu.queue.after([w](const wgpu::Queue& queue) {
+    const double from = seconds_now();
+    w->surface.Present();
+    w->handing = seconds_now() - from;
+    w->sent = queue.OnSubmittedWorkDone(wgpu::CallbackMode::WaitAnyOnly, [](wgpu::QueueWorkDoneStatus, wgpu::StringView) {});
+  });
 }
 
 // a picture made earlier into the window
@@ -809,7 +824,7 @@ void pn_window_present(pn_window* w, const pn_screen screens[2]) {
   // the same picture again, or none yet, for what is drawn over it only: 30 times a second at most
   if (w->interp_fps > 0 && (w->picture || !screens[0].address) && w->own_time == w->picture_time && !w->shot_asked && now - w->shown_time < 0.03) return;
   bool late = false;
-  if (w->interp_fps > 0 && !rests && w->sent.id && w->extra > 0) // one of the last two was not the game's
+  if (w->interp_fps > 0 && !rests && w->handed && !w->sent_old && w->extra > 0) // one of the last two was not the game's
     late = now - w->asked_time > 1.6 / pn_window_present_hz(w) || behind;
   w->asked_time = now;
   wgpu::SurfaceTexture frame;
@@ -835,7 +850,7 @@ void pn_window_present(pn_window* w, const pn_screen screens[2]) {
     if (w->good >= 600) w->rest = 2;
     if (!rests && w->late >= 6) {
       w->resting_until = w->shown_time + w->rest, w->rest = std::min(w->rest * 2, 64.0);
-      w->late = w->good = 0, w->sent = {};
+      w->late = w->good = 0, w->sent_old = true;
       if (++w->rests <= 3)
         std::fprintf(stderr, "[picanative] no time for pictures between the game's: none for %.0f s\n", w->resting_until - w->shown_time);
     }
@@ -1007,6 +1022,7 @@ static void compose(pn_window* w, const pn_screen screens[2], const wgpu::Textur
       if (lower.status == wgpu::SurfaceGetCurrentTextureStatus::SuccessOptimal ||
           lower.status == wgpu::SurfaceGetCurrentTextureStatus::SuccessSuboptimal) {
         frame_pass(lower.texture, [&](const wgpu::RenderPassEncoder& pass) { draw(pass, 1, w->second_place()); });
+        g.queue.settle();
         w->second_surface.Present();
       } else if (lower.status == wgpu::SurfaceGetCurrentTextureStatus::Lost) {
         // its window went away: never configure it again (that loses the device)
@@ -1158,6 +1174,7 @@ int pn_window_shot(pn_window* w, const pn_screen screens[2], const char* path) {
   encoder.CopyTextureToBuffer(&from, &to, &td.size);
   const wgpu::CommandBuffer commands = encoder.Finish();
   g.queue.Submit(1, &commands);
+  g.queue.settle();
   bool mapped = false;
   gpu::wait(g, back.MapAsync(wgpu::MapMode::Read, 0, bd.size, wgpu::CallbackMode::WaitAnyOnly,
                              [&](wgpu::MapAsyncStatus status, wgpu::StringView) { mapped = status == wgpu::MapAsyncStatus::Success; }));
