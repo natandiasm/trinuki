@@ -18,7 +18,7 @@ struct Field {
 };
 
 // in the key of a general one: another number whenever its text changes, or a saved one would go on drawing with the old
-constexpr uint32_t kGeneralVersion = 1;
+constexpr uint32_t kGeneralVersion = 2;
 
 struct Config {
   // vertex stage
@@ -70,6 +70,7 @@ struct Config {
   // the vertices' layout and the fragment stage read from the draw's uniforms (DrawUniforms::general) rather than written
   // out for it: one shader for all a program's draws, slower to run, there while the draw's own compiles or where a driver cannot compile that one
   bool general = false;
+  bool apart = false; // of a general one: outputs that go together lie in different registers
 
   uint32_t features() const {
     return (clip_plane ? 1u : 0u) | texture0_type << 1 | (shadow_map ? 16u : 0u) | (premultiplied ? 32u : 0u) | (flat ? 64u : 0u);

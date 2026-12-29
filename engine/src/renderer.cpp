@@ -1221,19 +1221,32 @@ void Renderer::gpu_took(double seconds) {
   general_told_ = stats_.general;
   if (seconds >= 0.04) behind_at_ = std::chrono::steady_clock::now();
   very_late_ = seconds >= 0.06 ? very_late_ + 1 : 0;
+  in_time_ = seconds < 0.03 ? in_time_ + 1 : 0;
 }
 
 // Where that is not enough (three pictures in a row that took the GPU four of the display's turns or more), the console's
-// own resolution, a quarter of the pixels at twice it, until nothing is drawn with the general shader any more. PN_KEEP_SCALE=1: not
+// own resolution, a quarter of the pixels at twice it, until nothing is drawn with the general shader any more. Where not even
+// that is, only the first of the draws that wait for their own shaders, half as many each time, then more again as the
+// GPU has the time: some objects missing for some seconds rather than a game that stands still. PN_KEEP_SCALE=1: neither
 void Renderer::spare_gpu() {
   static const bool never = std::getenv("PN_KEEP_SCALE") != nullptr;
   if (never) return;
   const auto now = std::chrono::steady_clock::now();
   if (stats_.general != general_seen_) general_seen_ = stats_.general, general_at_ = now;
+  const uint32_t drawn = std::exchange(general_drawn_, 0);
+  general_peak_ = std::max(drawn, general_peak_ - general_peak_ / 16);
+  if (compiling_.empty()) {
+    general_most_ = UINT32_MAX;
+  } else if (very_late_ >= 3 && scale_ == 1 && general_peak_) {
+    general_most_ = std::min(general_most_, general_peak_) / 2, very_late_ = 0;
+    if (std::getenv("PN_LOG_SLOW")) std::fprintf(stderr, "[picanative] the first %u draws with the general shader for now\n", general_most_);
+  } else if (in_time_ >= 15 && general_most_ != UINT32_MAX) {
+    general_most_ += general_most_ / 4 + 1, in_time_ = 0;
+  }
   if (!spared_ && scale_ > 1 && very_late_ >= 3 && !compiling_.empty() && now - spared_at_ > std::chrono::seconds(10)) {
     const uint32_t asked = scale_;
     rescale(1);
-    spared_ = asked, spared_at_ = now;
+    spared_ = asked, spared_at_ = now, very_late_ = 0;
     if (std::getenv("PN_LOG_SLOW")) std::fprintf(stderr, "[picanative] the GPU cannot keep up with the general shader: at the console's resolution for now\n");
   } else if (spared_ && (compiling_.empty() || now - general_at_ > std::chrono::milliseconds(1500))) {
     rescale(std::exchange(spared_, 0));
@@ -1935,6 +1948,7 @@ void Renderer::record(const pica::State& state, bool indexed, const std::vector<
 
   d.depth_used = config.depth_test != 0 || config.depth_write || config.stencil;
   d.shadow_map = shadow_map;
+  const uint64_t with_general = stats_.general;
   if (kept && kept->pipeline && kept->tick + kKeptTicks > tick_ && kept->aligned == config.aligned) {
     d.pipeline = kept->pipeline;
   } else if (kept && kept->stand_in && kept->made == pipelines_made_ && kept->tick + kKeptTicks > tick_ && kept->aligned == config.aligned) {
@@ -1953,7 +1967,7 @@ void Renderer::record(const pica::State& state, bool indexed, const std::vector<
         kept->stand_in = d.pipeline, kept->made = pipelines_made_, kept->asked = &under_way->second;
     }
   }
-  if (!d.pipeline) {
+  if (!d.pipeline || (with_general != stats_.general && general_drawn_++ >= general_most_)) { // (spare_gpu)
     ++stats_.skipped;
     return;
   }

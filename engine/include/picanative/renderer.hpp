@@ -157,7 +157,8 @@ private:
   void spare_gpu();
   void rescale(uint32_t scale);
   std::chrono::steady_clock::time_point general_at_{}, spared_at_{}; // drawn with last, the scale last changed for it
-  int very_late_ = 0;    // pictures in a row
+  int very_late_ = 0, in_time_ = 0; // pictures in a row
+  uint32_t general_drawn_ = 0, general_peak_ = 0, general_most_ = UINT32_MAX; // draws up to the next picture
   uint32_t spared_ = 0;  // the scale to go back to, or 0
   struct Surface;
   struct Texture;
