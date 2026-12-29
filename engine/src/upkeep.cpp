@@ -443,10 +443,11 @@ size_t Renderer::warm_pipelines(const std::string& path) {
   });
   std::erase_if(older, [&](Recipe& r) { return !recent(r) || !read_recipe(r); });
   const size_t most = all ? SIZE_MAX : pipelines_kept(device_memory());
+  const bool while_playing = std::getenv("PN_WARM_LATER") != nullptr; // the app's: the player did not wait for them
   for (const Order& o : order) {
     Recipe& r = found[o.at];
     if (queued_.size() + later_.size() >= most) break;
-    if (o.group > 1) {
+    if (o.group > 1 || while_playing) {
       later_.push_back(std::move(r));
       continue;
     }

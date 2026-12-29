@@ -277,7 +277,7 @@ public final class MenuActivity extends Activity {
         return;
       } else {
         if (view.page() instanceof PreparationPage) view.replace(new GamePage(view, j.name));
-        if (seen == t) { // before the player's eyes: its shaders at once, rather than at the first start
+        if (seen == t) { // before the player's eyes: the last step, its shaders. Otherwise the first start asks
           seen = null;
           compileShaders(j);
         }
@@ -300,6 +300,7 @@ public final class MenuActivity extends Activity {
       return;
     }
     askForNotifications();
+    if (learn == null) new File(j.folder, SEEN_TO).delete(); // compiled after it, or asked at the first start
     Work.prepare(this, j, learn, after);
     view.open(new PreparationPage(view));
     moved();
@@ -312,21 +313,38 @@ public final class MenuActivity extends Activity {
       return;
     }
     notes().edit().remove("learned").apply();
-    File begun = new File(new File(Game.base(this), j.name), "begun.txt");
-    if (begun.isFile()) {
+    ownLists(j);
+    if (new File(j.folder, SEEN_TO).isFile() || !GameActivity.hasShaders(j.folder)) {
       play(j);
       return;
     }
-    GameActivity.forgetShaders(new File(Game.base(this), j.name)); // an older version's, its shaders not kept: minutes to compile
-    view.ask(new Dialog(view, "First time playing", "The game gets its shaders ready before the first picture, so this start takes longer. "
-        + "The faster ones are made while you play, and all are kept for the next time.").button("Play", 0xFF0B7F59, () -> {
-      try {
-        SaveFiles.write(begun, "1\n");
-      } catch (IOException e) {
-        // told again the next time, nothing worse
-      }
+    view.ask(new Dialog(view, "Compile the shaders first?", "It takes a few minutes, once, and the game then slows down less while you play. "
+        + "The effects of places not visited yet are still made as you get there, and kept for the next time.").button("Play now", Art.GREY, () -> {
+      seenTo(j);
       play(j);
-    }));
+    }).button("Compile first", 0xFF0B7F59, () -> compileShaders(j)));
+  }
+
+  private static final String SEEN_TO = "shaders.txt"; // in the game's folder: its shaders compiled, or the player would rather not
+
+  private static void seenTo(Game j) {
+    try {
+      SaveFiles.write(new File(j.folder, SEEN_TO), "1\n");
+    } catch (IOException e) {
+      // asked again the next time, nothing worse
+    }
+  }
+
+  // the lists of an older version, its shaders not kept: minutes to compile
+  private static void ownLists(Game j) {
+    File begun = new File(j.folder, "begun.txt");
+    if (begun.isFile()) return;
+    GameActivity.forgetShaders(j.folder);
+    try {
+      SaveFiles.write(begun, "1\n");
+    } catch (IOException e) {
+      // forgotten again the next time
+    }
   }
 
   // A game for the New 3DS alone may fill 178 MB of the console's memory, twice what the others have, besides its code and
@@ -339,15 +357,7 @@ public final class MenuActivity extends Activity {
       Dialog.notice(view, "Wait for the preparation", "Another game is being prepared and uses almost all the memory.");
       return;
     }
-    File begun = new File(j.folder, "begun.txt");
-    if (!begun.isFile()) {
-      GameActivity.forgetShaders(j.folder);
-      try {
-        SaveFiles.write(begun, "1\n");
-      } catch (IOException e) {
-        // the first start says it takes long, and does not
-      }
-    }
+    ownLists(j);
     if (!GameActivity.hasShaders(j.folder)) return;
     List<String> variables = Settings.of(this, j).variables();
     variables.add("CTRN_WARM_ONLY=1");
@@ -357,8 +367,10 @@ public final class MenuActivity extends Activity {
   // after "Compile shaders"
   private void compiled(Game j) {
     String log = String.valueOf(SaveFiles.tail(new File(Game.base(this), "host.log"), 16384));
-    if (log.contains("GPU pipelines made ahead and kept")) Toast.makeText(this, "Shaders ready", Toast.LENGTH_LONG).show();
-    else Toast.makeText(this, "Stopped. The shaders already compiled are kept", Toast.LENGTH_LONG).show();
+    if (log.contains("GPU pipelines made ahead and kept")) {
+      seenTo(j);
+      view.ask(new Dialog(view, "Shaders ready", j.rom.title + " is ready to play.").button("Later", Art.GREY, null).button("Play", 0xFF0B7F59, () -> startGame(j)));
+    } else Toast.makeText(this, "Stopped. The shaders already compiled are kept", Toast.LENGTH_LONG).show();
   }
 
   private void play(Game j) {
@@ -371,11 +383,23 @@ public final class MenuActivity extends Activity {
         .button("Cancel", Art.GREY, null).button("Play anyway", 0xFF0B7F59, go));
   }
 
+  private int ending; // times waited for that
+  private Runnable waiting;
   private static final String SHADERS = "shaders"; // in the marker: the engine compiles them, no game runs
 
   private void run(Game j, List<String> variables) { run(j, variables, false); }
 
   private void run(Game j, List<String> variables, boolean shaders) {
+    // The last game's process still on its way out would take this one, and end with it half started
+    if (waiting != null) handler.removeCallbacks(waiting); // (the button pressed again)
+    waiting = null;
+    if (gameProcess(this) && ending < 40) {
+      ++ending;
+      waiting = () -> run(j, variables, shaders);
+      handler.postDelayed(waiting, 200);
+      return;
+    }
+    ending = 0;
     File base = Game.base(this);
     try {
       if (!j.saves().isDirectory() && !j.saves().mkdirs()) throw new IOException("the saves folder was not created");
@@ -401,9 +425,13 @@ public final class MenuActivity extends Activity {
   static String runningNow(Activity a) {
     String note = SaveFiles.text(new File(a.getFilesDir(), RUNNING));
     if (note == null) return null;
+    return gameProcess(a) ? note.split("\n")[0] : null;
+  }
+
+  private static boolean gameProcess(Activity a) {
     List<ActivityManager.RunningAppProcessInfo> live = a.getSystemService(ActivityManager.class).getRunningAppProcesses();
-    if (live != null) for (ActivityManager.RunningAppProcessInfo p : live) if (p.processName.endsWith(":game")) return note.split("\n")[0];
-    return null;
+    if (live != null) for (ActivityManager.RunningAppProcessInfo p : live) if (p.processName.endsWith(":game")) return true;
+    return false;
   }
 
   static void ended(Activity a) { // the player left the game: no other word needed

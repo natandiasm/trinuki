@@ -51,6 +51,7 @@ public final class GameActivity extends fr.portnatif.sm3dl.MainActivity {
   private static final String[] LISTS = {"pipelines.pnpl", "pipelines.pnpl.own"}; // the official engine's, and that of engine/
   static final String AGAIN = "again.txt"; // for the menu: the game to start again at once
   private static final int CALM = 15000, ADVICE = 20000; // ms without a shader compiling before 60 FPS is judged; the advice on the screen
+  private static final int TRIES = 2;
   private static final int NO_NEWS = 120000; // ms without a word from the engine once the shaders load: given up. One alone took 20 s on a Snapdragon 695
   private static final int NO_NEWS_ONLY = 300000; // ms with no shader ready, when nobody waits to play: a slow phone takes its time
   private static final int LOOK = 250, LINGER = 1500, STUCK = 15000, KEPT = 30, SAID = 6000; // ms; one ready sooner than KEPT was not compiled, only read
@@ -84,29 +85,31 @@ public final class GameActivity extends fr.portnatif.sm3dl.MainActivity {
     // the last run's output, set aside here rather than by the engine: what is read below is this run's
     new File(base, "host.log").renameTo(new File(base, "host.log.1"));
     // The engine makes pipelines of the earlier runs before its first picture: seconds from the cache, but minutes
-    // when it has to compile them. A start that did not get to its end is not tried twice: the next one goes without the
-    // list, each pipeline then made as the game meets it
+    // when it has to compile them. loading.txt counts the starts that did not get to its end: one may only have been
+    // closed, after two (or one given up on) the next goes without the loading, the pipelines then made while it plays.
+    // The list itself stays: losing it is every shader met anew
     String name = String.valueOf(getIntent().getStringExtra("game"));
     File game = new File(base, name);
     underWay = new File(game, "loading.txt");
     only = getIntent().getBooleanExtra("shaders", false); // stopped as one likes: the lists stay
-    boolean without = !only && underWay.isFile();
-    if (without) forgetShaders(game);
+    int failed = only ? 0 : failedStarts();
+    boolean without = failed >= TRIES;
     underWay.delete();
     boolean earlier = new File(game, LISTS[0]).length() > 0 || new File(game, LISTS[1]).length() > 100; // (less: its heading alone)
     // a new game's: those the preparation knows it draws with
-    boolean ahead = earlier || !without && new File(game, KNOWN).length() > 0;
+    boolean ahead = !without && (earlier || new File(game, KNOWN).length() > 0);
     if (ahead && !only) {
       try {
-        SaveFiles.write(underWay, "1\n");
+        SaveFiles.write(underWay, failed + 1 + "\n");
       } catch (IOException e) {
-        forgetShaders(game); // no way to know it failed: without it, then
-        ahead = false;
+        ahead = false; // no way to know it failed: without it, then
       }
     }
     if (!ahead)
       try {
         Os.setenv("PN_NO_KNOWN", "1", true); // the engine's: none of them before the first picture
+        Os.setenv("PN_WARM_LATER", "1", true);
+        new File(game, LISTS[0]).delete(); // the official engine's, which knows no such thing
       } catch (ErrnoException e) {
         // they are made, with nothing said meanwhile
       }
@@ -144,7 +147,7 @@ public final class GameActivity extends fr.portnatif.sm3dl.MainActivity {
     return new File(game, LISTS[0]).length() > 0 || new File(game, LISTS[1]).length() > 100 || new File(game, KNOWN).length() > 0;
   }
 
-  /** The next start makes no shader ahead. Those compiled are kept. */
+  /** For an older version's list, of shaders not kept. */
   static void forgetShaders(File game) {
     for (String list : LISTS) new File(game, list).delete();
   }
@@ -154,6 +157,15 @@ public final class GameActivity extends fr.portnatif.sm3dl.MainActivity {
     if (loading == null) return;
     ((ViewGroup) loading.getParent()).removeView(loading);
     loading = null;
+  }
+
+  private int failedStarts() {
+    String said = SaveFiles.text(underWay);
+    try {
+      return said == null ? 0 : Integer.parseInt(said.trim());
+    } catch (NumberFormatException e) {
+      return 1;
+    }
   }
 
   // The engine takes a shader that was compiling when its process ended for one that crashed the driver, and after a second
@@ -173,7 +185,7 @@ public final class GameActivity extends fr.portnatif.sm3dl.MainActivity {
     skipLoading();
   }
 
-  /** The engine cannot be told to stop loading: started again, without the list (underWay is still there). */
+  /** The engine cannot be told to stop loading: started again, without the loading. */
   private void skipLoading() {
     if (loading == null) return;
     if (only) { // each is kept as soon as it is ready
@@ -182,6 +194,7 @@ public final class GameActivity extends fr.portnatif.sm3dl.MainActivity {
       return;
     }
     try {
+      SaveFiles.write(underWay, TRIES + "\n");
       SaveFiles.write(new File(getExternalFilesDir(null), AGAIN), getIntent().getStringExtra("game") + "\n");
     } catch (IOException e) {
       return;
@@ -519,7 +532,7 @@ public final class GameActivity extends fr.portnatif.sm3dl.MainActivity {
     // an engine that does not stop would keep this process, unfit for another game: a little time, then the end
     Thread ender = new Thread(() -> {
       try {
-        Thread.sleep(3000);
+        Thread.sleep(only ? 200 : 3000);
       } catch (InterruptedException e) {
         // now, then
       }

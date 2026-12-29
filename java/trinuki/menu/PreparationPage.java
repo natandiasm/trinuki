@@ -100,10 +100,11 @@ final class PreparationPage extends Page {
     d.text(c, copying ? "Adding the game" : ta.after != null ? "Learning new code" : "Preparing the game", e, b.top + 62, 36, Art.INK, true, Art.LEFT, l);
     float y = b.top + 112;
     if (!copying) {
-      String[] steps = {"Unpack the tools", "Translate the 3DS code", "Compile for this device", "Link the module", "Finish"};
-      for (int i = 0; i < steps.length; ++i, y += 47) {
+      String[] steps = {"Unpack the tools", "Translate the 3DS code", "Compile for this device", "Link the module", "Finish", "Compile the shaders"};
+      for (int i = 0; i < steps.length; ++i, y += 41) {
         int phase = ta.phase.ordinal() - 1;
-        boolean finished = i < phase || ta.ended, now = i == phase && !ta.ended;
+        boolean finished = i < phase || ta.ended && i < steps.length - 1, // (the last one has its own screen)
+            now = i == phase && !ta.ended;
         RectF o = new RectF(e, y - 17, e + 34, y + 17);
         d.box(c, o, 17, finished ? Art.GREEN : now ? Art.ORANGE : 0xFFC2BFBA);
         if (finished) d.drawGlyph(c, Art.Glyph.CHECK, o.centerX(), o.centerY(), 26, 0xFFFFFFFF);
