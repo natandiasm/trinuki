@@ -218,6 +218,15 @@ public final class GameActivity extends fr.portnatif.sm3dl.MainActivity {
     if (paused != null) paused.bringToFront();
   }
 
+  /** A script and its $1, $2, $3, run for the engine (patches/ctrnative-new-code.patch): its exit code, -1 when it took too long. */
+  private static int run(String[] words, String log, int seconds) throws IOException, InterruptedException {
+    java.lang.Process p = new ProcessBuilder("/system/bin/sh", "-c", words[0], "sh", words[1], words[2], words[3])
+        .redirectErrorStream(true).redirectInput(new File("/dev/null")).redirectOutput(new File(log)).start();
+    if (p.waitFor(seconds, java.util.concurrent.TimeUnit.SECONDS)) return p.exitValue();
+    p.destroyForcibly();
+    return -1;
+  }
+
   /** The settings as menu.txt has them, for the engine to take during the game (patches/ctrnative-game-menu.patch). */
   private static native void change(String variables);
 

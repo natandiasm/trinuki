@@ -1,8 +1,8 @@
 diff --git a/src/host/android.cpp b/src/host/android.cpp
-index d036187..8d71888 100644
+index d036187..feb1810 100644
 --- a/src/host/android.cpp
 +++ b/src/host/android.cpp
-@@ -6,6 +6,7 @@
+@@ -6,11 +6,13 @@
  #include <android/log.h>
  #include <cerrno>
  #include <cstring>
@@ -10,7 +10,44 @@ index d036187..8d71888 100644
  #include <fcntl.h>
  #include <unistd.h>
  #include <SDL3/SDL.h>
-@@ -328,6 +329,28 @@ extern "C" __attribute__((visibility("default"))) int SDL_main(int, char**) {
+ #include <android/native_window_jni.h>
+ #include <jni.h>
++#include <thread>
+ #include <sys/stat.h>
+ 
+ #include "picanative/api.h"
+@@ -202,6 +204,30 @@ static void look_for_update() {
+ }
+ #endif
+ 
++// a script through the app's Java side (GameActivity.run), as the preparation runs its own: a program started from native
++// code crashes at once where ARM is translated (an x86 machine). From a thread of its own, since a game's thread is a
++// fiber, whose stack Java does not know
++int ctrn_android_shell(const std::string& script, const std::string& dir, const std::string& to, const std::string& loaded,
++                       const std::string& log, int seconds) {
++  int code = 126;
++  std::thread([&] {
++    JNIEnv* env = static_cast<JNIEnv*>(SDL_GetAndroidJNIEnv()); // attached until the thread ends
++    jobject activity = static_cast<jobject>(SDL_GetAndroidActivity());
++    if (!env || !activity) return;
++    const jmethodID run = env->GetStaticMethodID(env->GetObjectClass(activity), "run", "([Ljava/lang/String;Ljava/lang/String;I)I");
++    if (run) {
++      const std::string* words[] = {&script, &dir, &to, &loaded};
++      jobjectArray arguments = env->NewObjectArray(4, env->FindClass("java/lang/String"), nullptr);
++      for (int i = 0; i < 4; ++i) env->SetObjectArrayElement(arguments, i, env->NewStringUTF(words[i]->c_str()));
++      const jint got = env->CallStaticIntMethod(env->GetObjectClass(activity), run, arguments, env->NewStringUTF(log.c_str()), jint(seconds));
++      if (!env->ExceptionCheck()) code = got;
++    }
++    if (env->ExceptionCheck()) env->ExceptionDescribe(), env->ExceptionClear();
++    env->DeleteLocalRef(activity);
++  }).join();
++  return code;
++}
++
+ // the game was chosen in the menu: when it stops (host_main ends the process just after), the menu again
+ static bool g_from_menu = false;
+ static std::string g_base, g_name;
+@@ -328,6 +354,28 @@ extern "C" __attribute__((visibility("default"))) int SDL_main(int, char**) {
        fs::copy_file(from, to, fs::copy_options::overwrite_existing, error);
      if (!error) setenv("CTRN_MODULE_FILE", to.c_str(), 1);
      std::printf("[android] module %s%s\n", from.c_str(), error ? (": not copied, " + error.message()).c_str() : ", copied in");
@@ -177,7 +214,7 @@ index 21ac0b5..5f201d8 100644
      static const uint64_t test_crash = std::getenv("CTRN_TEST_CRASH") ? std::strtoull(std::getenv("CTRN_TEST_CRASH"), nullptr, 10) : 0;
      if (test_crash && frames == test_crash) *static_cast<volatile int*>(nullptr) = 0;
 diff --git a/src/host/module.cpp b/src/host/module.cpp
-index 0d62b8a..713ddf1 100644
+index 0d62b8a..c0af08a 100644
 --- a/src/host/module.cpp
 +++ b/src/host/module.cpp
 @@ -2,6 +2,8 @@
@@ -189,7 +226,7 @@ index 0d62b8a..713ddf1 100644
  #include <chrono>
  #include <cstring>
  #include <vector>
-@@ -13,7 +15,14 @@
+@@ -13,7 +15,19 @@
  #define NOMINMAX
  #include <windows.h>
  #else
@@ -197,14 +234,19 @@ index 0d62b8a..713ddf1 100644
 +#include <csignal>
  #include <dlfcn.h>
 +#include <fcntl.h>
-+#include <spawn.h>
 +#include <sys/wait.h>
 +#include <unistd.h>
 +extern char** environ;
++#endif
++
++#if defined(__ANDROID__)
++// android.cpp: a script run by Android's own side of the app; its exit code, -1 when it did not end in time
++int ctrn_android_shell(const std::string& script, const std::string& dir, const std::string& to, const std::string& loaded,
++                       const std::string& log, int seconds);
  #endif
  
  namespace host {
-@@ -75,7 +84,12 @@ bool Module::load(const std::string& path, const uint8_t* code, uint32_t base, u
+@@ -75,7 +89,12 @@ bool Module::load(const std::string& path, const uint8_t* code, uint32_t base, u
    // every entry by its address, one slot per byte (Thumb entries are odd): an indirect jump of the game found in one
    // read (the binary search was 6 % of the Thor's time); built once, read by all the game's threads. Not past a
    // spread of 16 MiB (128 MiB of slots: lookup searches then)
@@ -218,14 +260,14 @@ index 0d62b8a..713ddf1 100644
    if (span < (16u << 20)) {
      dense_base_ = first;
      dense_.assign(span + 1, nullptr);
-@@ -89,7 +103,193 @@ bool Module::load(const std::string& path, const uint8_t* code, uint32_t base, u
+@@ -89,9 +108,193 @@ bool Module::load(const std::string& path, const uint8_t* code, uint32_t base, u
    }
    std::printf("[host] entries %08x-%08x: %s\n", first, first + span,
                dense_.empty() ? "searched (too spread)" : "found in one read");
 +  if (pieces) take_pieces(file && *file ? file : path, code, base, size);
-+  return true;
-+}
-+
+   return true;
+ }
+ 
 +bool Module::take_piece(const std::string& path, const uint8_t* code, uint32_t base, uint32_t size, std::string& error,
 +                        const ::Module* module) {
 +#if defined(_WIN32)
@@ -288,28 +330,25 @@ index 0d62b8a..713ddf1 100644
 +  if (!script) return error = "no script", false;
 +  const auto began = std::chrono::steady_clock::now();
 +  const std::string log = dir + "/log.txt";
-+  posix_spawn_file_actions_t actions;
-+  posix_spawn_file_actions_init(&actions);
-+  posix_spawn_file_actions_addopen(&actions, 0, "/dev/null", O_RDONLY, 0);
-+  posix_spawn_file_actions_addopen(&actions, 1, log.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0660);
-+  posix_spawn_file_actions_adddup2(&actions, 1, 2);
-+  posix_spawnattr_t attributes;
-+  posix_spawnattr_init(&attributes);
-+  posix_spawnattr_setflags(&attributes, POSIX_SPAWN_SETPGROUP);
-+  posix_spawnattr_setpgroup(&attributes, 0);
-+  const char* argv[] = {"sh", "-c", script, "sh", dir.c_str(), to.c_str(), loaded.c_str(), nullptr};
-+  pid_t process = -1;
++  const int limit = std::getenv("CTRN_TRIAL") ? 300 : 30; // s
 +#if defined(__ANDROID__)
-+  const char* shell = "/system/bin/sh";
++  const int code = ctrn_android_shell(script, dir, to, loaded, log, limit);
++  const bool done = code != -1;
++  if (code == 0) return true;
 +#else
-+  const char* shell = "/bin/sh";
-+#endif
-+  const int failed = posix_spawn(&process, shell, &actions, &attributes, const_cast<char**>(argv), environ);
-+  posix_spawn_file_actions_destroy(&actions);
-+  posix_spawnattr_destroy(&attributes);
++  const char* argv[] = {"sh", "-c", script, "sh", dir.c_str(), to.c_str(), loaded.c_str(), nullptr};
++  const pid_t process = fork();
++  if (process == 0) { // only what may be called with the other threads gone
++    setpgid(0, 0); // a group of its own, ended whole
++    if (const int none = open("/dev/null", O_RDONLY); none >= 0) dup2(none, 0);
++    if (const int out = open(log.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0660); out >= 0) dup2(out, 1), dup2(out, 2);
++    execve("/bin/sh", const_cast<char**>(argv), environ);
++    _exit(127);
++  }
++  const bool failed = process < 0;
 +  int status = 1;
 +  bool done = false;
-+  while (!failed && !done && std::chrono::steady_clock::now() - began < std::chrono::seconds(std::getenv("CTRN_TRIAL") ? 300 : 30)) {
++  while (!failed && !done && std::chrono::steady_clock::now() - began < std::chrono::seconds(limit)) {
 +    const pid_t got = waitpid(process, &status, WNOHANG);
 +    if (got == process) done = true;
 +    else if (got < 0 && errno != EINTR) break;
@@ -317,6 +356,7 @@ index 0d62b8a..713ddf1 100644
 +  }
 +  if (!failed && !done) kill(-process, SIGKILL), waitpid(process, &status, 0);
 +  if (done && WIFEXITED(status) && WEXITSTATUS(status) == 0) return true;
++#endif
 +  std::ifstream in(log);
 +  std::string line;
 +  for (int i = 0; i < 8 && std::getline(in, line); ++i) std::printf("[host]   %s\n", line.c_str());
@@ -407,12 +447,14 @@ index 0d62b8a..713ddf1 100644
 +    return false;
 +  }
 +  if (const char* learned = std::getenv("CTRN_PIECES_LEARNED")) std::ofstream(learned, std::ios::app) << name << "\n";
-   return true;
++  return true;
 +#endif
- }
- 
++}
++
  Module::~Module() {
-@@ -123,7 +323,13 @@ Code Module::lookup(uint32_t address) const {
+ #if defined(_WIN32)
+   if (library_) FreeLibrary(static_cast<HMODULE>(library_));
+@@ -123,7 +326,13 @@ Code Module::lookup(uint32_t address) const {
      if (owner == NO_ORIGIN || !origins_->stale[owner]) return at->code;
    }
    for (const Placed& p : placed_) // a module's entries are offsets from where it was loaded
