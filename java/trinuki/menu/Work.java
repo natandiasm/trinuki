@@ -18,6 +18,9 @@ import java.io.FileWriter;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
+import java.io.RandomAccessFile;
+import java.nio.ByteBuffer;
+import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
@@ -157,43 +160,41 @@ final class Work {
     return t;
   }
 
+  volatile boolean keys;                    // an import stopped by an encrypted file: the player's keys may open it
+
   private void copyRom(Context c, ParcelFileDescriptor from) throws IOException {
-    File base = Game.base(c), folder = new File(base, "importing"), part = new File(folder, "rom.part");
-    try (InputStream in = new ParcelFileDescriptor.AutoCloseInputStream(from)) {
+    File base = Game.base(c), folder = new File(base, "importing"), part = new File(folder, "rom.part"), whole = new File(folder, "source.part");
+    try (FileInputStream in = new ParcelFileDescriptor.AutoCloseInputStream(from)) {
       if (base == null) throw new IOException("This device's storage is not available.");
       SaveFiles.erase(folder);
       if (!folder.mkdirs()) throw new IOException("Could not create a folder for the game.");
-      total = Math.max(0, from.getStatSize());
-      FileInputStream file = (FileInputStream) in;
-      boolean verified = false;
-      try { // looked at before the copy, when the source can be read at any place (a cloud's may not)
-        Rom.read(file.getChannel());
-        file.getChannel().position(0);
-        verified = true;
-      } catch (Rom.Refused e) {
-        throw e;
-      } catch (IOException e) {
-        // a pipe: looked at once copied
+      FileInputStream file = in;
+      if (!anywhere(in.getChannel())) { // a cloud's, read only once and in order: copied here first
+        copyOnce(in, from.getStatSize(), whole, base);
+        if (cancelled) return;
+        file = new FileInputStream(whole);
       }
-      long spare = 300L << 20; // the preparation's own needs
-      if (total + spare > base.getUsableSpace())
-        throw new IOException("Not enough space: it needs " + SaveFiles.sizeText(total + spare) + " and there are " + SaveFiles.sizeText(base.getUsableSpace()) + " free.");
-      try (FileOutputStream out = new FileOutputStream(part)) {
-        byte[] b = new byte[1 << 20];
-        long look = 64 << 20;
-        for (int n; (n = in.read(b)) > 0;) {
-          if (cancelled) return;
-          if (finished == 0 && !verified && (n < 0x104 || b[0x100] != 'N' || b[0x101] != 'C'))
-            throw new Rom.Refused("This file is not a 3DS ROM (.3ds or .cci).");
-          out.write(b, 0, n);
-          finished += n;
-          if (finished > look) { // the size may have been unknown
-            look = finished + (64 << 20);
-            if (base.getUsableSpace() < 100 << 20) throw new IOException("This device ran out of space during the copy.");
+      try {
+        Import rom = Import.open(new Source.OfFile(file.getChannel()), title, Keys.load(keysFolder(c)));
+        if (cancelled) return;
+        if (file != in && rom.asIs()) {
+          if (!whole.renameTo(part)) throw new IOException("Could not store the ROM.");
+        } else {
+          spaceFor(rom.size(), base);
+          finished = 0;
+          total = rom.size();
+          phaseSince = SystemClock.elapsedRealtime();
+          try (RandomAccessFile out = new RandomAccessFile(part, "rw")) {
+            rom.write(out, done -> {
+              if (cancelled) throw new IOException("cancelled");
+              finished = done;
+              tell(false);
+            });
+            out.getFD().sync();
           }
-          tell(false);
         }
-        out.getFD().sync();
+      } finally {
+        if (file != in) file.close();
       }
       Rom rom;
       try (FileInputStream copyOf = new FileInputStream(part)) {
@@ -207,8 +208,49 @@ final class Work {
       if (!part.renameTo(new File(destination, "rom.3ds"))) throw new IOException("Could not store the ROM.");
       Game.forgetPreparation(destination);
       game = name;
+    } catch (Refused.Keys e) {
+      keys = true;
+      throw e;
+    } catch (OutOfMemoryError e) {
+      throw new IOException("This device ran out of memory. Close other apps and try again.");
     } finally {
       if (base != null) SaveFiles.erase(folder);
+    }
+  }
+
+  static File keysFolder(Context c) { return new File(c.getFilesDir(), "keys"); } // the app's own: no other app sees it
+
+  // a file on this device can be read at any place; a pipe says no
+  private static boolean anywhere(FileChannel f) {
+    try {
+      return f.size() > 0 && f.read(ByteBuffer.allocate(1), f.size() - 1) == 1 && f.read(ByteBuffer.allocate(1), 0) == 1;
+    } catch (IOException e) {
+      return false;
+    }
+  }
+
+  private static void spaceFor(long size, File base) throws IOException {
+    long needed = size + (300L << 20); // the preparation's own needs
+    if (needed > base.getUsableSpace())
+      throw new IOException("Not enough space: it needs " + SaveFiles.sizeText(needed) + " and there are " + SaveFiles.sizeText(base.getUsableSpace()) + " free.");
+  }
+
+  private void copyOnce(InputStream in, long size, File to, File base) throws IOException {
+    total = Math.max(0, size); // may be unknown
+    spaceFor(total, base);
+    try (FileOutputStream out = new FileOutputStream(to)) {
+      byte[] b = new byte[1 << 20];
+      long look = 64 << 20;
+      for (int n; (n = in.read(b)) > 0;) {
+        if (cancelled) return;
+        out.write(b, 0, n);
+        finished += n;
+        if (finished > look) {
+          look = finished + (64 << 20);
+          if (base.getUsableSpace() < 100 << 20) throw new IOException("This device ran out of space during the copy.");
+        }
+        tell(false);
+      }
     }
   }
 

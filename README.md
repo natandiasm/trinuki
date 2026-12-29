@@ -55,9 +55,16 @@ process to the phone, with a menu, touch controls and controller support.
 | Processor | 64-bit ARM. Older ones (Cortex-A53, A72, A73) should work, but are [not tested on a phone](#older-processors) |
 | Graphics | Vulkan 1.1 |
 | Storage | about 1 GB, plus the game |
-| Game | a **decrypted** `.3ds` or `.cci`, dumped from a cartridge you own |
+| Game | dumped from your own console: `.3ds`, `.cci`, `.cia`, `.cxi`, `.app` or `.3dsx` ([more](#game-files)) |
 
 More memory makes converting a game faster. A phone short of it compiles one file at a time.
+
+### Game files
+
+Add cartridge dumps, installable games and homebrew just as they are, also when compressed by Azahar or inside a `.zip`;
+`.7z` and `.rar` have to be extracted first. Trinuki comes with no keys: if your game is encrypted, the app asks for the
+keys file of your own console (`aes_keys.txt`, and `seeddb.bin` for some games) and keeps it on your phone only. Updates,
+DLC and DS or DSi games are not supported.
 
 ## Installing
 

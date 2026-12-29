@@ -166,7 +166,7 @@ final class HomePage extends Page {
     Item it = item();
     String name = j != null ? j.rom.title : it.name, under;
     Work ta = Work.current();
-    if (j == null) under = it.name.equals("Add game") ? "Your decrypted .3ds or .cci ROM" : "";
+    if (j == null) under = it.name.equals("Add game") ? "A .3ds, .cia, .3dsx and others" : "";
     else if (ta != null && !ta.ended && j.name.equals(ta.game)) under = Texts.status(ta);
     else under = (j.ready() ? "Ready to play" : "Needs preparing") + (j.rom.publisher.isEmpty() ? "" : "  ·  " + j.rom.publisher);
     float wide = Math.min(620, x1 - x0 - 760);
