@@ -11,7 +11,7 @@ RECOMP=f12caa7361279225a78737e27f88e6dc3e505d1e            # zeranemesis/3dsreco
 ENGINE=${ENGINE:-ponpoko}; case $ENGINE in ponpoko|official) ;; *) echo "ENGINE is ponpoko or official, not $ENGINE" >&2; exit 1 ;; esac
 mkdir -p "$DL" "$OUT"
 get() { # name url sha256
-  [ -f "$DL/$1" ] || { echo "== $1"; curl -fsSL --retry 3 -o "$DL/$1.part" "$2"; mv "$DL/$1.part" "$DL/$1"; }
+  [ -f "$DL/$1" ] || { echo "== $1"; curl -fsSL --retry 8 -o "$DL/$1.part" "$2"; mv "$DL/$1.part" "$DL/$1"; }
   echo "$3  $DL/$1" | sha256sum -c --quiet
 }
 G=https://dl.google.com/android/repository C=https://repo1.maven.org/maven2/com/chaquo/python/target/3.14.8-0/target-3.14.8-0
@@ -98,6 +98,8 @@ git -C "$W/ctrnative" archive HEAD tools ':!tools/release' | tar x -C "$P"
 patch -s -d "$P" -p1 < "$ROOT/patches/ctrnative-build-module.patch" # fewer compilers at once on a small memory
 patch -s -d "$P" -p1 < "$ROOT/patches/ctrnative-siblings.patch" # a region's code moved as a whole: what is known of the other
 patch -s -d "$P" -p1 < "$ROOT/patches/ctrnative-known-states.patch" # the draw states known of a game, for its other regions
+patch -s -d "$P" -p1 < "$ROOT/patches/ctrnative-material-states.patch" # and those read in its files, or that most games use
+cp "$ROOT/native/material_states.py" "$P/tools/"
 # the shaders translated ahead only save a wait: the engine translates what is missing as the game runs
 sed -i 's/\(subprocess.run(\[str(translator), str(translated), str(shaders)\], \)check=True)/\1check=False)/' "$P/tools/ctrn.py"
 grep -q 'str(shaders)\], check=False)' "$P/tools/ctrn.py"

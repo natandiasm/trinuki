@@ -499,11 +499,15 @@ size_t Renderer::warm_known(const std::vector<Recipe>& older) {
       add(lit == 2 && nth > 1 ? 4 : nth, {std::string(reinterpret_cast<const char*>(key.data()), key.size() * 4), draw::vertex_wgsl(c, {}), draw::fragment_wgsl(c), state});
     }
   };
+  const bool every = std::getenv("CTRN_WARM_ONLY") != nullptr;
   while (another()) {
-    const auto text = translations_.find(program);
-    if (text == translations_.end() || (state[0] >> 8 & ~kWorked)) continue; // (a shadow map or a cube: made when a draw asks)
-    add_general(1);
-    if (met[program]++ == 0) add_worker(0, program, text->second);
+    if (program <= 1) { // no program in particular: 0 read in the game's files, 1 what most games draw with (for the disk)
+      if ((program == 0 || every) && !(state[0] >> 8 & ~kWorked)) add_general(2);
+      continue;
+    }
+    if (state[0] >> 8 & ~kWorked) continue; // (a shadow map or a cube: made when a draw asks)
+    add_general(1); // (its program may be one the game makes as it runs, not found in its files: the state is no less used)
+    if (const auto text = translations_.find(program); text != translations_.end() && met[program]++ == 0) add_worker(0, program, text->second);
   }
   // Then what any game may draw with: all the vertex programs found in this one, and the usual ways to put a triangle
   // on the screen (either side of it or both; over what was there, blended, added; against the depth or not)
