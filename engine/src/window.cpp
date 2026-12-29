@@ -93,7 +93,11 @@ fn scanline(rows: f32) -> f32 {
   let width = clamp(fw, 0.2, 0.5);
   return 1.0 - 0.35 * clamp((fract(rows) - (1.0 - width)) / fw + 0.5, 0.0, 1.0);
 }
-// p.w: the effects, as the picture's shader has them (none by default: the pixels as they are)
+// no effect, as by default: made once at the console's size (a pixel is read from the buffer in pieces), then `enlarged`
+@fragment fn plain(v: V) -> @location(0) vec4f {
+  return vec4f(pixel(i32(min(u32(v.uv.x * f32(p.x)), p.x - 1u)), i32(min(u32(v.uv.y * 240.0), 239u))), 1.0);
+}
+// p.w: the effects, as the picture's shader has them
 @fragment fn fs(v: V) -> @location(0) vec4f {
   let fx = v.uv.x * f32(p.x);
   let fy = v.uv.y * 240.0;
@@ -152,6 +156,10 @@ fn scanline(rows: f32) -> f32 {
   let width = clamp(fw, 0.2, 0.5);
   return 1.0 - 0.35 * clamp((fract(rows) - (1.0 - width)) / fw + 0.5, 0.0, 1.0);
 }
+// neither filter nor effect: a phone's GPU spends its time on the game instead
+@fragment fn plain(v: V) -> @location(0) vec4f {
+  return vec4f(at(vec2f(1.0 - v.uv.y, select(v.uv.x, 1.0 - v.uv.x, p.x != 0u))), 1.0);
+}
 @fragment fn fs(v: V) -> @location(0) vec4f {
   let t = vec2f(1.0 - v.uv.y, select(v.uv.x, 1.0 - v.uv.x, p.x != 0u));
   let size = vec2f(textureDimensions(picture));
@@ -184,6 +192,21 @@ fn scanline(rows: f32) -> f32 {
     c = c * scanline(t.x * 240.0); // the console's rows, whatever the picture's resolution scale
   }
   return vec4f(c, 1.0);
+}
+)";
+
+// A picture of the console's size over the window, each of its pixels as it is: a phone has thirty times as many, so
+// this is one read and nothing else.
+const char* kEnlargedWgsl = R"(
+@group(0) @binding(0) var picture: texture_2d<f32>;
+struct V { @builtin(position) position: vec4f, @location(0) uv: vec2f, }
+@vertex fn vs(@builtin(vertex_index) i: u32) -> V {
+  let uv = vec2f(f32((i << 1u) & 2u), f32(i & 2u));
+  return V(vec4f(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, 0.0, 1.0), uv);
+}
+@fragment fn fs(v: V) -> @location(0) vec4f {
+  let size = textureDimensions(picture);
+  return textureLoad(picture, min(vec2u(v.uv * vec2f(size)), size - 1u), 0);
 }
 )";
 
@@ -237,6 +260,9 @@ struct pn_window {
   int width = 0, height = 0;
   wgpu::PresentMode mode = wgpu::PresentMode::Fifo;
   wgpu::RenderPipeline pipeline, picture_pipeline;
+  wgpu::RenderPipeline plain_pipeline, plain_picture_pipeline; // with no filter nor effect
+  wgpu::RenderPipeline enlarged_pipeline;
+  wgpu::Texture plain[4]; // what plain_pipeline draws into, a slot's: the screen at the console's size
   wgpu::Sampler smooth;
   wgpu::Buffer upload[4]; // per screen, and the top's right eye
   uint32_t upload_size[4] = {};
@@ -509,6 +535,20 @@ void make_pipelines(pn_window* w) {
   pd.vertex.entryPoint = "vs";
   pd.fragment = &fs;
   w->pipeline = g.device.CreateRenderPipeline(&pd);
+  fs.entryPoint = "plain";
+  target.format = wgpu::TextureFormat::RGBA8Unorm;
+  w->plain_pipeline = g.device.CreateRenderPipeline(&pd);
+  target.format = w->format;
+  fs.entryPoint = "fs";
+  {
+    wgpu::ShaderSourceWGSL enlarged_wgsl{};
+    enlarged_wgsl.code = kEnlargedWgsl;
+    wgpu::ShaderModuleDescriptor emd{};
+    emd.nextInChain = &enlarged_wgsl;
+    fs.module = pd.vertex.module = g.device.CreateShaderModule(&emd);
+    w->enlarged_pipeline = g.device.CreateRenderPipeline(&pd);
+    fs.module = pd.vertex.module = module;
+  }
   target.writeMask = wgpu::ColorWriteMask::Red;
   w->memory_masked[0] = g.device.CreateRenderPipeline(&pd);
   target.writeMask = wgpu::ColorWriteMask::Green | wgpu::ColorWriteMask::Blue;
@@ -523,6 +563,9 @@ void make_pipelines(pn_window* w) {
     fs.module = picture_module;
     pd.vertex.module = picture_module;
     w->picture_pipeline = g.device.CreateRenderPipeline(&pd);
+    fs.entryPoint = "plain";
+    w->plain_picture_pipeline = g.device.CreateRenderPipeline(&pd);
+    fs.entryPoint = "fs";
     target.writeMask = wgpu::ColorWriteMask::Red;
     w->picture_masked[0] = g.device.CreateRenderPipeline(&pd);
     target.writeMask = wgpu::ColorWriteMask::Green | wgpu::ColorWriteMask::Blue;
@@ -848,8 +891,9 @@ static void compose(pn_window* w, const pn_screen screens[2], const wgpu::Textur
     pn_screen s = screens[i];
     if (right) s.address = s.right;
     const int slot = i + (right ? 2 : 0); // its own upload buffer: both eyes go in one pass
-    const wgpu::RenderPipeline& picture_pipeline = mask ? w->picture_masked[mask - 1] : w->picture_pipeline;
-    const wgpu::RenderPipeline& memory_pipeline = mask ? w->memory_masked[mask - 1] : w->pipeline;
+    const wgpu::RenderPipeline& picture_pipeline = mask ? w->picture_masked[mask - 1] : w->filter || w->effects ? w->picture_pipeline : w->plain_picture_pipeline;
+    const wgpu::RenderPipeline& memory_pipeline = mask ? w->memory_masked[mask - 1] : w->effects ? w->pipeline : w->plain_pipeline;
+    const bool plain = !mask && !w->effects;
     const uint32_t lcd_width = i == 0 ? 400 : 320;
     const uint32_t format = s.format & 7, bpp = format == 0 ? 4 : format == 1 ? 3 : 2;
     const uint32_t stride = s.stride ? s.stride : 240 * bpp, bytes = stride * lcd_width;
@@ -902,8 +946,42 @@ static void compose(pn_window* w, const pn_screen screens[2], const wgpu::Textur
     bd.layout = memory_pipeline.GetBindGroupLayout(0);
     bd.entryCount = 2;
     bd.entries = e;
-    pass.SetPipeline(memory_pipeline);
-    pass.SetBindGroup(0, g.device.CreateBindGroup(&bd));
+    if (plain) { // its own pass, sent before this one
+      wgpu::Texture& small = w->plain[slot];
+      if (!small || small.GetWidth() != lcd_width) {
+        wgpu::TextureDescriptor td{};
+        td.size = {lcd_width, 240, 1};
+        td.format = wgpu::TextureFormat::RGBA8Unorm;
+        td.usage = wgpu::TextureUsage::RenderAttachment | wgpu::TextureUsage::TextureBinding;
+        small = g.device.CreateTexture(&td);
+      }
+      const wgpu::CommandEncoder encoder = g.device.CreateCommandEncoder();
+      wgpu::RenderPassColorAttachment ca{};
+      ca.view = small.CreateView();
+      ca.loadOp = wgpu::LoadOp::Clear;
+      ca.storeOp = wgpu::StoreOp::Store;
+      wgpu::RenderPassDescriptor rp{};
+      rp.colorAttachmentCount = 1;
+      rp.colorAttachments = &ca;
+      const wgpu::RenderPassEncoder first = encoder.BeginRenderPass(&rp);
+      first.SetPipeline(memory_pipeline);
+      first.SetBindGroup(0, g.device.CreateBindGroup(&bd));
+      first.Draw(3);
+      first.End();
+      const wgpu::CommandBuffer commands = encoder.Finish();
+      g.queue.Submit(1, &commands);
+      wgpu::BindGroupEntry shown{};
+      shown.binding = 0, shown.textureView = small.CreateView();
+      wgpu::BindGroupDescriptor sd{};
+      sd.layout = w->enlarged_pipeline.GetBindGroupLayout(0);
+      sd.entryCount = 1;
+      sd.entries = &shown;
+      pass.SetPipeline(w->enlarged_pipeline);
+      pass.SetBindGroup(0, g.device.CreateBindGroup(&sd));
+    } else {
+      pass.SetPipeline(memory_pipeline);
+      pass.SetBindGroup(0, g.device.CreateBindGroup(&bd));
+    }
     pass.SetViewport(place.x, place.y, place.w, place.h, 0, 1);
     pass.Draw(3);
   };

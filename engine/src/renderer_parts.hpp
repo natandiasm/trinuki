@@ -14,6 +14,7 @@ constexpr uint32_t kUniformAlign = 256;
 inline uint32_t align_up(uint32_t value, uint32_t to) { return (value + to - 1) / to * to; }
 void put_string(std::ofstream& out, const std::string& s); // the recipes' file
 bool first_needed(const std::string& id);
+bool soon_made(const std::string& id); // renderer.cpp: a draw's own fragment stage, vertices from a buffer
 wgpu::Buffer make_buffer(gpu::Context& g, const void* data, size_t size, wgpu::BufferUsage usage);
 
 struct Renderer::Surface {

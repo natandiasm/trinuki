@@ -286,16 +286,23 @@ static size_t pipelines_kept(uint64_t memory) {
 }
 
 void Renderer::forget_old_pipelines() {
-  const size_t kept = pipelines_kept(device_memory());
-  if (pipelines_.size() <= kept) return;
-  std::vector<std::tuple<bool, uint64_t, const std::string*>> old; // general, last used
-  for (const auto& [id, made] : pipelines_)
-    if ((made.pipeline || made.worker) && made.used + 2 * patience() < tick_) old.push_back({first_needed(id), made.used, &id});
-  std::sort(old.begin(), old.end());
-  old.resize(std::min(old.size(), pipelines_.size() - kept));
-  for (const auto& [general, used, id] : old) pipelines_.erase(pipelines_.find(*id));
-  stats_.pipelines_dropped += old.size();
-  if (!old.empty()) settled_ = false;
+  // a draw's own fragment stage served until its whole pipeline was there: not drawn with since, it goes, however few there are
+  size_t gone = std::erase_if(pipelines_, [&](const auto& p) { return p.second.pipeline && soon_made(p.first) && p.second.used + patience() < tick_; });
+  if (const size_t kept = pipelines_kept(device_memory()); pipelines_.size() > kept) {
+    std::vector<std::tuple<bool, uint64_t, const std::string*>> old; // general, last used
+    for (const auto& [id, made] : pipelines_)
+      if ((made.pipeline || made.worker) && made.used + 2 * patience() < tick_) old.push_back({first_needed(id), made.used, &id});
+    std::sort(old.begin(), old.end());
+    old.resize(std::min(old.size(), pipelines_.size() - kept));
+    for (const auto& [general, used, id] : old) pipelines_.erase(pipelines_.find(*id));
+    gone += old.size();
+  }
+  if (!gone) return;
+  stats_.pipelines_dropped += gone;
+  settled_ = false;
+  // the draws met earlier hold theirs as well: with these there, nothing above would be freed
+  for (auto& [shape, k] : kept_)
+    if (k.tick + kKeptTicks <= tick_) k.pipeline = k.stand_in = nullptr, k.worker = nullptr;
 }
 
 const wgpu::RenderPipeline& Renderer::use(const std::string& id, Made& made) {
