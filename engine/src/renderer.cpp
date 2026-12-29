@@ -335,7 +335,15 @@ Renderer::Renderer(gpu::Context& gpu, Memory& memory, bool cache_surfaces, bool 
   transfer_pipeline_ = gpu_.device.CreateComputePipeline(&cd);
 }
 
-Renderer::~Renderer() { deliver(); }
+Renderer::~Renderer() {
+  {
+    const std::lock_guard held(askers_lock_);
+    askers_end_ = true;
+  }
+  asking_.notify_all();
+  for (std::thread& t : askers_) t.join();
+  deliver();
+}
 
 // decoded textures kept: a part of the machine's memory, 48 MiB at least and 384 at most
 uint64_t Renderer::texture_budget() { return std::clamp<uint64_t>(device_memory() / 32, 48u << 20, 384u << 20); }
@@ -1148,22 +1156,74 @@ struct Renderer::Described {
   wgpu::VertexBufferLayout vertices{};
 };
 
+// one thread makes it, the others that want it wait
+wgpu::ShaderModule Renderer::shared_module(const std::string& text) {
+  std::unique_lock held(askers_lock_);
+  for (;;) {
+    const auto [at, added] = modules_.try_emplace(text);
+    at->second.used = ++module_uses_;
+    if (at->second.module) return at->second.module;
+    if (added) break;
+    answered_.wait(held);
+  }
+  held.unlock();
+  const wgpu::ShaderModule made = module(gpu_, text);
+  held.lock();
+  modules_[text].module = made;
+  while (modules_.size() > kModules) {
+    auto oldest = modules_.end();
+    for (auto m = modules_.begin(); m != modules_.end(); ++m)
+      if (m->second.module && (oldest == modules_.end() || m->second.used < oldest->second.used)) oldest = m;
+    if (oldest == modules_.end()) break;
+    modules_.erase(oldest);
+  }
+  held.unlock();
+  answered_.notify_all();
+  return made;
+}
+
+void Renderer::ask(const std::string& id, std::function<wgpu::Future()> how) {
+  if (!gpu_.threads) {
+    warming_[id] = how();
+    return;
+  }
+  warming_[id] = {};
+  {
+    const std::lock_guard held(askers_lock_);
+    to_ask_.emplace_back(id, std::move(how));
+  }
+  asking_.notify_one();
+  constexpr size_t kAskers = 2;
+  if (askers_.size() >= kAskers) return;
+  const gpu::LowPriorityThreads low;
+  askers_.emplace_back([this] {
+    const gpu::LowPriorityThreads compilers; // Dawn starts its own from here
+    std::unique_lock held(askers_lock_);
+    for (;;) {
+      asking_.wait(held, [&] { return askers_end_ || !to_ask_.empty(); });
+      if (askers_end_) return;
+      const auto next = std::move(to_ask_.front());
+      to_ask_.pop_front();
+      held.unlock();
+      const wgpu::Future future = next.second();
+      held.lock();
+      asked_.push_back({next.first, future});
+      answered_.notify_all();
+    }
+  });
+}
+
+void Renderer::take_asked() {
+  const std::lock_guard held(askers_lock_);
+  for (const auto& [id, future] : asked_) warming_[id] = future;
+  asked_.clear();
+}
+
 wgpu::RenderPipelineDescriptor* Renderer::describe(const Recipe& r, Described& d) {
-  settled_ = false;
-  auto shared = [&](const std::string& text) {
-    auto& slot = modules_[text];
-    if (!slot.module) slot.module = module(gpu_, text);
-    slot.used = ++module_uses_;
-    const wgpu::ShaderModule made = slot.module;
-    if (modules_.size() > kModules)
-      modules_.erase(std::min_element(modules_.begin(), modules_.end(),
-                                      [](const auto& a, const auto& b) { return a.second.used < b.second.used; }));
-    return made;
-  };
   const auto& s = r.state;
   const uint32_t kind = s[0] >> 8;
   d.pd.layout = pipeline_layout(kind & 3);
-  d.pd.vertex.module = shared(r.vertex);
+  d.pd.vertex.module = shared_module(r.vertex);
   d.pd.vertex.entryPoint = "vs";
   if (kind & kWorked) {
     for (uint32_t i = 0; i < draw::kWorkedVectors; ++i) d.attributes[i].format = wgpu::VertexFormat::Float32x4, d.attributes[i].offset = i * 16, d.attributes[i].shaderLocation = i;
@@ -1184,7 +1244,7 @@ wgpu::RenderPipelineDescriptor* Renderer::describe(const Recipe& r, Described& d
                      static_cast<wgpu::BlendFactor>(s[9])};
     d.target.blend = &d.blend;
   }
-  d.fs.module = shared(r.fragment);
+  d.fs.module = shared_module(r.fragment);
   d.fs.entryPoint = "fs";
   d.fs.targetCount = 1;
   d.fs.targets = &d.target;
@@ -1389,33 +1449,39 @@ void Renderer::start_pipeline(const Recipe& recipe, bool quiet) {
     if (errors.size() < 3) errors.push_back(std::string(std::string_view(message)) + "\n--- WGSL ---\n" + source);
   };
   const gpu::LowPriorityThreads low;
+  settled_ = false;
   if (recipe.fragment.empty()) { // a vertex program by itself
-    settled_ = false;
-    wgpu::ComputePipelineDescriptor cd{};
-    cd.layout = worker_pipeline_layout_;
-    cd.compute.module = module(gpu_, recipe.vertex);
-    cd.compute.entryPoint = "cs";
-    warming_[id] = gpu_.device.CreateComputePipelineAsync(
-        &cd, wgpu::CallbackMode::WaitAnyOnly, [this, id, finished](wgpu::CreatePipelineAsyncStatus status, wgpu::ComputePipeline ready, wgpu::StringView message) {
-          finished(status == wgpu::CreatePipelineAsyncStatus::Success, message);
-          pipelines_[id] = {nullptr, std::move(ready), tick_};
-        });
+    ask(id, [this, id, finished, text = recipe.vertex] {
+      wgpu::ComputePipelineDescriptor cd{};
+      cd.layout = worker_pipeline_layout_;
+      cd.compute.module = module(gpu_, text);
+      cd.compute.entryPoint = "cs";
+      return gpu_.device.CreateComputePipelineAsync(
+          &cd, wgpu::CallbackMode::WaitAnyOnly, [this, id, finished](wgpu::CreatePipelineAsyncStatus status, wgpu::ComputePipeline ready, wgpu::StringView message) {
+            finished(status == wgpu::CreatePipelineAsyncStatus::Success, message);
+            pipelines_[id] = {nullptr, std::move(ready), tick_};
+          });
+    });
     return;
   }
-  Described d;
-  warming_[id] = gpu_.device.CreateRenderPipelineAsync(
-      describe(recipe, d), wgpu::CallbackMode::WaitAnyOnly,
-      [this, id, finished](wgpu::CreatePipelineAsyncStatus status, wgpu::RenderPipeline ready, wgpu::StringView message) {
-        finished(status == wgpu::CreatePipelineAsyncStatus::Success, message);
-        pipelines_[id] = {std::move(ready), nullptr, tick_};
-      });
+  pipeline_layout(recipe.state[0] >> 8 & 3); // made here: the threads only read it
+  ask(id, [this, id, finished, recipe] {
+    Described d;
+    return gpu_.device.CreateRenderPipelineAsync(
+        describe(recipe, d), wgpu::CallbackMode::WaitAnyOnly,
+        [this, id, finished](wgpu::CreatePipelineAsyncStatus status, wgpu::RenderPipeline ready, wgpu::StringView message) {
+          finished(status == wgpu::CreatePipelineAsyncStatus::Success, message);
+          pipelines_[id] = {std::move(ready), nullptr, tick_};
+        });
+  });
 }
 
 void Renderer::pump_pipelines() {
   const bool hurry = !ahead_ && behind();
   gpu::compilers_aside(!ahead_ && !hurry);
+  take_asked();
   for (auto it = warming_.begin(); it != warming_.end();)
-    if (gpu_.instance.WaitAny(it->second, 0) == wgpu::WaitStatus::Success) it = warming_.erase(it);
+    if (it->second.id && gpu_.instance.WaitAny(it->second, 0) == wgpu::WaitStatus::Success) it = warming_.erase(it);
     else ++it;
   // those that nothing can stand in for first: a general one is many objects on the screen. The suspects last, each with
   // no other beside it; a slow one holds the others back for a time only
@@ -1479,9 +1545,18 @@ bool Renderer::wait_pipeline(const std::string& id, uint64_t nanoseconds, const 
     if (now >= until || warming_.empty()) return false;
     // any that finishes makes room for the next
     std::vector<wgpu::FutureWaitInfo> futures;
-    for (const auto& [name, future] : warming_) futures.push_back({future, false});
-    gpu_.instance.WaitAny(futures.size(), futures.data(),
-                          static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(until - now).count()));
+    for (const auto& [name, future] : warming_)
+      if (future.id) futures.push_back({future, false});
+    auto most = std::chrono::duration_cast<std::chrono::nanoseconds>(until - now);
+    if (futures.size() < warming_.size()) { // some still being asked for: whichever comes first, looked at often
+      most = std::min<std::chrono::nanoseconds>(most, std::chrono::milliseconds(1));
+      if (futures.empty()) {
+        std::unique_lock held(askers_lock_);
+        if (asked_.empty()) answered_.wait_for(held, most);
+        continue;
+      }
+    }
+    gpu_.instance.WaitAny(futures.size(), futures.data(), static_cast<uint64_t>(most.count()));
   }
 }
 
@@ -1768,7 +1843,6 @@ wgpu::RenderPipeline Renderer::pipeline(const draw::Config& c, const pica::Shade
   wgpu::RenderPipeline result;
   Recipe recipe{id, vertex_source, fragment_source, state_words(c)};
   const std::string error = gpu::checked(gpu_, [&] {
-    if (!modules_.count(vertex_source)) ++stats_.vertex_modules;
     if (!c.worked || c.general) keep_recipe(recipe); // (its own fragment stage alone: the whole is, by then)
     if (!async_) {
       Described d;

@@ -145,7 +145,7 @@ void Renderer::upkeep() {
   ++tick_;
   if (tick_ % (forced() ? 1 : 64)) return;
   if (queued_.empty() && warming_.empty()) {
-    modules_.clear();
+    forget_modules();
     if (!settled_ && std::chrono::steady_clock::now() - given_back_ > std::chrono::seconds(30)) give_back(false);
   }
   forget_old_textures();
@@ -162,10 +162,15 @@ void Renderer::upkeep() {
   tell_memory();
 }
 
+void Renderer::forget_modules() {
+  const std::lock_guard held(askers_lock_);
+  std::erase_if(modules_, [](const auto& m) { return m.second.module != nullptr; });
+}
+
 void Renderer::give_back(bool now) {
   settled_ = true;
   given_back_ = std::chrono::steady_clock::now();
-  modules_.clear();
+  forget_modules();
   dawn::native::ReduceMemoryUsage(gpu_.device.Get());
   if (now) purge();
   else {

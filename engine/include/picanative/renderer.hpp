@@ -11,6 +11,7 @@
 #include <chrono>
 #include <algorithm>
 #include <array>
+#include <condition_variable>
 #include <cstdint>
 #include <deque>
 #include <filesystem>
@@ -18,6 +19,7 @@
 #include <map>
 #include <set>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -104,7 +106,7 @@ public:
     double lists = 0; // seconds in command_list(), all in
     uint64_t lists_run = 0;
     uint64_t draws = 0, skipped = 0, passes = 0, pipelines = 0, textures_decoded = 0, textures_compressed = 0, flushes = 0;
-    uint64_t shader_errors = 0, vertex_modules = 0, waiting = 0, gpu_transfers = 0, pictures_fetched = 0, textures_dropped = 0, general = 0; // general: draws done with the general pipeline // waiting: draws skipped while their pipeline compiles
+    uint64_t shader_errors = 0, waiting = 0, gpu_transfers = 0, pictures_fetched = 0, textures_dropped = 0, general = 0; // general: draws done with the general pipeline // waiting: draws skipped while their pipeline compiles
     uint64_t worked = 0; // draws whose vertices were made before the pass, with their own fragment stage
     // vertex programs: translations loaded (load_translations), programs translated while running
     uint64_t programs_ahead = 0, programs_translated = 0;
@@ -268,7 +270,19 @@ private:
   uint32_t scale_ = 1;
   int upscale_ = 1;
   std::map<std::string, uint32_t> compiling_; // and the draws that a general one did meanwhile
-  std::unordered_map<std::string, wgpu::Future> warming_; // pipelines on Dawn's threads, by key
+  std::unordered_map<std::string, wgpu::Future> warming_; // pipelines on Dawn's threads, by key; 0: still with askers_
+  // Asking Dawn for a pipeline reads its shaders' texts there and then: tens of milliseconds for a large one, hundreds on
+  // a phone, when the game has 33 for a picture. These threads ask instead; the answers are taken on the renderer's own
+  std::vector<std::thread> askers_;
+  std::deque<std::pair<std::string, std::function<wgpu::Future()>>> to_ask_;
+  std::vector<std::pair<std::string, wgpu::Future>> asked_;
+  std::mutex askers_lock_; // of the three above, and modules_
+  std::condition_variable asking_, answered_;
+  bool askers_end_ = false;
+  void ask(const std::string& id, std::function<wgpu::Future()> how);
+  void take_asked(); // warming_ gets the futures
+  wgpu::ShaderModule shared_module(const std::string& text);
+  void forget_modules();
   struct Described;
   wgpu::RenderPipelineDescriptor* describe(const Recipe& recipe, Described& out);
   void start_pipeline(const Recipe& recipe, bool quiet = false); // quiet: nothing waits for it
@@ -374,7 +388,7 @@ private:
   void needed(const std::string& id);
   // by their text, while pipelines are made of them: Dawn keeps what it parsed of each as long as we hold it
   struct Module {
-    wgpu::ShaderModule module;
+    wgpu::ShaderModule module; // none: being made by a thread
     uint64_t used = 0;
   };
   static constexpr size_t kModules = 16;

@@ -118,8 +118,8 @@ public final class GameActivity extends fr.portnatif.sm3dl.MainActivity {
     draw();
     shaders = pill("", 0xFF6FB6E8, Gravity.TOP | Gravity.CENTER_HORIZONTAL);
     if (ahead) {
-      loading = only ? new Loading(this, name, "Compiling shaders", "Stop", this::skipLoading)
-          : new Loading(this, name, earlier ? "Loading shaders" : "Preparing shaders, first time only", "Skip", this::skipLoading);
+      loading = only ? new Loading(this, name, "Compiling shaders", "Stop", this::skip)
+          : new Loading(this, name, earlier ? "Loading shaders" : "Preparing shaders, first time only", "Skip", this::skip);
       if (only) getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
       addContentView(loading, new ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
       wholeScreen();
@@ -153,6 +153,23 @@ public final class GameActivity extends fr.portnatif.sm3dl.MainActivity {
     if (loading == null) return;
     ((ViewGroup) loading.getParent()).removeView(loading);
     loading = null;
+  }
+
+  // The engine takes a shader that was compiling when its process ended for one that crashed the driver, and after a second
+  // time never compiles it again (engine/src/renderer.cpp, making_file). Not when it is the player who leaves
+  private void forgive() {
+    File[] kept = underWay == null ? null : new File(underWay.getParentFile(), "cache").listFiles((d, n) -> n.startsWith("making-"));
+    if (kept != null) for (File f : kept) f.delete();
+  }
+
+  @Override protected void onStop() { // out of sight: Android may end the process from now on
+    super.onStop();
+    forgive();
+  }
+
+  private void skip() {
+    forgive();
+    skipLoading();
   }
 
   /** The engine cannot be told to stop loading: started again, without the list (underWay is still there). */
@@ -427,7 +444,7 @@ public final class GameActivity extends fr.portnatif.sm3dl.MainActivity {
       return true;
     }
     if (loading != null) {
-      if (e.getKeyCode() == KeyEvent.KEYCODE_BUTTON_A && e.getAction() == KeyEvent.ACTION_UP) skipLoading();
+      if (e.getKeyCode() == KeyEvent.KEYCODE_BUTTON_A && e.getAction() == KeyEvent.ACTION_UP) skip();
       return true;
     }
     if (paused != null) { // the gamepad's: A chooses (as the buttons know it), B goes on
@@ -505,6 +522,7 @@ public final class GameActivity extends fr.portnatif.sm3dl.MainActivity {
       } catch (InterruptedException e) {
         // now, then
       }
+      forgive();
       Process.killProcess(Process.myPid());
     });
     ender.start();
