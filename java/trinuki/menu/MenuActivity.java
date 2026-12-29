@@ -52,6 +52,7 @@ public final class MenuActivity extends Activity {
 
   @Override protected void onCreate(Bundle saved) {
     super.onCreate(saved);
+    Words.begin(this);
     Settings.displayRate(getWindowManager().getDefaultDisplay());
     view = new MenuView(this);
     setContentView(view);
@@ -311,8 +312,8 @@ public final class MenuActivity extends Activity {
       return;
     }
     GameActivity.forgetShaders(new File(Game.base(this), j.name)); // an older version's, its shaders not kept: minutes to compile
-    view.ask(new Dialog(view, "First time playing", "This game's shaders are compiled while you play. Until they are ready it can be slow, and the picture "
-        + "can flash or miss objects. They are kept, so it gets smoother as you play.").button("Play", 0xFF0B7F59, () -> {
+    view.ask(new Dialog(view, "First time playing", "The game gets its shaders ready before the first picture, so this start takes longer. "
+        + "The faster ones are made while you play, and all are kept for the next time.").button("Play", 0xFF0B7F59, () -> {
       try {
         SaveFiles.write(begun, "1\n");
       } catch (IOException e) {

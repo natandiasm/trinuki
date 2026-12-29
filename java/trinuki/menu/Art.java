@@ -47,6 +47,7 @@ final class Art {
     tp.setTypeface(bold ? MEDIUM : NORMAL);
     tp.setTextSize(sizeText);
     tp.setColor(color);
+    s = Words.of(s);
     if (wide > 0) s = TextUtils.ellipsize(s, tp, wide, TextUtils.TruncateAt.END).toString();
     float w = tp.measureText(s);
     c.drawText(s, x - (side == CENTERED ? w / 2 : side == RIGHT ? w : 0), y, tp);
@@ -56,7 +57,7 @@ final class Art {
   float measure(String s, float sizeText, boolean bold) {
     tp.setTypeface(bold ? MEDIUM : NORMAL);
     tp.setTextSize(sizeText);
-    return tp.measureText(s);
+    return tp.measureText(Words.of(s));
   }
 
   /** Several lines from the top y; returns the height. */
@@ -64,6 +65,7 @@ final class Art {
     tp.setTypeface(bold ? MEDIUM : NORMAL);
     tp.setTextSize(sizeText);
     tp.setColor(color);
+    s = Words.of(s);
     StaticLayout l = StaticLayout.Builder.obtain(s, 0, s.length(), tp, (int) wide).setLineSpacing(0, 1.12f)
         .setAlignment(side == CENTERED ? Layout.Alignment.ALIGN_CENTER : Layout.Alignment.ALIGN_NORMAL)
         .setMaxLines(lines).setEllipsize(TextUtils.TruncateAt.END).build();

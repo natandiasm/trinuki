@@ -30,7 +30,8 @@ public final class WorkService extends Service {
 
   @Override public int onStartCommand(Intent i, int flags, int id) {
     alive = this;
-    NotificationChannel channel = new NotificationChannel(CHANNEL, "Game preparation", NotificationManager.IMPORTANCE_LOW);
+    Words.begin(this);
+    NotificationChannel channel = new NotificationChannel(CHANNEL, Words.of("Game preparation"), NotificationManager.IMPORTANCE_LOW);
     getSystemService(NotificationManager.class).createNotificationChannel(channel);
     Work t = Work.current();
     Notification n = notice(this, t);
@@ -76,10 +77,10 @@ public final class WorkService extends Service {
     if (t == null) return b.setContentTitle("Trinuki").build();
     boolean copyOf = t.kind == Work.Kind.IMPORT;
     if (t.ended)
-      return b.setAutoCancel(true).setContentTitle(t.error != null ? (copyOf ? "The ROM was not added" : "The preparation stopped") : copyOf ? "ROM added" : t.title + " is ready")
-          .setContentText(t.error != null ? t.error : copyOf ? "Now prepare the game." : "Tap to play.").build();
+      return b.setAutoCancel(true).setContentTitle(Words.of(t.error != null ? (copyOf ? "The ROM was not added" : "The preparation stopped") : copyOf ? "ROM added" : t.title + " is ready"))
+          .setContentText(Words.of(t.error != null ? t.error : copyOf ? "Now prepare the game." : "Tap to play.")).build();
     float part = t.part();
-    return b.setOngoing(true).setContentTitle(copyOf ? "Copying the ROM" : "Preparing " + t.title)
-        .setContentText(Texts.status(t)).setProgress(1000, (int) (Math.max(0, part) * 1000), part < 0).build();
+    return b.setOngoing(true).setContentTitle(Words.of(copyOf ? "Copying the ROM" : "Preparing " + t.title))
+        .setContentText(Words.of(Texts.status(t))).setProgress(1000, (int) (Math.max(0, part) * 1000), part < 0).build();
   }
 }

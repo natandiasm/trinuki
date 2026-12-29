@@ -26,7 +26,7 @@ final class Loading extends View {
     game = found;
     this.skip = skip;
     setClickable(true);
-    setContentDescription("Loading shaders");
+    setContentDescription(Words.of("Loading shaders"));
   }
 
   void progress(int ready, int all) {

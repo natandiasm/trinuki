@@ -161,7 +161,7 @@ final class TouchControls implements InputManager.InputDeviceListener {
     try {
       SaveFiles.write(places, s.toString());
     } catch (IOException e) {
-      Toast.makeText(activity, "Could not save: " + e.getMessage(), Toast.LENGTH_LONG).show();
+      Toast.makeText(activity, Words.of("Could not save: " + e.getMessage()), Toast.LENGTH_LONG).show();
     }
   }
 
@@ -179,7 +179,7 @@ final class TouchControls implements InputManager.InputDeviceListener {
     box.setPadding(dp(14), dp(12), dp(14), dp(12));
     box.setBackground(GameActivity.backdrop(0xFFF6F6F9, 0, dp(18)));
     TextView text = new TextView(activity);
-    text.setText("Drag each button to where you want it.");
+    text.setText(Words.of("Drag each button to where you want it."));
     text.setTextSize(15);
     text.setTextColor(0xFF3A3B42);
     text.setPadding(0, 0, 0, dp(10));
@@ -215,7 +215,7 @@ final class TouchControls implements InputManager.InputDeviceListener {
 
   private void look() {
     String now = Pads.connected();
-    if ((now == null) != (pad == null)) Toast.makeText(activity, now != null ? "Controller connected: " + now : "Controller disconnected", Toast.LENGTH_SHORT).show();
+    if ((now == null) != (pad == null)) Toast.makeText(activity, Words.of(now != null ? "Controller connected: " + now : "Controller disconnected"), Toast.LENGTH_SHORT).show();
     pad = now;
     show();
   }
@@ -349,7 +349,7 @@ final class TouchControls implements InputManager.InputDeviceListener {
       super(c);
       this.name = name;
       this.bit = bit;
-      setContentDescription(name);
+      setContentDescription(Words.of(name));
     }
 
     @Override int at(float x, float y) { return bit; }
@@ -367,7 +367,7 @@ final class TouchControls implements InputManager.InputDeviceListener {
   private final class Hide extends Group {
     Hide(Context c) {
       super(c);
-      setContentDescription("Hide or show the touch buttons");
+      setContentDescription(Words.of("Hide or show the touch buttons"));
     }
 
     @Override int at(float x, float y) { return 0; }
@@ -431,7 +431,7 @@ final class TouchControls implements InputManager.InputDeviceListener {
   private final class Cross extends Group {
     Cross(Context c) {
       super(c);
-      setContentDescription("D-pad");
+      setContentDescription(Words.of("D-pad"));
     }
 
     @Override boolean covers(float x, float y) { return true; } // its middle too: a thumb often lands there first
@@ -487,7 +487,7 @@ final class TouchControls implements InputManager.InputDeviceListener {
 
     Stick(Context c, String name) {
       super(c);
-      setContentDescription(name);
+      setContentDescription(Words.of(name));
     }
 
     @Override int at(float x, float y) { return 0; }

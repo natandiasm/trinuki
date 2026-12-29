@@ -48,7 +48,7 @@ public final class Shortcuts extends Activity {
   static void ended(Context c, Game j) {
     ShortcutManager m = c.getSystemService(ShortcutManager.class);
     if (m != null && stuck(m, j.name))
-      m.disableShortcuts(Collections.singletonList(j.name), "This game was removed from Trinuki. Add its ROM again to use the shortcut.");
+      m.disableShortcuts(Collections.singletonList(j.name), Words.of("This game was removed from Trinuki. Add its ROM again to use the shortcut."));
   }
 
   private static boolean stuck(ShortcutManager m, String id) {
@@ -82,6 +82,7 @@ public final class Shortcuts extends Activity {
 
   @Override protected void onCreate(Bundle saved) {
     super.onCreate(saved);
+    Words.begin(this);
     String name = getIntent().getStringExtra(MenuActivity.GAME), opened = MenuActivity.runningNow(this);
     if (opened != null) {
       // a game is on: shown as it was left, never closed behind the player's back
@@ -90,7 +91,7 @@ public final class Shortcuts extends Activity {
         android.content.ComponentName head = t.getTaskInfo().topActivity;
         if (head == null || !head.getClassName().endsWith(".GameActivity")) continue;
         t.moveToFront();
-        if (!opened.equals(name)) Toast.makeText(this, "Another game is open. Leave it (Back) to open this one.", Toast.LENGTH_LONG).show();
+        if (!opened.equals(name)) Toast.makeText(this, Words.of("Another game is open. Leave it (Back) to open this one."), Toast.LENGTH_LONG).show();
         finish();
         return;
       }
