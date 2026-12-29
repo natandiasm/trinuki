@@ -148,7 +148,17 @@ public:
   // the first WGSL compile errors, for diagnosis
   std::vector<std::string> errors;
 
+  void dropped() { settled_ = false; } // something large: what the allocators keep of it is given back in a while
+  void gpu_took(double seconds); // the window waited that long for it
 private:
+  bool behind() const; // the GPU, over the general shader
+  std::chrono::steady_clock::time_point behind_at_{};
+  uint64_t general_told_ = 0, general_seen_ = 0;
+  void spare_gpu();
+  void rescale(uint32_t scale);
+  std::chrono::steady_clock::time_point general_at_{}, spared_at_{}; // drawn with last, the scale last changed for it
+  int very_late_ = 0;    // pictures in a row
+  uint32_t spared_ = 0;  // the scale to go back to, or 0
   struct Surface;
   struct Texture;
   struct PendingDraw;
@@ -250,7 +260,7 @@ private:
   size_t pipelines_at_once() const; // the same, as measured on this device
   bool warmed_enough();
   std::chrono::steady_clock::time_point warm_since_{};
-  size_t warm_known(); // the general pipelines known for the game's programs
+  size_t warm_known(const std::vector<Recipe>& older = {}); // the general pipelines known for the game's programs, and those of older ones
   bool ahead_ = false;
   std::deque<Recipe> queued_; // the next one first
   bool wait_pipeline(const std::string& id, uint64_t nanoseconds, const std::string* other = nullptr); // whether it (or the other) is there

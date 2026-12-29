@@ -252,7 +252,10 @@ struct pn_window {
   };
   static constexpr size_t kQueued = 8;
   std::deque<Made> queue;
+  double waited = 0;                // for the GPU, before the picture now shown
   std::vector<wgpu::Texture> spare; // their textures, used again
+  size_t spare_least = SIZE_MAX;    // the fewest left over lately: that many were made for a moment that has passed
+  int spare_turns = 0;
   wgpu::Texture shown;              // the last one shown, for pn_window_present_again
   // pictures over the game (pn_window_set_overlay)
   pn_overlay_fn overlay = nullptr;
@@ -711,6 +714,7 @@ bool wait_for_gpu(pn_window* w) {
       w->spent.tell(now);
       if (!w->sent.id || now - from > kLongest || w->engine->gpu.instance.WaitAny(w->sent, 0) == wgpu::WaitStatus::Success) {
         if (behind) ++w->spent.behind, w->spent.gpu += now - from, w->spent.longest = std::max(w->spent.longest, now - from);
+        w->waited = behind ? now - from : 0;
         return behind;
       }
     }
@@ -721,7 +725,9 @@ bool wait_for_gpu(pn_window* w) {
 // the window's picture to the display. When it was asked for, was there, and was drawn
 void hand_over(pn_window* w, double asked, double acquired, double drawn) {
   w->surface.Present();
-  ++w->spent.pictures, w->spent.window += acquired - asked, w->spent.drawing += drawn - acquired, w->spent.handing += seconds_now() - drawn;
+  const double handing = seconds_now() - drawn; // a driver may wait for the GPU here as well
+  w->engine->renderer->gpu_took(std::exchange(w->waited, 0) + handing);
+  ++w->spent.pictures, w->spent.window += acquired - asked, w->spent.drawing += drawn - acquired, w->spent.handing += handing;
   w->sent = w->engine->gpu.queue.OnSubmittedWorkDone(wgpu::CallbackMode::WaitAnyOnly, [](wgpu::QueueWorkDoneStatus, wgpu::StringView) {});
 }
 
@@ -972,11 +978,21 @@ int pn_window_enqueue_frame_tagged(pn_window* w, const pn_screen screens[2], uin
     made.texture = w->spare.back();
     w->spare.pop_back();
   } else {
+    w->spare_least = 0;
     wgpu::TextureDescriptor td{};
     td.size = {wide, high, 1};
     td.format = w->format;
     td.usage = wgpu::TextureUsage::RenderAttachment | wgpu::TextureUsage::TextureBinding;
     made.texture = w->engine->gpu.device.CreateTexture(&td);
+  }
+  // each is as large as the display (10 MB at 2400x1080): those that nothing took for some seconds are given back, but one
+  w->spare_least = std::min(w->spare_least, w->spare.size());
+  if (++w->spare_turns >= 300) {
+    if (w->spare_least > 1) {
+      w->spare.resize(w->spare.size() - (w->spare_least - 1));
+      w->engine->renderer->dropped();
+    }
+    w->spare_least = SIZE_MAX, w->spare_turns = 0;
   }
   compose(w, screens, &made.texture);
   w->queue.push_back(std::move(made));

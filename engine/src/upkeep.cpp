@@ -363,7 +363,7 @@ size_t Renderer::warm_pipelines(const std::string& path) {
   // records: id, vertex, fragment, state count, state words. Only their places are kept: the texts are megabytes
   const uint64_t size = std::filesystem::file_size(recipes_path_, error);
   uint64_t whole = static_cast<uint64_t>(in.tellg());
-  std::vector<Recipe> found;
+  std::vector<Recipe> found, older;
   for (Recipe r; in;) {
     uint32_t n = 0;
     r.at = whole;
@@ -371,7 +371,15 @@ size_t Renderer::warm_pipelines(const std::string& path) {
         !in.seekg(n * 4, std::ios::cur) || static_cast<uint64_t>(in.tellg()) > size)
       break;
     whole = static_cast<uint64_t>(in.tellg());
-    if (first_needed(r.id) && r.id.size() > kGeneralId) continue; // an earlier version's general ones, one for each layout
+    if (first_needed(r.id)) {
+      if (r.id.size() > kGeneralId) continue; // an earlier version's general ones, one for each layout
+      uint32_t flags = 0;
+      std::memcpy(&flags, r.id.data() + 21 * 4, 4);
+      if (flags >> 24 != draw::kGeneralVersion) { // another's text: the same draws with today's
+        if ((flags & 0xFFFFFF) == 1) older.push_back(r);
+        continue;
+      }
+    }
     if (recipes_known_.insert(r.id).second && !pipelines_.count(r.id) && !compiling_.count(r.id)) found.push_back(r);
   }
   in.close();
@@ -415,6 +423,7 @@ size_t Renderer::warm_pipelines(const std::string& path) {
   std::sort(order.begin(), order.end(), [](const Order& a, const Order& b) {
     return std::tie(a.group, a.run, a.second, a.at) < std::tie(b.group, b.run, b.second, b.at);
   });
+  std::erase_if(older, [&](Recipe& r) { return !recent(r) || !read_recipe(r); });
   const size_t most = all ? SIZE_MAX : pipelines_kept(device_memory());
   for (const Order& o : order) {
     Recipe& r = found[o.at];
@@ -427,7 +436,7 @@ size_t Renderer::warm_pipelines(const std::string& path) {
     compiling_.emplace(r.id, 0);
     queued_.push_back(std::move(r));
   }
-  warm_known();
+  warm_known(older);
   if (telling())
     std::fprintf(stderr, "[picanative] of %zu pipelines of earlier runs, %zu now and %zu while the game runs\n", found.size(), queued_.size(), later_.size());
   return queued_.size();
@@ -436,14 +445,20 @@ size_t Renderer::warm_pipelines(const std::string& path) {
 // The draw states a game is known to use (`<recipes>.generic`, from the engine's tools/known_states: 84 bytes each, a
 // program and its fixed functions' words): with them a game never played here has the general pipelines of its whole length
 // before its first picture. One of each program first, should there be no time for all
-size_t Renderer::warm_known() {
+size_t Renderer::warm_known(const std::vector<Recipe>& older) {
   if (std::getenv("PN_NO_KNOWN")) return 0; // the app's, after a start that did not get through them
   std::ifstream in(recipes_path_.substr(0, recipes_path_.size() - 4) + ".generic", std::ios::binary);
   std::map<uint64_t, uint32_t> met;
   std::vector<std::pair<uint32_t, Recipe>> known;
   uint64_t program = 0;
   std::vector<uint32_t> state(19);
-  while (in.read(reinterpret_cast<char*>(&program), 8) && in.read(reinterpret_cast<char*>(state.data()), 19 * 4)) {
+  size_t next = 0;
+  const auto another = [&] {
+    if (next >= older.size()) return in.read(reinterpret_cast<char*>(&program), 8) && in.read(reinterpret_cast<char*>(state.data()), 19 * 4);
+    program = program_of(older[next].id), state = older[next].state, ++next;
+    return true;
+  };
+  while (another()) {
     const auto text = translations_.find(program);
     if (text == translations_.end() || state[0] >> 8) continue; // (a shadow map or a cube: made when a draw asks)
     plain_blend(state);
@@ -451,12 +466,19 @@ size_t Renderer::warm_known() {
     c.program = program, c.general = c.plain_depth = true;
     const std::vector<uint32_t> key = c.general_key(state);
     Recipe r{std::string(reinterpret_cast<const char*>(key.data()), key.size() * 4), draw::vertex_wgsl(c, text->second), draw::fragment_wgsl(c), state};
-    if (pipelines_.count(r.id) || !compiling_.emplace(r.id, 0).second) continue;
+    // one an earlier run made is among those already, at its place in the order
+    if (pipelines_.count(r.id) || compiling_.count(r.id) || recipes_known_.count(r.id)) continue;
     known.push_back({met[program]++, std::move(r)});
   }
   std::stable_sort(known.begin(), known.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
-  for (auto& [nth, r] : known) queued_.push_back(std::move(r));
-  if (telling() && !known.empty()) std::fprintf(stderr, "[picanative] %zu general pipelines known for its %zu programs\n", known.size(), met.size());
+  const size_t most = pipelines_kept(device_memory());
+  size_t taken = 0;
+  for (auto& [nth, r] : known) {
+    if (queued_.size() + later_.size() >= most) break;
+    if (!compiling_.emplace(r.id, 0).second) continue;
+    queued_.push_back(std::move(r)), ++taken;
+  }
+  if (telling() && !known.empty()) std::fprintf(stderr, "[picanative] %zu general pipelines known for its %zu programs, %zu made ahead\n", known.size(), met.size(), taken);
   return queued_.size();
 }
 

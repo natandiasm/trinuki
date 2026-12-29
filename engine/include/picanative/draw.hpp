@@ -17,6 +17,9 @@ struct Field {
   uint32_t offset, type, count, input;
 };
 
+// in the key of a general one: another number whenever its text changes, or a saved one would go on drawing with the old
+constexpr uint32_t kGeneralVersion = 1;
+
 struct Config {
   // vertex stage
   uint64_t program = 0; // shadergen::program_key

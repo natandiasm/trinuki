@@ -1030,22 +1030,31 @@ var<private> s_t0: vec4f;
 var<private> s_t1: vec4f;
 var<private> s_t2: vec4f;
 var<private> s_prev: vec4f;
-// The combiners without a branch for each choice: a compiler puts every call in place, and SwiftShader's took gigabytes
-// over the switches. A stage's sources by their number (7 to 12: none, as the stage before's)
-var<private> s_sources: array<vec4f, 16>;
+// The combiners without a branch for each choice (a compiler puts every call in place, and SwiftShader's took gigabytes
+// over the switches) and without an array that a number of the draw's looks into: phones' GPUs keep those in memory or
+// in so many registers that few pixels are worked on at once, and a picture took half a second. A stage's sources by
+// their number: 0 to 6 the draw's (3 and 6 the first texture), 13 the buffer, 14 the constant, 15 the stage before
+var<private> s_buffer: vec4f;
+var<private> s_constant: vec4f;
 fn source(id: u32) -> vec4f {
-  let i = id & 15u;
-  return s_sources[select(i, 15u, i > 6u && i < 13u)];
+  let low = (id & 1u) != 0u;
+  let mid = (id & 2u) != 0u;
+  let four = (id & 4u) != 0u;
+  let late = (id & 8u) != 0u || (id & 7u) == 7u;
+  let first = select(select(s_color, s_primary, low), select(s_secondary, s_t0, low), mid);
+  let second = select(select(s_t1, s_t2, low), s_t0, mid);
+  let last = select(s_prev, select(s_buffer, s_constant, mid), (id & 15u) == 13u || (id & 15u) == 14u);
+  return select(select(first, second, four), last, late);
 }
 // 0 the color, 2 its alpha, 4 red, 8 green, 12 blue, each less one (from 1) when odd
 fn color_operand(s: vec4f, operand: u32) -> vec3f {
-  let one = vec4u(3u, 0u, 1u, 2u)[operand >> 2u];
-  let v = select(s.rgb, vec3f(s[one]), operand > 1u);
+  let one = select(select(s.a, s.r, (operand & 4u) != 0u), select(s.g, s.b, (operand & 4u) != 0u), (operand & 8u) != 0u);
+  let v = select(s.rgb, vec3f(one), operand > 1u);
   return select(v, vec3f(1.0) - v, (operand & 1u) != 0u);
 }
 // 0 the alpha, 2 red, 4 green, 6 blue, the same
 fn alpha_operand(s: vec4f, operand: u32) -> f32 {
-  let v = s[((operand >> 1u) + 3u) & 3u];
+  let v = select(select(s.a, s.r, (operand & 2u) != 0u), select(s.g, s.b, (operand & 2u) != 0u), (operand & 4u) != 0u);
   return select(v, 1.0 - v, (operand & 1u) != 0u);
 }
 // color and alpha at once, each by its own operation
@@ -1062,35 +1071,35 @@ fn combine(op: vec4u, a: vec4f, b: vec4f, c: vec4f) -> vec4f {
 }
 fn scale_of(raw: u32) -> f32 { return select(select(1.0, 4.0, (raw & 3u) == 2u), 2.0, (raw & 3u) == 1u); }
 fn operand_of(g: vec4u, i: u32) -> vec4f {
-  return vec4f(color_operand(source(g.x >> (i * 4u)), (g.y >> (i * 4u)) & 15u),
-               alpha_operand(source(g.x >> (16u + i * 4u)), (g.y >> (12u + i * 4u)) & 7u));
+  let of_color = (g.x >> (i * 4u)) & 15u;
+  let of_alpha = (g.x >> (16u + i * 4u)) & 15u;
+  let color = source(of_color);
+  var alpha = color; // most often the same
+  if (of_alpha != of_color) { alpha = source(of_alpha); }
+  return vec4f(color_operand(color, (g.y >> (i * 4u)) & 15u), alpha_operand(alpha, (g.y >> (12u + i * 4u)) & 7u));
 }
 fn combiners(color: vec4f) {
   s_prev = color;
-  s_sources[0] = s_color;
-  s_sources[1] = s_primary;
-  s_sources[2] = s_secondary;
-  s_sources[3] = s_t0;
-  s_sources[4] = s_t1;
-  s_sources[5] = s_t2;
-  s_sources[6] = s_t0;
-  s_sources[13] = vec4f(0.0);
+  s_buffer = vec4f(0.0);
   var next_buffer = dr.buffer_color;
   let updates = dr.general.y;
   for (var stage = 0u; stage < 6u; stage++) {
     let g = dr.general_tev[stage];
     if ((g.w & 0x80000000u) == 0u) {
-      s_sources[14] = dr.tev_constant[stage];
-      s_sources[15] = s_prev;
+      s_constant = dr.tev_constant[stage];
       let color_op = g.z & 15u;
+      let alpha_op = (g.z >> 16u) & 15u;
       let a = operand_of(g, 0u);
-      let b = operand_of(g, 1u);
-      var made = combine(vec4u(vec3u(color_op), (g.z >> 16u) & 15u), a, b, operand_of(g, 2u));
+      var b = a;
+      if ((color_op | alpha_op) != 0u) { b = operand_of(g, 1u); }
+      var c = a; // read by three operations only
+      if (color_op == 4u || color_op > 7u || alpha_op == 4u || alpha_op > 7u) { c = operand_of(g, 2u); }
+      var made = combine(vec4u(vec3u(color_op), alpha_op), a, b, c);
       let product = clamp(dot(a.rgb * 2.0 - 1.0, b.rgb * 2.0 - 1.0), 0.0, 1.0);
       made = select(made, vec4f(product), vec4<bool>(vec3<bool>(color_op == 6u || color_op == 7u), color_op == 7u));
       s_prev = clamp(made * vec4f(vec3f(scale_of(g.w)), scale_of(g.w >> 16u)), vec4f(0.0), vec4f(1.0));
     }
-    s_sources[13] = next_buffer;
+    s_buffer = next_buffer;
     let update = vec4<bool>(vec3<bool>(((updates >> (8u + stage)) & 1u) != 0u), ((updates >> (12u + stage)) & 1u) != 0u);
     next_buffer = select(next_buffer, s_prev, vec4<bool>(update & vec4<bool>(stage < 4u)));
   }
@@ -1148,23 +1157,23 @@ fn shade(quaternion_in: vec4f, view: vec3f) {
       attenuation = lut(16u + number, u32(dentry), place * 256.0 - dentry);
     }
     // what the tables are read by, for the inputs in use
-    var inputs = array<f32, 8>(dot(normal, half_unit), dot(norm_view, half_unit), dot(normal, norm_view),
-                               dot(light_vector, normal), dot(light_vector, dr.lights[slot][6].xyz), 0.0, 0.0, 0.0);
-    if (config == 8u) { inputs[5] = dot(half_unit - normal * dot(normal, half_unit), tangent); }
+    let inputs = vec4f(dot(normal, half_unit), dot(norm_view, half_unit), dot(normal, norm_view), dot(light_vector, normal));
+    var others = vec2f(dot(light_vector, dr.lights[slot][6].xyz), 0.0);
+    if (config == 8u) { others.y = dot(half_unit - normal * inputs.x, tangent); }
     var spot = 1.0;
-    if ((flags & 32u) != 0u) { spot = table_value(&inputs, 2u, 8u + number, two_sided); }
+    if ((flags & 32u) != 0u) { spot = table_value(inputs, others, 2u, 8u + number, two_sided); }
     var d0 = 1.0;
-    if ((tables & 1u) != 0u) { d0 = table_value(&inputs, 0u, 0u, two_sided); }
+    if ((tables & 1u) != 0u) { d0 = table_value(inputs, others, 0u, 0u, two_sided); }
     var refl = vec3f(1.0);
-    if ((tables & 8u) != 0u) { refl = vec3f(table_value(&inputs, 6u, 6u, two_sided)); }
-    if ((tables & 16u) != 0u) { refl.y = table_value(&inputs, 5u, 5u, two_sided); }
-    if ((tables & 32u) != 0u) { refl.z = table_value(&inputs, 4u, 4u, two_sided); }
+    if ((tables & 8u) != 0u) { refl = vec3f(table_value(inputs, others, 6u, 6u, two_sided)); }
+    if ((tables & 16u) != 0u) { refl.y = table_value(inputs, others, 5u, 5u, two_sided); }
+    if ((tables & 32u) != 0u) { refl.z = table_value(inputs, others, 4u, 4u, two_sided); }
     var d1 = 1.0;
-    if ((tables & 2u) != 0u) { d1 = table_value(&inputs, 1u, 1u, two_sided); }
+    if ((tables & 2u) != 0u) { d1 = table_value(inputs, others, 1u, 1u, two_sided); }
     var specular0 = dr.lights[slot][0].xyz * d0;
     var specular1 = d1 * refl * dr.lights[slot][1].xyz;
     if (slot == count - 1u && (tables & 4u) != 0u) {
-      let fresnel = table_value(&inputs, 3u, 3u, two_sided);
+      let fresnel = table_value(inputs, others, 3u, 3u, two_sided);
       if (((config0 >> 2u) & 1u) != 0u) { diffuse_sum.w = fresnel; }
       if (((config0 >> 3u) & 1u) != 0u) { specular_sum.w = fresnel; }
     }
@@ -1194,10 +1203,16 @@ fn shade(quaternion_in: vec4f, view: vec3f) {
   s_primary = floor(clamp(diffuse_sum, vec4f(0.0), vec4f(1.0)) * 255.0) / 255.0;
   s_secondary = floor(clamp(specular_sum, vec4f(0.0), vec4f(1.0)) * 255.0) / 255.0;
 }
-fn table_value(inputs: ptr<function, array<f32, 8>>, field: u32, table: u32, two_sided: bool) -> f32 {
-  let x = (*inputs)[(dr.general_lut.y >> (field * 4u)) & 7u];
-  let scales = array<f32, 8>(1.0, 2.0, 4.0, 8.0, 0.0, 0.0, 0.25, 0.5);
-  let scale = scales[(dr.general_lut.z >> (field * 4u)) & 7u];
+fn table_value(inputs: vec4f, others: vec2f, field: u32, table: u32, two_sided: bool) -> f32 {
+  let from_ = (dr.general_lut.y >> (field * 4u)) & 7u;
+  let pair = select(inputs.xy, inputs.zw, (from_ & 2u) != 0u);
+  let other = select(others, vec2f(0.0), (from_ & 2u) != 0u);
+  let two = select(pair, other, (from_ & 4u) != 0u);
+  let x = select(two.x, two.y, (from_ & 1u) != 0u);
+  // 1, 2, 4, 8, none, none, a quarter, a half
+  let by = (dr.general_lut.z >> (field * 4u)) & 7u;
+  let small = select(0.0, select(0.25, 0.5, (by & 1u) != 0u), (by & 2u) != 0u);
+  let scale = select(f32(1u << by), small, by > 3u);
   if (((dr.general_lut.x >> (field * 4u + 1u)) & 1u) == 0u) {
     let r = select(max(x, 0.0), abs(x), two_sided);
     let e = clamp(floor(r * 256.0), 0.0, 255.0);
@@ -1269,7 +1284,7 @@ std::vector<uint32_t> Config::general_key(const std::vector<uint32_t>& state) co
   std::vector<uint32_t> k{static_cast<uint32_t>(program), static_cast<uint32_t>(program >> 32)};
   k.insert(k.end(), state.begin(), state.end());
   k.push_back((plain_depth ? 1u : 0u) | features() << 1 | (logic_mode == kInvertedCopy ? 1u << 8 : 0u) |
-              (logic_mode == kInvert ? 1u << 9 : 0u) | anisotropy << 16);
+              (logic_mode == kInvert ? 1u << 9 : 0u) | anisotropy << 16 | kGeneralVersion << 24);
   k.insert(k.end(), {0u, 0u, 0u, 0u, 0u, 1u}); // ends as key()'s do
   return k;
 }

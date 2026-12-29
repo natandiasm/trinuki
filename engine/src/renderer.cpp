@@ -1211,12 +1211,45 @@ size_t Renderer::pipeline_threads(bool ahead) {
   return std::min({ahead ? cores - 1 : cores / 2, memory, size_t{6}});
 }
 
+// The general shader works out for each pixel what a draw's own was made for: a phone's GPU may take twenty times as long
+// over it, and the game crawls until the others are there. The processor waits for the GPU then: it compiles as many at
+// once as before the game, instead of the few that keep out of the game's way
+bool Renderer::behind() const { return std::chrono::steady_clock::now() - behind_at_ < std::chrono::seconds(2); }
+
+void Renderer::gpu_took(double seconds) {
+  if (stats_.general == general_told_) return; // nothing new of it in this picture
+  general_told_ = stats_.general;
+  if (seconds >= 0.04) behind_at_ = std::chrono::steady_clock::now();
+  very_late_ = seconds >= 0.06 ? very_late_ + 1 : 0;
+}
+
+// Where that is not enough (three pictures in a row that took the GPU four of the display's turns or more), the console's
+// own resolution, a quarter of the pixels at twice it, until nothing is drawn with the general shader any more. PN_KEEP_SCALE=1: not
+void Renderer::spare_gpu() {
+  static const bool never = std::getenv("PN_KEEP_SCALE") != nullptr;
+  if (never) return;
+  const auto now = std::chrono::steady_clock::now();
+  if (stats_.general != general_seen_) general_seen_ = stats_.general, general_at_ = now;
+  if (!spared_ && scale_ > 1 && very_late_ >= 3 && !compiling_.empty() && now - spared_at_ > std::chrono::seconds(10)) {
+    const uint32_t asked = scale_;
+    rescale(1);
+    spared_ = asked, spared_at_ = now;
+    if (std::getenv("PN_LOG_SLOW")) std::fprintf(stderr, "[picanative] the GPU cannot keep up with the general shader: at the console's resolution for now\n");
+  } else if (spared_ && (compiling_.empty() || now - general_at_ > std::chrono::milliseconds(1500))) {
+    rescale(std::exchange(spared_, 0));
+    if (std::getenv("PN_LOG_SLOW"))
+      std::fprintf(stderr, "[picanative] back at %u times the console's resolution after %.1f s\n", scale_, std::chrono::duration<double>(now - spared_at_).count());
+    spared_at_ = now, very_late_ = 0;
+  }
+}
+
 // During the game one, and one more for those that nothing can stand in for. Each has a general one drawing in its place,
 // and several at once cost more than they give: beside four others one took 4 s for 1 alone, the processor heated, and
 // the game went from 47 pictures a second to 25 (Snapdragon 695)
 size_t Renderer::pipelines_at_once() const {
   static const bool asked = [] { const char* n = std::getenv("PN_DAWN_THREADS"); return n && std::atoi(n) > 0; }();
-  return ahead_ || asked ? pipeline_threads(ahead_) : 2;
+  if (ahead_ || asked) return pipeline_threads(ahead_);
+  return behind() ? std::max<size_t>(pipeline_threads(true), 2) : 2;
 }
 
 // A driver may crash on a shader it cannot compile (Adreno ones on some lighting), or take all the memory. Each
@@ -1298,7 +1331,8 @@ void Renderer::start_pipeline(const Recipe& recipe, bool quiet) {
 }
 
 void Renderer::pump_pipelines() {
-  gpu::compilers_aside(!ahead_);
+  const bool hurry = !ahead_ && behind();
+  gpu::compilers_aside(!ahead_ && !hurry);
   for (auto it = warming_.begin(); it != warming_.end();)
     if (gpu_.instance.WaitAny(it->second, 0) == wgpu::WaitStatus::Success) it = warming_.erase(it);
     else ++it;
@@ -1318,7 +1352,7 @@ void Renderer::pump_pipelines() {
     }
     const bool suspect = chosen == queued_.end();
     // the others wait for the general ones that compile, and leave a thread for the next one of these
-    if (!ahead_ && !suspect && !first_needed(chosen->id) && !warming_.empty() &&
+    if (!ahead_ && !hurry && !suspect && !first_needed(chosen->id) && !warming_.empty() &&
         (warming_.size() + 1 >= pipelines_at_once() ||
          std::any_of(warming_.begin(), warming_.end(), [](const auto& w) { return first_needed(w.first); })))
       return;
@@ -2285,7 +2319,11 @@ void Renderer::write_back(uint32_t address, uint32_t size, bool forget) {
 }
 
 void Renderer::set_scale(uint32_t scale) {
-  scale = std::max(1u, std::min(scale, 8u));
+  spared_ = 0;
+  rescale(std::max(1u, std::min(scale, 8u)));
+}
+
+void Renderer::rescale(uint32_t scale) {
   if (scale == scale_) return;
   if (!surfaces_.empty()) { // a game going: memory gets everything first, then nothing at the old scale is kept
     deliver();
@@ -2439,6 +2477,7 @@ void Renderer::forget_old_textures() {
 void Renderer::display_transfer(uint32_t input, uint32_t output, uint32_t input_dimensions,
                                 uint32_t output_dimensions, uint32_t flags) {
   upkeep();
+  spare_gpu();
   uint32_t input_bytes, output_bytes;
   transfer_ranges(input_dimensions, output_dimensions, flags, input_bytes, output_bytes);
   // tiled to tiled (a picture made smaller for an effect, then read as a texture): done on the GPU into a color
