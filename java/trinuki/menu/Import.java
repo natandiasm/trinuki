@@ -419,7 +419,15 @@ abstract class Import {
       if (!aboutClear) {
         place(0x200, 0xA00, 1, first);
         about = chunk(0x200, 0x400).array();
-        if (!same(about, 0x160)) throw wrong("its description");
+        if (!same(about, 0x160)) {
+          // the wrong key, or a description changed after the game was made: its list of files tells them apart
+          if (!tableClear) {
+            place(exefs, exefs + 0x200, 2, first);
+            boolean opens = plausible(chunk(exefs, 0x200));
+            if (opens) throw new Refused.Keys("Your keys open this game, but part of the file is not as the game was made: it was changed by a tool, or it is damaged. Make a new copy of the game. (its description read wrong, its list of files right)");
+          }
+          throw wrong(tableClear ? "its description" : "its description and list of files");
+        }
       }
       if (!tableClear) {
         place(exefs, exefs + 0x200, 2, first);
