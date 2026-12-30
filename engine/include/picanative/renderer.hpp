@@ -139,7 +139,7 @@ public:
     uint64_t tex_calls = 0, textures_updated = 0; // updated: in part, in place
     double vertices_time = 0;     // of those: the vertices made on the processor
     uint64_t vertices_worked = 0;
-    uint64_t stores_dropped = 0, gpu_texture_copies = 0, chains_made = 0, unseen = 0, stores_late = 0, loads_late = 0, transfers_late = 0, copies_late = 0, pictures_late = 0; // waits for the GPU spared
+    uint64_t stores_dropped = 0, gpu_texture_copies = 0, chains_made = 0, unseen = 0, outside = 0, stores_late = 0, loads_late = 0, transfers_late = 0, copies_late = 0, pictures_late = 0; // waits for the GPU spared
     double submit_buffers = 0, submit_draws = 0; // of encoding: the buffers made, the draws encoded
     uint64_t submit_bytes = 0, arena_bytes = 0, lut_bytes = 0;
     uint64_t pipelines_warmed = 0;
@@ -325,6 +325,10 @@ private:
   // the programs written out for the kinds of draws met, and which a draw is (draw::Config::straight)
   std::map<std::tuple<uint64_t, uint32_t, std::array<uint32_t, 4>, uint64_t>, vertex_batch::Straight> written_;
   void go_straight(draw::Config& config, const pica::ShaderUnit& vs);
+  struct Kept;
+  // where the arrays asked for there are, for the rest of the draw
+  struct { uint32_t round = 0, at[12]; bool known[12]; } seen_shapes_;
+  template <typename Arrays> bool outside(Kept& kept, const pica::ShaderUnit& vs, const Arrays& arrays);
   const vertex_batch::Straight& written(const draw::Config& config, const pica::ShaderUnit& vs);
   void make_vertices(PendingDraw& d);
   void send_vertices(const float* vertices, uint32_t bytes);
@@ -531,11 +535,16 @@ private:
     uint32_t round = 0;         // the round_ it was last looked at in
     uint32_t wait = 0;          // not looked at again before that one: its content keeps changing
     uint8_t changes = 0;        // times in a row
+    // the box around one of its fields (told apart by where it is, its type and count), if all are numbers
+    struct Box { uint32_t field = 0; bool there = false; float low[4], high[4]; };
+    std::vector<Box> boxes;
   };
   uint32_t shape_at(const Vertices& of);
   void send_shapes();
+  const Shape::Box* box_of(const Vertices& of, uint32_t offset, uint32_t type, uint32_t count);
   void restart_shapes();
   std::unordered_map<Vertices, Shape, Vertices::Hash> shapes_;
+  Shape* shape_found_ = nullptr; // the last one asked for
   std::vector<uint8_t> shapes_added_;          // not sent yet
   wgpu::Buffer shapes_buffer_;
   uint32_t shapes_sent_ = 0, shapes_size_ = 0; // of the buffer: used, whole
@@ -559,6 +568,8 @@ private:
   struct Kept {
     vertex::Layout layout;
     draw::Config config;
+    std::shared_ptr<const vertex_batch::Placing> placing; // for outside()
+    bool placed = false;                                  // whether that is known
     // the pipeline of its own it had, for a tick
     uint64_t tick = 0;
     uint32_t aligned = 0;

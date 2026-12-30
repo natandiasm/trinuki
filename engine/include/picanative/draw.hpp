@@ -80,6 +80,7 @@ struct Config {
   bool straight = false, leaner = false;
   uint32_t booleans = 0, integers[4] = {};
 
+  void position(int (&outputs)[4]) const; // where the vertex program puts it: register times 4 and part, or -1
   uint32_t features() const {
     return (clip_plane ? 1u : 0u) | texture0_type << 1 | (shadow_map ? 16u : 0u) | (premultiplied ? 32u : 0u) | (flat ? 64u : 0u);
   }

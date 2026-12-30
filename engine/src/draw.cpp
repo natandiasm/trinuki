@@ -968,6 +968,11 @@ uint64_t Config::outputs() const {
   return out;
 }
 
+void Config::position(int (&to)[4]) const {
+  const Semantics s = semantics(*this);
+  for (int k = 0; k < 4; ++k) to[k] = s.slots[k].reg < 0 ? -1 : s.slots[k].reg * 4 + s.slots[k].component;
+}
+
 std::string vertex_wgsl(const Config& c, const std::string& program, uint32_t inputs) {
   std::ostringstream w;
   if (c.worked) {

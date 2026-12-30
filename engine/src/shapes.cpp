@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 
@@ -56,6 +57,7 @@ uint32_t Renderer::shape_at(const Vertices& of) {
   if (off) return UINT32_MAX;
   const uint32_t aligned = of.address & ~3u, lead = of.address - aligned, total = align_up(of.size() + lead, 4);
   Shape& s = shapes_[of];
+  shape_found_ = &s;
   if (s.round == round_) return s.at; // memory does not change while a list runs
   if (s.wait > round_) return UINT32_MAX;
   const uint8_t* bytes = memory_.map(aligned, total);
@@ -64,7 +66,7 @@ uint32_t Renderer::shape_at(const Vertices& of) {
   s.round = round_;
   const uint64_t hash = hash_shape(bytes, total);
   if (first || hash != s.hash) {
-    s.hash = hash, s.at = UINT32_MAX;
+    s.hash = hash, s.at = UINT32_MAX, s.boxes.clear();
     if (!first && ++s.changes >= 4) s.changes = 3, s.wait = round_ + 200;
     return UINT32_MAX;
   }
@@ -76,6 +78,32 @@ uint32_t Renderer::shape_at(const Vertices& of) {
   shapes_added_.resize(shapes_added_.size() + room, 0);
   of.spread(bytes + lead, shapes_added_.data() + shapes_added_.size() - room);
   return s.at = at;
+}
+
+// of the array shape_at was just asked for, one of the kept ones
+const Renderer::Shape::Box* Renderer::box_of(const Vertices& of, uint32_t offset, uint32_t type, uint32_t count) {
+  Shape& s = *shape_found_;
+  const uint32_t field = offset << 8 | type << 4 | count;
+  for (const Shape::Box& b : s.boxes)
+    if (b.field == field) return b.there ? &b : nullptr;
+  Shape::Box& box = s.boxes.emplace_back();
+  box.field = field;
+  const uint8_t* from = memory_.map(of.address, of.size());
+  if (!from || !of.count) return nullptr;
+  for (uint32_t k = 0; k < 4; ++k) box.low[k] = box.high[k] = k == 3 ? 1.0f : 0.0f; // the parts it does not have
+  from += offset;
+  for (uint32_t i = 0; i < of.count; ++i, from += of.stride)
+    for (uint32_t k = 0; k < count; ++k) {
+      float v = 0;
+      if (int16_t w; type == vertex::Float) std::memcpy(&v, from + k * 4, 4);
+      else if (type == vertex::Short) std::memcpy(&w, from + k * 2, 2), v = w;
+      else v = type == vertex::Byte ? static_cast<int8_t>(from[k]) : from[k];
+      if (!std::isfinite(v)) return nullptr;
+      if (i == 0) box.low[k] = box.high[k] = v;
+      else box.low[k] = std::min(box.low[k], v), box.high[k] = std::max(box.high[k], v);
+    }
+  box.there = true;
+  return &box;
 }
 
 void Renderer::send_shapes() {

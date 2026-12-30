@@ -558,6 +558,12 @@ Straight straight(const Program& program, const Decided& decided, uint64_t outpu
   return out;
 }
 
+} // namespace picanative::vertex_batch
+
+#include "vertex_place.hpp"
+
+namespace picanative::vertex_batch {
+
 Decided decides(const Program& program, const pica::ShaderUnit& unit) {
   Decided out;
   for (const Instruction& i : program.code) {

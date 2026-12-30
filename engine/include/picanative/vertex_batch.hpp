@@ -35,6 +35,19 @@ struct Straight {
 };
 Straight straight(const Program& program, const Decided& decided, uint64_t outputs);
 
+// The position as so much times each part of one input, plus so much (vertex_place.hpp): `size` is the most that anything
+// on the way to it came to, for how exact it is
+struct Placed {
+  float times[4] = {}, plus = 0, size = 0;
+};
+struct Placing;
+// the way to the four parts of the position (`outputs`: register times 4 and part), or null: not such a program; arrays: a bit for
+// each input that has one
+std::shared_ptr<const Placing> placing(const Program& program, const Decided& decided, uint32_t arrays, const int (&outputs)[4]);
+uint32_t inputs_of(const Placing& of); // those with an array that it reads, a bit each
+// input: the one its amounts are of; largest: how far from 0 the parts of that get; values: the others', the same for every vertex
+bool place(const Placing& of, const float (*uniforms)[4], const float (*values)[4], uint32_t input, const float (&largest)[4], Placed (&position)[4]);
+
 // What one draw's vertices are made of, laid out as the GPU's stages read it: the arrays, draw::DrawUniforms with
 // fill_general's part, and the vertex uniforms (96 vectors, 4 integers' bytes, the booleans)
 struct Work {

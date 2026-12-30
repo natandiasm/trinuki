@@ -2118,6 +2118,60 @@ static uint64_t decided_hash(const pica::ShaderUnit& vs) {
   return h ^ h >> 29;
 }
 
+// Whether all of a draw is outside of the picture: the box its model is in, where the vertex program puts that
+// (vertex_place.hpp), is all on the far side of one of the edges. A game may leave that to the console's GPU, which had
+// little to lose; and one that draws its picture in two halves (Luigi's Mansion 2) names every model for both
+template <typename Arrays> bool Renderer::outside(Kept& kept, const pica::ShaderUnit& vs, const Arrays& arrays) {
+  static const bool never = std::getenv("PN_KEEP_OUTSIDE") != nullptr;
+  seen_shapes_.round = round_, std::fill(std::begin(seen_shapes_.known), std::end(seen_shapes_.known), false);
+  if (never) return false;
+  if (!kept.placed) {
+    kept.placed = true;
+    uint32_t with = 0;
+    for (const vertex::Loader& loader : kept.layout.loaders)
+      for (const vertex::Field& f : loader.fields) with |= 1u << f.input;
+    const vertex_batch::Program& program = *program_for(kept.config.program, vs);
+    int outputs[4];
+    kept.config.position(outputs);
+    kept.placing = vertex_batch::placing(program, vertex_batch::decides(program, vs), with, outputs);
+  }
+  if (!kept.placing) return false;
+  std::optional<Shape::Box> model; // (a copy: they move as others are made)
+  uint32_t input = 16;
+  float values[vertex::kInputRegisters][4]; // those that are the same for every vertex
+  std::memcpy(values, kept.layout.defaults.data(), sizeof values);
+  for (size_t l = 0; l < kept.layout.loaders.size(); ++l)
+    for (const vertex::Field& f : kept.layout.loaders[l].fields) {
+      if (!(vertex_batch::inputs_of(*kept.placing) >> f.input & 1)) continue;
+      const Vertices of = arrays(l);
+      const uint32_t at = shape_at(of);
+      if (l < std::size(seen_shapes_.at)) seen_shapes_.at[l] = at, seen_shapes_.known[l] = true;
+      if (at == UINT32_MAX) return false;
+      const Shape::Box* const box = box_of(of, f.offset, f.type, f.count);
+      if (!box) return false;
+      if (std::memcmp(box->low, box->high, sizeof box->low) == 0) std::memcpy(values[f.input], box->low, sizeof box->low);
+      else if (model) return false;
+      else model = *box, input = f.input;
+    }
+  if (!model) return false;
+  float largest[4];
+  for (int k = 0; k < 4; ++k) largest[k] = std::max(std::fabs(model->low[k]), std::fabs(model->high[k]));
+  vertex_batch::Placed at[4];
+  if (!vertex_batch::place(*kept.placing, reinterpret_cast<const float(*)[4]>(vs.float_uniforms.data()), values, input, largest, at)) return false;
+  // of `part` and so much of w, the most (or the least) that any place in the box comes to
+  const auto beyond = [&](const vertex_batch::Placed& part, float w, bool most) {
+    float sum = part.plus + w * at[3].plus;
+    for (int k = 0; k < 4; ++k) {
+      const float t = part.times[k] + w * at[3].times[k];
+      sum += t * ((t > 0) == most ? model->high[k] : model->low[k]);
+    }
+    const float unsure = (part.size + at[3].size) * 1e-5f; // the GPU's sums are rounded otherwise
+    return most ? sum < -unsure : sum > unsure;
+  };
+  return beyond(at[0], 1, true) || beyond(at[0], -1, false) || beyond(at[1], 1, true) || beyond(at[1], -1, false) ||
+         beyond(at[2], 1, true) || beyond(at[2], 0, false);
+}
+
 void Renderer::record(const pica::State& state, bool indexed, const std::vector<pica::CommandProcessor::Vertex>* immediate, bool handed_on) {
   if (!handed_on && (state.regs[0x229] & 3) == 2) return record_geometry(state, indexed, immediate);
   const pica::ShaderUnit& vs = handed_on ? hand_on() : state.vs;
@@ -2235,6 +2289,25 @@ void Renderer::record(const pica::State& state, bool indexed, const std::vector<
     if (destination == 12 || destination == 13 || (!config.premultiplied && (source == 12 || source == 13)))
       for (int k = 0; k < 3; ++k) d.blend_constant[k] = d.blend_constant[3];
   }
+  // vertices: the arrays from the lowest vertex named to the highest
+  const bool named = indexed && !immediate;
+  uint32_t low = 0, high = 0;
+  if (named) {
+    vertex::indices(state, memory_, names_);
+    low = UINT32_MAX;
+    for (const uint32_t name : names_) low = std::min(low, name), high = std::max(high, name);
+    if (low > high) low = high = 0;
+  } else if (!immediate) {
+    low = r[0x22A], high = low + count - 1;
+  }
+  const auto vertices_of = [&](size_t l) {
+    const auto& loader = layout.loaders[l];
+    return Vertices{layout.base + loader.offset + low * loader.stride, loader.stride, loader.size, high - low + 1};
+  };
+  if (kept && outside(*kept, vs, vertices_of)) {
+    ++stats_.outside;
+    return;
+  }
   // textures first: one drawn into in this command list writes the pending
   // draws back to memory, which starts the arenas over
   d.layered = config.layered();
@@ -2277,21 +2350,6 @@ void Renderer::record(const pica::State& state, bool indexed, const std::vector<
     config.aligned = 1;
     du.loaders[0][2] = attributes * 16;
   }
-  // vertices: the arrays from the lowest vertex named to the highest
-  const bool named = indexed && !immediate;
-  uint32_t low = 0, high = 0;
-  if (named) {
-    vertex::indices(state, memory_, names_);
-    low = UINT32_MAX;
-    for (const uint32_t name : names_) low = std::min(low, name), high = std::max(high, name);
-    if (low > high) low = high = 0;
-  } else if (!immediate) {
-    low = r[0x22A], high = low + count - 1;
-  }
-  const auto vertices_of = [&](size_t l) {
-    const auto& loader = layout.loaders[l];
-    return Vertices{layout.base + loader.offset + low * loader.stride, loader.stride, loader.size, high - low + 1};
-  };
   const auto array = [&](size_t l, auto&& place) {
     return (this->*place)(vertices_of(l));
   };
@@ -2299,7 +2357,7 @@ void Renderer::record(const pica::State& state, bool indexed, const std::vector<
   uint32_t places[12];
   d.shapes = !immediate && !layout.loaders.empty() && layout.loaders.size() <= std::size(places);
   for (size_t l = 0; l < layout.loaders.size() && d.shapes; ++l)
-    d.shapes = (places[l] = array(l, &Renderer::shape_at)) != UINT32_MAX;
+    d.shapes = (places[l] = kept && seen_shapes_.round == round_ && seen_shapes_.known[l] ? seen_shapes_.at[l] : array(l, &Renderer::shape_at)) != UINT32_MAX;
   for (size_t l = 0; l < layout.loaders.size() && !immediate; ++l) {
     const auto& loader = layout.loaders[l];
     const uint32_t at = d.shapes ? places[l] : array(l, &Renderer::arena_copy);
