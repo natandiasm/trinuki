@@ -150,6 +150,7 @@ public:
     uint64_t frames_kept = 0, frames_whole = 0, between = 0; // between.cpp: seen, those that can be drawn again, pictures made
     uint64_t draws_alike = 0; // set up as an earlier one
     uint64_t surfaces_dropped = 0, pipelines_dropped = 0; // upkeep.cpp: unused for long
+    uint64_t pipelines_lightened = 0; // made again from the disk (Renderer::lighten)
     uint64_t stores_merged = 0; // write-backs over bytes the game had changed since (kept)
   };
   const Stats& stats() const { return stats_; }
@@ -357,6 +358,13 @@ private:
   bool askers_end_ = false;
   void ask(const std::string& id, std::function<wgpu::Future()> how);
   void take_asked(); // warming_ gets the futures
+  // Compiled in this run, not read from the disk: a phone's driver keeps close to a megabyte of its compiler's work with
+  // each for as long as it lives, a tenth of that with one read back. Those are made again, from the disk, one at a time
+  // when nothing else is to be made, and take the first one's place
+  std::deque<std::pair<Recipe, double>> heavy_; // and the milliseconds it took
+  std::string lightening_;                      // the one under way
+  bool lighten_ = true;                         // until one takes as long as the first time: this disk has none of them
+  void lighten();
   wgpu::ShaderModule shared_module(const std::string& text);
   void forget_modules();
   struct Described;

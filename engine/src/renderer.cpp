@@ -1615,6 +1615,8 @@ void Renderer::read_pace() {
   for (uint64_t of; in.read(reinterpret_cast<char*>(&of), 8);) wholes_made_.insert(of);
 }
 
+constexpr double kHeavy = 80; // milliseconds: one from the disk takes 10 to 70
+
 // on Dawn's threads; the draws that need it wait for it (pipeline())
 void Renderer::start_pipeline(const Recipe& recipe, bool quiet) {
   if (warming_.count(recipe.id)) return;
@@ -1630,13 +1632,14 @@ void Renderer::start_pipeline(const Recipe& recipe, bool quiet) {
   const std::string id = recipe.id, source = recipe.vertex + recipe.fragment;
   const bool whole = !recipe.fragment.empty() && !recipe.state.empty() && can_be_halved(id);
   const auto since = std::chrono::steady_clock::now();
-  const auto finished = [this, id, source, making, since, quiet, whole](bool made, wgpu::StringView message) {
+  const auto finished = [this, id, source, making, since, quiet, whole, recipe](bool made, wgpu::StringView message) {
     // PN_LOG_SLOW: told as it is, this one among those compiling, for the app to show
     static const bool log = std::getenv("PN_LOG_SLOW") != nullptr;
     const double took = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - since).count();
     if (log && !quiet) std::fprintf(stderr, "[picanative] pipeline ready after %.0f ms (%zu compiling)\n", took, compiling_.size());
     compiling_.erase(id), ++pipelines_made_;
     if (whole && made) learn_pace(id, took / 1000);
+    if (made && lighten_ && took > kHeavy) heavy_.emplace_back(recipe, took);
     std::error_code ignored;
     if (making_.erase(making)) std::filesystem::remove(making, ignored);
     if (const std::string name = making.filename().string(); suspects_.erase(name)) std::filesystem::remove(gpu::cache_dir() / ("suspect-" + name), ignored);
@@ -1656,6 +1659,43 @@ void Renderer::start_pipeline(const Recipe& recipe, bool quiet) {
           pipelines_[id] = {std::move(ready), tick_};
         });
   });
+}
+
+void Renderer::lighten() {
+  static const bool off = std::getenv("PN_KEEP_HEAVY") != nullptr;
+  lightening_.clear();
+  while (!heavy_.empty()) {
+    auto [recipe, first] = std::move(heavy_.front());
+    heavy_.pop_front();
+    const auto made = pipelines_.find(recipe.id);
+    if (off || !lighten_ || made == pipelines_.end() || !made->second.pipeline) continue;
+    // Dawn hands out the one it has for the same texts; for the driver, and in the disk's cache, these are still the same
+    // (one of the two is enough, and many share a vertex stage: less for that cache to hold)
+    recipe.vertex += "\n// again\n";
+    lightening_ = recipe.id;
+    const gpu::LowPriorityThreads low;
+    const auto since = std::chrono::steady_clock::now();
+    ask(recipe.id, [this, recipe, first, since] {
+      Described d;
+      return gpu_.device.CreateRenderPipelineAsync(
+          describe(recipe, d), wgpu::CallbackMode::WaitAnyOnly,
+          [this, id = recipe.id, first, since](wgpu::CreatePipelineAsyncStatus status, wgpu::RenderPipeline ready, wgpu::StringView) {
+            const double took = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - since).count();
+            if (took > first / 2 && took > 200) lighten_ = false;
+            static const bool log = std::getenv("PN_LOG_SLOW") != nullptr;
+            if (log) std::fprintf(stderr, "[picanative] made again from the disk in %.0f ms (%.0f at first)\n", took, first);
+            const auto at = pipelines_.find(id);
+            if (status != wgpu::CreatePipelineAsyncStatus::Success || at == pipelines_.end()) return;
+            const wgpu::RenderPipeline heavy = std::exchange(at->second.pipeline, std::move(ready));
+            for (auto& [shape, k] : kept_) {
+              if (k.pipeline.Get() == heavy.Get()) k.pipeline = at->second.pipeline;
+              if (k.stand_in.Get() == heavy.Get()) k.stand_in = at->second.pipeline;
+            }
+            ++stats_.pipelines_lightened, settled_ = false;
+          });
+    });
+    return;
+  }
 }
 
 void Renderer::pump_pipelines() {
@@ -1705,6 +1745,7 @@ void Renderer::pump_pipelines() {
     if (suspect && !warming_.empty()) return;
   }
   if (!ahead_ && queued_.empty() && warming_.empty()) start_later();
+  if (!ahead_ && queued_.empty() && warming_.empty()) lighten();
   tell_left();
 }
 
@@ -1712,7 +1753,7 @@ void Renderer::pump_pipelines() {
 void Renderer::tell_left() {
   static const bool log = std::getenv("PN_LOG_SLOW") != nullptr;
   if (!log || ahead_) return;
-  const size_t left = std::max(compiling_.size(), warming_.size()) + later_.size();
+  const size_t left = std::max(compiling_.size(), warming_.size() - warming_.count(lightening_)) + later_.size();
   const auto now = std::chrono::steady_clock::now();
   if (left == left_told_ && (left == 0 || now - left_at_ < std::chrono::seconds(1))) return;
   if (left != 0 && now - left_at_ < std::chrono::milliseconds(250)) return;

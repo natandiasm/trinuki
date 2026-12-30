@@ -208,12 +208,12 @@ void Renderer::tell_memory() {
   for (const auto& [place, p] : previous_) copies += p.bytes.size();
   const auto dawn = dawn::native::ComputeEstimatedMemoryUsageInfo(gpu_.device.Get());
   const auto heaps = dawn::native::GetAllocatorMemoryInfo(gpu_.device.Get());
-  char text[400];
+  char text[480];
   std::snprintf(text, sizeof text, "%zu surfaces %.1f MB (%llu dropped), %zu for pictures between %.1f MB, %zu textures %.1f MB (%.1f MB "
-                "to compare), %zu pipelines (%zu later, %llu dropped); Dawn's textures %.1f MB, buffers %.1f MB, in heaps of %.1f MB",
+                "to compare), %zu pipelines (%zu later, %llu dropped, %llu lightened); Dawn's textures %.1f MB, buffers %.1f MB, in heaps of %.1f MB",
                 surfaces_.size(), megabytes(surfaces), static_cast<unsigned long long>(stats_.surfaces_dropped),
                 between_ ? between_->shadows.size() : 0, megabytes(shadows), textures_.size(), megabytes(textures),
-                megabytes(copies), pipelines_.size(), later_.size(), static_cast<unsigned long long>(stats_.pipelines_dropped),
+                megabytes(copies), pipelines_.size(), later_.size(), static_cast<unsigned long long>(stats_.pipelines_dropped), static_cast<unsigned long long>(stats_.pipelines_lightened),
                 megabytes(dawn.texturesUsage), megabytes(dawn.buffersUsage), megabytes(heaps.totalAllocatedMemory));
   // the process is looked at on a thread: the system takes its time over it
   const gpu::LowPriorityThreads low;
