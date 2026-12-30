@@ -308,10 +308,11 @@ private:
   void learn_pace(const std::string& id, double seconds);
   void read_pace();
   bool probing() const;
-  enum class Weighed { Not, Halves, Done } weighed_ = Weighed::Not; // which draws faster (weigh)
+  enum class Weighed { Not, Halves, Again, Done } weighed_ = Weighed::Not; // which draws faster (weigh)
   bool weighed_kept_ = false;                                       // the halves, found out
+  std::chrono::steady_clock::time_point weighed_until_{};
   std::chrono::steady_clock::time_point weighed_at_{};
-  double weighed_wait_ = 0, weighed_rate_ = 0;
+  double weighed_wait_ = 0, weighed_rate_ = 0, weighed_halves_ = 0;
   uint64_t weighed_draws_ = 0;
   uint64_t weighed_made_ = 0;
   void weigh();

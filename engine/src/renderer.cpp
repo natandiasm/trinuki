@@ -1474,17 +1474,23 @@ void Renderer::weigh() {
     if (log) std::fprintf(stderr, "[picanative] the GPU waited for %.0f%% of the time, %.0f draws a second: in two halves, to compare\n", share * 100, rate);
     return;
   }
-  const bool better = rate > weighed_rate_ * 1.1;
-  if (log) std::fprintf(stderr, "[picanative] in two halves %.0f draws a second, whole %.0f: %s\n", rate, weighed_rate_, better ? "halves" : "whole");
+  if (weighed_ == Weighed::Halves) {
+    weighed_halves_ = rate, weighed_ = Weighed::Again, kept_.clear();
+    return;
+  }
+  const bool better = weighed_halves_ > std::max(weighed_rate_, rate) * 1.25;
+  if (log) std::fprintf(stderr, "[picanative] in two halves %.0f draws a second, whole %.0f before and %.0f after: %s\n", weighed_halves_, weighed_rate_, rate, better ? "halves" : "whole");
   if (better) {
-    std::ofstream(gpu::cache_dir() / "halves-straight") << "faster\n";
+    weighed_ = Weighed::Halves, kept_.clear();
     weighed_kept_ = true;
+    weighed_until_ = now + std::chrono::seconds(60);
   } else {
     weighed_ = Weighed::Done, kept_.clear();
   }
 }
 
 void Renderer::spare_gpu() {
+  if (weighed_kept_ && weighed_ == Weighed::Halves && std::chrono::steady_clock::now() > weighed_until_) weighed_kept_ = false, weighed_ = Weighed::Not, kept_.clear(); // weighed again from here
   if (!weighed_kept_) weigh();
   static const bool never = std::getenv("PN_KEEP_SCALE") != nullptr;
   if (never) return;
@@ -1576,7 +1582,7 @@ void Renderer::set_async_pipelines(bool on, bool wait) {
   read_pace();
   std::error_code error;
   std::filesystem::create_directories(gpu::cache_dir(), error);
-  for (const char* earlier : {"pace-aside", "pace", "halves"}) std::filesystem::remove(gpu::cache_dir() / earlier, error); // versions'
+  for (const char* earlier : {"pace-aside", "pace", "halves", "halves-straight"}) std::filesystem::remove(gpu::cache_dir() / earlier, error); // versions'
   for (const auto& entry : std::filesystem::directory_iterator(gpu::cache_dir(), error))
     if (const std::string name = entry.path().filename().string(); name.starts_with("suspect-")) suspects_.insert(name.substr(8));
     else if (name.starts_with("making-")) refused_.insert(name);
@@ -1621,7 +1627,6 @@ void Renderer::read_pace() {
   std::ifstream(gpu::cache_dir() / "pace-straight") >> said;
   static const char* asked = std::getenv("PN_PACE"); // slow, fast: as if it had been found so
   if (asked && *asked) said = asked;
-  if (std::filesystem::exists(gpu::cache_dir() / "halves-straight")) weighed_ = Weighed::Halves, weighed_kept_ = true;
   pace_ = said == "slow" ? Pace::Slow : said == "fast" ? Pace::Fast : Pace::Unknown;
   std::ifstream in(gpu::cache_dir() / "wholes", std::ios::binary);
   for (uint64_t of; in.read(reinterpret_cast<char*>(&of), 8);) wholes_made_.insert(of);
