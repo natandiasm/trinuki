@@ -270,10 +270,23 @@ std::string lighting_function(const Config& c) {
     const uint32_t number = c.light_slots >> (slot * 4) & 7;
     const std::string L = "dr.lights[" + std::to_string(slot) + "]";
     w << "  {\n";
-    w << "    let light_vector = " << (directional ? L + "[5].xyz" : "normalize(" + L + "[4].xyz + view)") << ";\n";
-    if (needs_half) w << "    let half_v = norm_view + light_vector;\n    let half_unit = normalize(half_v);\n";
-    else w << "    let half_v = vec3f(0.0);\n    let half_unit = vec3f(0.0);\n";
-    if (distance) {
+    // Of several lights a pixel is out of reach of most (too far, outside the cone), and some give no highlights at all:
+    // nothing more is worked out for those. A game with eight in every material has the GPU do little else otherwise
+    const bool spare = c.light_count > 1 && !(slot == c.light_count - 1 && fresnel.on);
+    const auto halves = [&] {
+      if (needs_half) w << "    let half_v = norm_view + light_vector;\n    let half_unit = normalize(half_v);\n";
+      else w << "    let half_v = vec3f(0.0);\n    let half_unit = vec3f(0.0);\n";
+    };
+    const std::string vector = directional ? L + "[5].xyz" : "normalize(" + L + "[4].xyz + view)";
+    if (!spare) {
+      w << "    let light_vector = " << vector << ";\n";
+      halves();
+    }
+    if (distance && spare) {
+      w << "    let place = clamp(" << L << "[7].y * length(" << L << "[4].xyz + view) + " << L << "[7].x, 0.0, 1.0);\n";
+      w << "    let dentry = clamp(floor(place * 256.0), 0.0, 255.0);\n";
+      w << "    let attenuation = lut(" << u(kDistance + number) << ", u32(dentry), place * 256.0 - dentry);\n";
+    } else if (distance) {
       w << "    let offset = -view - " << L << "[4].xyz;\n";
       w << "    let place = clamp(" << L << "[7].y * length(offset) + " << L << "[7].x, 0.0, 1.0);\n";
       w << "    let dentry = clamp(floor(place * 256.0), 0.0, 255.0);\n";
@@ -300,7 +313,25 @@ std::string lighting_function(const Config& c) {
       }
       return f(l.scale) + " * " + e;
     };
-    w << "    let spot = " << (spotlight ? value(spot, u(kSpotlight + number)) : "1.0") << ";\n";
+    if (spare) {
+      const bool with_half = spotlight && (spot.input == 0 || spot.input == 1 || spot.input == 5);
+      if (distance) w << "    if (attenuation != 0.0) {\n";
+      w << "    let light_vector = " << vector << ";\n";
+      if (with_half) halves();
+      w << "    let spot = " << (spotlight ? value(spot, u(kSpotlight + number)) : "1.0") << ";\n";
+      if (spotlight) w << "    if (spot != 0.0) {\n";
+      if (!with_half) halves();
+      w << "    var specular0 = " << L << "[0].xyz;\n    var specular1 = " << L << "[1].xyz;\n";
+      if (d0.on) w << "    if (any(specular0 != vec3f(0.0))) { specular0 = specular0 * " << value(d0, u(kDistribution0)) << "; }\n";
+      if (d1.on || reflect[0].on || reflect[1].on || reflect[2].on) {
+        w << "    if (any(specular1 != vec3f(0.0))) {\n";
+        w << "      let red = " << (reflect[0].on ? value(reflect[0], u(kReflectRed)) : "1.0") << ";\n";
+        w << "      let refl = vec3f(red, " << (reflect[1].on ? value(reflect[1], u(kReflectGreen)) : "red") << ", "
+          << (reflect[2].on ? value(reflect[2], u(kReflectBlue)) : "red") << ");\n";
+        w << "      specular1 = " << (d1.on ? value(d1, u(kDistribution1)) : "1.0") << " * refl * specular1;\n    }\n";
+      }
+    } else {
+      w << "    let spot = " << (spotlight ? value(spot, u(kSpotlight + number)) : "1.0") << ";\n";
     w << "    let d0 = " << (d0.on ? value(d0, u(kDistribution0)) : "1.0") << ";\n";
     w << "    let red = " << (reflect[0].on ? value(reflect[0], u(kReflectRed)) : "1.0") << ";\n";
     w << "    let refl = vec3f(red, " << (reflect[1].on ? value(reflect[1], u(kReflectGreen)) : "red") << ", "
@@ -308,6 +339,7 @@ std::string lighting_function(const Config& c) {
     w << "    let d1 = " << (d1.on ? value(d1, u(kDistribution1)) : "1.0") << ";\n";
     w << "    var specular0 = " << L << "[0].xyz * d0;\n";
     w << "    var specular1 = d1 * refl * " << L << "[1].xyz;\n";
+    }
     if (slot == c.light_count - 1 && fresnel.on) {
       w << "    let fresnel = " << value(fresnel, u(kFresnel)) << ";\n";
       if (fresnel_primary) w << "    diffuse_sum.w = fresnel;\n";
@@ -328,6 +360,8 @@ std::string lighting_function(const Config& c) {
     w << "    diffuse_sum = vec4f(diffuse_sum.xyz + diffuse" << (sp ? " * shadow.xyz" : "") << ", diffuse_sum.w);\n";
     w << "    specular_sum = vec4f(specular_sum.xyz + specular" << (ss ? " * shadow.xyz" : "")
       << ", specular_sum.w);\n";
+    if (spare && spotlight) w << "    }\n";
+    if (spare && distance) w << "    }\n";
     w << "  }\n";
   }
   if (shadow && shadow_alpha) {
@@ -605,7 +639,7 @@ std::vector<uint32_t> Config::key() const {
   for (const Field& field : fields) k.insert(k.end(), {field.offset, field.type, field.count, field.input});
   k.insert(k.end(), {aligned, plain_depth, upside_down, textures, texture0_projected, texture2_coord1, anisotropy});
   for (int s = 0; s < 6; ++s) k.insert(k.end(), {tev[s][0], tev[s][1], tev[s][2], tev_scale[s]});
-  k.insert(k.end(), {buffer_update, alpha_test, fog, fog_flip, lighting, light_count, light_tables, light_config0,
+  k.insert(k.end(), {buffer_update, alpha_test, fog, fog_flip, lighting, light_count | (light_count > 1 ? 0x100u : 0u) /* their text since (spare) */, light_tables, light_config0,
                      light_config1});
   k.insert(k.end(), light_flags, light_flags + 8);
   k.insert(k.end(), {lut_absolute, lut_input, lut_scale, logic_mode, blend, color_mask, depth_test, depth_write,
