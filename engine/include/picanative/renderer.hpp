@@ -202,6 +202,7 @@ private:
     size_t arena_bytes, lut_bytes;
     const uint8_t *arena_data, *uniform_data; // the same, for the processor
     const float* made;                        // the draws' vertices, sent already; null: to be made
+    wgpu::Buffer shapes;                      // instead of the arena, for the arrays of the draws marked so
   };
   void encode_draws(const wgpu::CommandEncoder& encoder, const std::vector<PendingDraw>& draws, const DrawBuffers& with);
   // what the GPU drew over a range goes to memory; with forget, the surfaces
@@ -505,6 +506,25 @@ private:
   std::vector<uint32_t> names_;     // record()'s: the vertices an index buffer names
   size_t arena_most_ = 0;           // the largest submit's since the last upkeep
   std::unordered_map<uint64_t, uint32_t> arena_known_; // (address << 32 | bytes) -> where it is in the arena
+  // The vertex arrays found the same as the time before stay on the GPU, in a buffer only added to (shapes.cpp): most
+  // of what a game draws has the shape it had in the last picture
+  struct Shape {
+    uint64_t hash = 0;
+    uint32_t at = UINT32_MAX;   // where it is in the buffer, or not there
+    uint32_t round = 0;         // the round_ it was last looked at in
+    uint32_t wait = 0;          // not looked at again before that one: its content keeps changing
+    uint8_t changes = 0;        // times in a row
+  };
+  uint32_t shape_at(uint32_t address, uint32_t size);
+  void send_shapes();
+  void restart_shapes();
+  std::unordered_map<uint64_t, Shape> shapes_; // by (address << 32 | bytes)
+  std::vector<uint8_t> shapes_added_;          // not sent yet
+  wgpu::Buffer shapes_buffer_;
+  uint32_t shapes_sent_ = 0, shapes_size_ = 0; // of the buffer: used, whole
+  uint32_t round_ = 1;                         // command lists run and submits made
+  uint32_t shapes_since_ = 0;                  // the one this buffer was started in
+  bool shapes_full_ = false;
   std::vector<float> luts_;         // lookup tables, vec2 entries: those not sent yet
   wgpu::Buffer luts_buffer_;        // all of them on the GPU (kLutCapacity floats), luts_uploaded_ of them sent
   size_t luts_uploaded_ = 0;

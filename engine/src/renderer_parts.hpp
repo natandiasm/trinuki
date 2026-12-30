@@ -86,6 +86,7 @@ struct Renderer::PendingDraw {
   bool clear = false;        // not a draw: fill color (or depth, stencil_reference) on the GPU
   double clear_color[4] = {};
   uint32_t vs_offset, draw_offset, vertex_count;
+  bool shapes = false;               // its arrays are in the shapes' buffer (shapes.cpp), not in the arena
   uint32_t first_index = UINT32_MAX; // in the arena's 32-bit words: the vertices' numbers, or none (in order)
   bool wide = false;                 // 32-bit ones
   wgpu::TextureView views[3];

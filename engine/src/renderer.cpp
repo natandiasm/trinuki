@@ -367,6 +367,7 @@ void Renderer::command_list(uint32_t address, uint32_t size) {
     }
   }
   processor_.run(address, size);
+  ++round_;
   if (cached_) {
     // the draws wait for whatever needs their picture (a transfer, a read): a frame sent as many lists is then one
     // pass over each buffer, where a GPU that draws by tiles would bring them in and out of its tiles for each list
@@ -2286,11 +2287,18 @@ void Renderer::record(const pica::State& state, bool indexed, const std::vector<
   } else if (!immediate) {
     low = r[0x22A], high = low + count - 1;
   }
+  const auto array = [&](size_t l, auto&& place) {
+    const auto& loader = layout.loaders[l];
+    return (this->*place)(layout.base + loader.offset + low * loader.stride, (high - low) * loader.stride + loader.size);
+  };
+  // on the GPU already, or copied; all of a draw's from one buffer
+  uint32_t places[12];
+  d.shapes = !immediate && !layout.loaders.empty() && layout.loaders.size() <= std::size(places);
+  for (size_t l = 0; l < layout.loaders.size() && d.shapes; ++l)
+    d.shapes = (places[l] = array(l, &Renderer::shape_at)) != UINT32_MAX;
   for (size_t l = 0; l < layout.loaders.size() && !immediate; ++l) {
     const auto& loader = layout.loaders[l];
-    const uint32_t first = layout.base + loader.offset + low * loader.stride;
-    const uint32_t span = (high - low) * loader.stride + loader.size;
-    const uint32_t at = arena_copy(first, span);
+    const uint32_t at = d.shapes ? places[l] : array(l, &Renderer::arena_copy);
     du.loaders[l][0] = at;
     if (at % 4 == 0 && loader.stride % 4 == 0 && l < 12 && config.loader_fields[l]) config.aligned |= 1u << l;
     du.loaders[l][1] = loader.stride;
@@ -2437,6 +2445,10 @@ void Renderer::record(const pica::State& state, bool indexed, const std::vector<
   }
 
   if (d.program) d.vertices = named ? high - low + 1 : count;
+  if (d.program && d.shapes) { // the processor takes them from the arena
+    for (size_t l = 0; l < layout.loaders.size(); ++l) du.loaders[l][0] = array(l, &Renderer::arena_copy);
+    d.shapes = false;
+  }
   if (between_) d.reads = &reads_of(config.program, vs);
   // the uniform blocks; one the same as the last draw's is that one again (consecutive draws often share
   // all their constants): less to copy and to send
@@ -2662,19 +2674,22 @@ void Renderer::encode_draws(const wgpu::CommandEncoder& encoder, const std::vect
   };
 
   // the buffers' group, the same for every draw of this submit (dynamic
-  // offsets), made at the first draw (a submit of clears has no uniforms)
-  wgpu::BindGroup buffers;
-  auto make_buffers = [&] {
+  // offsets), made at the first draw (a submit of clears has no uniforms); and those with the shapes' in the arena's place
+  wgpu::BindGroup groups[2];
+  auto buffers = [&](bool shapes) -> const wgpu::BindGroup& {
+    wgpu::BindGroup& group = groups[shapes];
+    if (group) return group;
     wgpu::BindGroupEntry e[4] = {};
     e[0].binding = 0, e[0].buffer = with.uniforms, e[0].size = kVsUniformsSize;
     e[1].binding = 1, e[1].buffer = with.uniforms, e[1].size = sizeof(draw::DrawUniforms);
     e[2].binding = 2, e[2].buffer = with.arena, e[2].size = align_up(static_cast<uint32_t>(std::max<size_t>(with.arena_bytes, 16)), 16);
+    if (shapes) e[2].buffer = with.shapes, e[2].size = with.shapes.GetSize();
     e[3].binding = 3, e[3].buffer = with.luts, e[3].size = align_up(static_cast<uint32_t>(std::max<size_t>(with.lut_bytes, 16)), 16);
     wgpu::BindGroupDescriptor bd{};
     bd.layout = layout_;
     bd.entryCount = 4;
     bd.entries = e;
-    buffers = gpu_.device.CreateBindGroup(&bd);
+    return group = gpu_.device.CreateBindGroup(&bd);
   };
 
   const auto count = [&](const PendingDraw& d) {
@@ -2745,10 +2760,9 @@ void Renderer::encode_draws(const wgpu::CommandEncoder& encoder, const std::vect
       }
       if (clocked) count(d);
       if (d.program) pass.SetVertexBuffer(0, worked_, places[static_cast<size_t>(&d - draws.data())], d.vertices * draw::kWorkedVectors * 16);
-      if (!buffers) make_buffers();
       const uint32_t offsets[2] = {d.vs_offset, d.draw_offset};
       pass.SetPipeline(d.pipeline);
-      pass.SetBindGroup(0, buffers, 2, offsets);
+      pass.SetBindGroup(0, buffers(d.shapes), 2, offsets);
       pass.SetBindGroup(1, texture_group(d.views, d.samplers, d.layered));
       pass.SetBindGroup(2, d.color->shadow_group);
       pass.SetScissorRect(d.scissor[0], d.scissor[1], d.scissor[2], d.scissor[3]);
@@ -2767,10 +2781,9 @@ void Renderer::encode_draws(const wgpu::CommandEncoder& encoder, const std::vect
     }
     // what changed since the last draw of this pass, and only that (Dawn checks every call)
     if (!last || last->pipeline.Get() != d.pipeline.Get()) pass.SetPipeline(d.pipeline);
-    if (!buffers) make_buffers();
-    if (!last || last->vs_offset != d.vs_offset || last->draw_offset != d.draw_offset) {
+    if (!last || last->shapes != d.shapes || last->vs_offset != d.vs_offset || last->draw_offset != d.draw_offset) {
       const uint32_t offsets[2] = {d.vs_offset, d.draw_offset};
-      pass.SetBindGroup(0, buffers, 2, offsets);
+      pass.SetBindGroup(0, buffers(d.shapes), 2, offsets);
     }
     bool same_textures = last != nullptr;
     for (int u = 0; u < 3 && same_textures; ++u)
@@ -2833,6 +2846,7 @@ void Renderer::submit(const std::vector<Surface*>& back) {
     luts_uploaded_ += added_luts;
     luts_.clear();
     luts = luts_buffer_;
+    send_shapes();
     uniforms = make_buffer(gpu_, uniforms_.data(), uniforms_.size(), wgpu::BufferUsage::Uniform);
   }
   const auto draws_start = std::chrono::steady_clock::now();
@@ -2845,7 +2859,7 @@ void Renderer::submit(const std::vector<Surface*>& back) {
     vertices_.finish();
     send_vertices(made_vertices_.data(), made_bytes_);
   }
-  encode_draws(encoder, pending_, {arena, luts, uniforms, arena_.size(), luts_held() * 4, arena_.data(), uniforms_.data(), made_vertices_.data()});
+  encode_draws(encoder, pending_, {arena, luts, uniforms, arena_.size(), luts_held() * 4, arena_.data(), uniforms_.data(), made_vertices_.data(), shapes_buffer_});
   const bool timed = clock_ && std::exchange(clock_->recording, false) && !clock_->passes.empty();
   if (timed) {
     encoder.ResolveQuerySet(clock_->times, 0, static_cast<uint32_t>(clock_->passes.size()) * 2, clock_->resolved, 0);
@@ -2909,7 +2923,7 @@ void Renderer::submit(const std::vector<Surface*>& back) {
     if (rb.surface->pending && on_pending) rb.surface->pending = false, on_pending(rb.surface->address, rb.surface->bytes(), false);
   }
 
-  if (between_ && !pending_.empty()) keep_draws({arena, luts, uniforms, arena_.size(), luts_held() * 4, nullptr, nullptr, nullptr});
+  if (between_ && !pending_.empty()) keep_draws({arena, luts, uniforms, arena_.size(), luts_held() * 4, nullptr, nullptr, nullptr, shapes_buffer_});
   pending_.clear();
   arena_most_ = std::max(arena_most_, arena_.size());
   arena_.clear();
@@ -2920,7 +2934,8 @@ void Renderer::submit(const std::vector<Surface*>& back) {
   uniforms_.clear();
   made_bytes_ = 0, last_made_.program = nullptr;
   last_vs_offset_ = last_draw_offset_ = UINT32_MAX;
-  arena_known_.clear();
+  arena_known_.clear(), ++round_; // what was drawn may have gone to memory
+  if (shapes_full_) restart_shapes(); // no draw waiting names a place in it
 }
 
 void Renderer::waited_for(uint32_t address, double seconds) {

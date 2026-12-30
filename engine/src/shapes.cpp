@@ -1,0 +1,94 @@
+// The vertex arrays that stay on the GPU from one picture to the next.
+//
+// A game keeps its models in memory and names them again in every picture. Copied into each submit they were most of what
+// went to the GPU, 6 to 8 MB a picture in a game with rich scenes, 98 % of it the same as the time before. An array seen
+// twice with the same content is put in a buffer here and only looked at (hashed) from then on. One that changes is copied
+// as ever, and not looked at for a while when it keeps changing. The buffer is only added to: what is in it is never
+// written over, so draws waiting, on their way or kept (between.cpp) can go on reading it; full, a new one takes its place.
+#include "renderer_parts.hpp"
+
+#include <algorithm>
+#include <bit>
+#include <cstdlib>
+#include <cstring>
+
+namespace picanative {
+
+namespace {
+
+constexpr uint32_t kFirst = 4u << 20;
+
+// Not the textures' hash: there two words with only their highest bit flipped can undo each other, and in vertices that
+// bit is a sign
+uint64_t hash_shape(const uint8_t* data, size_t size) {
+  constexpr uint64_t kTimes = 0x9E3779B185EBCA87ull;
+  uint64_t lane[4] = {size, 0x9E3779B97F4A7C15ull, 0xBF58476D1CE4E5B9ull, 0x94D049BB133111EBull};
+  size_t i = 0;
+  for (; i + 32 <= size; i += 32) {
+    uint64_t w[4];
+    std::memcpy(w, data + i, 32);
+    for (int k = 0; k < 4; ++k) lane[k] = std::rotl(lane[k] ^ w[k], 29) * kTimes;
+  }
+  for (int k = 0; i < size; i += 4, k = (k + 1) & 3) { // whole words: arena_copy's rounding
+    uint32_t w;
+    std::memcpy(&w, data + i, 4);
+    lane[k] = std::rotl(lane[k] ^ w, 29) * kTimes;
+  }
+  uint64_t hash = 0;
+  for (const uint64_t l : lane) hash = std::rotl(hash ^ l ^ (l >> 32), 27) * kTimes;
+  return hash ^ (hash >> 29);
+}
+
+} // namespace
+
+// where an array is in the shapes' buffer, or UINT32_MAX: to be copied into the arena
+uint32_t Renderer::shape_at(uint32_t address, uint32_t size) {
+  static const bool off = std::getenv("PN_NO_SHAPES") != nullptr;
+  if (off) return UINT32_MAX;
+  const uint32_t aligned = address & ~3u, lead = address - aligned, total = align_up(size + lead, 4);
+  Shape& s = shapes_[uint64_t{aligned} << 32 | total];
+  if (s.round == round_) return s.at == UINT32_MAX ? s.at : s.at + lead; // memory does not change while a list runs
+  if (s.wait > round_) return UINT32_MAX;
+  const uint8_t* bytes = memory_.map(aligned, total);
+  if (!bytes) return UINT32_MAX;
+  const bool first = s.round == 0;
+  s.round = round_;
+  const uint64_t hash = hash_shape(bytes, total);
+  if (first || hash != s.hash) {
+    s.hash = hash, s.at = UINT32_MAX;
+    if (!first && ++s.changes >= 4) s.changes = 3, s.wait = round_ + 200;
+    return UINT32_MAX;
+  }
+  s.changes = 0;
+  if (s.at != UINT32_MAX) return s.at + lead;
+  const uint32_t at = shapes_sent_ + static_cast<uint32_t>(shapes_added_.size()), room = align_up(total, 16);
+  if (!shapes_size_) shapes_size_ = kFirst, shapes_since_ = round_;
+  if (at + room > shapes_size_ || shapes_.size() > 1u << 15) return shapes_full_ = true, UINT32_MAX;
+  shapes_added_.insert(shapes_added_.end(), bytes, bytes + total);
+  shapes_added_.resize(shapes_added_.size() + room - total, 0);
+  return (s.at = at) + lead;
+}
+
+void Renderer::send_shapes() {
+  if (shapes_added_.empty()) return;
+  if (!shapes_buffer_) {
+    wgpu::BufferDescriptor bd{};
+    bd.size = shapes_size_;
+    bd.usage = wgpu::BufferUsage::Storage | wgpu::BufferUsage::CopyDst;
+    shapes_buffer_ = gpu_.device.CreateBuffer(&bd);
+  }
+  gpu_.queue.WriteBuffer(shapes_buffer_, shapes_sent_, shapes_added_.data(), shapes_added_.size());
+  shapes_sent_ += static_cast<uint32_t>(shapes_added_.size());
+  shapes_added_.clear();
+}
+
+// full: a new buffer, larger if this one filled soon (what the game draws with does not fit), up to a share of the memory
+void Renderer::restart_shapes() {
+  const uint32_t most = static_cast<uint32_t>(std::clamp<uint64_t>(device_memory() / 128, 16u << 20, 64u << 20));
+  if (round_ - shapes_since_ < 20000) shapes_size_ = std::min(shapes_size_ * 2, std::bit_floor(most));
+  shapes_.clear(), shapes_added_.clear();
+  shapes_buffer_ = nullptr;
+  shapes_sent_ = 0, shapes_since_ = round_, shapes_full_ = false;
+}
+
+} // namespace picanative

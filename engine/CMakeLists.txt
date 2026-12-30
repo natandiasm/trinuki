@@ -56,7 +56,7 @@ else ()
   find_package(Threads REQUIRED) # what its targets name
   find_package(Dawn CONFIG REQUIRED)
 endif ()
-add_library(picanative_gpu STATIC src/gpu.cpp src/draw.cpp src/renderer.cpp src/between.cpp src/upkeep.cpp src/late.cpp src/vertex_batch.cpp)
+add_library(picanative_gpu STATIC src/gpu.cpp src/draw.cpp src/renderer.cpp src/between.cpp src/upkeep.cpp src/late.cpp src/shapes.cpp src/vertex_batch.cpp)
 set_source_files_properties(src/vertex_batch.cpp PROPERTIES COMPILE_OPTIONS "-O3;-ffp-contract=off;-Wno-psabi")
 target_include_directories(picanative_gpu PUBLIC include)
 target_link_libraries(picanative_gpu PUBLIC picanative dawn::webgpu_dawn)
