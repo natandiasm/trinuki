@@ -32,6 +32,7 @@ struct Straight {
   bool there = false, leaner = false; // leaner: than its text was at first (the pipelines' key)
   std::string text;
   uint32_t inputs = 0;
+  uint32_t booleans = 0; // those of the decided ones that change the text: the pipelines' key has no others
 };
 Straight straight(const Program& program, const Decided& decided, uint64_t outputs);
 

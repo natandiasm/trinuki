@@ -198,6 +198,12 @@ void Renderer::tell_memory() {
   static double aside = 0, waited = 0; // so far
   std::fprintf(stderr, "[picanative] handed to the GPU by a thread of its own: %.0f ms, waited for %.0f ms\n", (gpu_.queue.aside() - aside) * 1000, (gpu_.queue.waited() - waited) * 1000);
   aside = gpu_.queue.aside(), waited = gpu_.queue.waited();
+  static double compiled = 0;
+  static gpu::CompilersTime then;
+  const gpu::CompilersTime spent = gpu::compilers_time();
+  std::fprintf(stderr, "[picanative] shaders compiled for %.0f ms: %zu threads ran %.0f ms and waited %.0f ms for a core; %zu to come\n",
+               (compile_time_ - compiled) * 1000, spent.threads, (spent.ran - then.ran) * 1000, (spent.waited - then.waited) * 1000, compiling_.size());
+  compiled = compile_time_, then = spent;
   for (const auto& [of, spent] : waits_)
     if (spent.second > 0.05)
       std::fprintf(stderr, "[picanative] pixels read back: %s, %u times, %.0f ms\n", of.c_str(), spent.first, spent.second * 1000);

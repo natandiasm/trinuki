@@ -44,6 +44,15 @@ struct Timed {
   std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
   ~Timed() { total += std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count(); }
 };
+// The same for what each draw does, thousands of times a picture: one time in sixteen, for all of them. The clock read
+// fifteen times a draw took longer than some of what it timed, the more so where asking for it is a call to the kernel
+struct Sampled {
+  double& total;
+  const bool on;
+  std::chrono::steady_clock::time_point start{};
+  Sampled(double& to, uint32_t& turn) : total(to), on((turn++ & 15) == 0) { if (on) start = std::chrono::steady_clock::now(); }
+  ~Sampled() { if (on) total += 16 * std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count(); }
+};
 
 
 
@@ -809,7 +818,8 @@ bool read_tga(const std::string& path, uint32_t& w, uint32_t& h, std::vector<uin
 
 wgpu::TextureView Renderer::texture(const pica::State& state, int unit, uint32_t size[4], float border[4],
                                     float lod[4]) {
-  Timed timed{stats_.textures};
+  static uint32_t turn = 0, turn_back = 0, turn_known = 0; // (the engine is one thread's at a time)
+  Sampled timed{stats_.textures, turn};
   const auto& r = state.regs;
   const uint32_t base = kTextureUnits[unit];
   const uint32_t dimensions = r[base + 1], height = dimensions & 0x7FF, width = dimensions >> 16 & 0x7FF;
@@ -903,12 +913,12 @@ wgpu::TextureView Renderer::texture(const pica::State& state, int unit, uint32_t
   Stamp seen;
   // drawn into in this command list: memory has to get it first
   {
-    Timed t{stats_.tex_writeback};
+    Sampled t{stats_.tex_writeback, turn_back};
     doing_ = {"texture", {address, width, height, format, levels}};
     write_back(address, bytes, false);
   }
   {
-    Timed t{stats_.tex_known};
+    Sampled t{stats_.tex_known, turn_known};
     const auto found = known_.find({address, format, width | height << 16, levels});
     if (found != known_.end()) {
       Known& k = found->second;
@@ -1699,7 +1709,7 @@ void Renderer::start_pipeline(const Recipe& recipe, bool quiet) {
     static const bool log = std::getenv("PN_LOG_SLOW") != nullptr;
     const double took = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - since).count();
     if (log && !quiet) std::fprintf(stderr, "[picanative] pipeline ready after %.0f ms (%zu compiling)\n", took, compiling_.size());
-    compiling_.erase(id), ++pipelines_made_;
+    compiling_.erase(id), ++pipelines_made_, compile_time_ += took / 1000;
     if (whole && made) learn_pace(id, took / 1000);
     if (made && lighten_ && took > kHeavy) heavy_.emplace_back(recipe, took);
     std::error_code ignored;
@@ -1991,7 +2001,16 @@ const vertex_batch::Straight& Renderer::written(const draw::Config& c, const pic
   Timed translating{stats_.translating};
   vertex_batch::Decided decided;
   decided.booleans = c.booleans, std::memcpy(decided.integers, c.integers, sizeof decided.integers);
-  return at->second = vertex_batch::straight(*program_for(c.program, vs), decided, c.outputs());
+  vertex_batch::Straight& made = at->second = vertex_batch::straight(*program_for(c.program, vs), decided, c.outputs());
+  // One set that leaves the text as it is without it (what it decides is not among these outputs) is not named: the same
+  // pipeline was made once for each value, one in eight of a game's
+  made.booleans = c.booleans;
+  for (uint32_t left = c.booleans; made.there && left; left &= left - 1) {
+    decided.booleans = made.booleans & ~(left & -left);
+    const vertex_batch::Straight without = vertex_batch::straight(*program_for(c.program, vs), decided, c.outputs());
+    if (without.there && without.text == made.text && without.inputs == made.inputs && without.leaner == made.leaner) made.booleans = decided.booleans;
+  }
+  return made;
 }
 
 // PN_NO_STRAIGHT=1: the whole of the vertex program in every pipeline, as before
@@ -2002,7 +2021,7 @@ void Renderer::go_straight(draw::Config& c, const pica::ShaderUnit& vs) {
   c.booleans = decided.booleans, std::memcpy(c.integers, decided.integers, sizeof c.integers);
   const vertex_batch::Straight& s = written(c, vs);
   c.straight = s.there, c.leaner = s.leaner;
-  if (s.there) c.forget_inputs(s.inputs);
+  if (s.there) c.booleans = s.booleans, c.forget_inputs(s.inputs);
   else c.booleans = 0, std::fill(std::begin(c.integers), std::end(c.integers), 0u);
 }
 

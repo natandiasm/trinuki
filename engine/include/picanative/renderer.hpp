@@ -654,6 +654,7 @@ private:
     uint32_t* asked = nullptr;
   };
   uint64_t pipelines_made_ = 1; // moves when one is ready, or is not waited for any more (compiling_)
+  double compile_time_ = 0; // seconds, from when each was asked for to when it was there
   static constexpr size_t kKept = 2048;
   static constexpr uint64_t kKeptTicks = 16;
   std::unordered_map<uint64_t, Kept> kept_;

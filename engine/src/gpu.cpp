@@ -308,6 +308,14 @@ struct Compilers {
   bool aside = false;
   cpu_set_t every, slow;
   bool both = false; // the processor has slow cores enough
+  uint64_t ran = 0, waited = 0; // nanoseconds, of the threads that are gone
+  // what a thread ran, and what it was ready to and had no core for
+  static std::pair<uint64_t, uint64_t> spent(pid_t thread) {
+    std::ifstream in("/proc/self/task/" + std::to_string(thread) + "/schedstat");
+    std::pair<uint64_t, uint64_t> of{};
+    in >> of.first >> of.second;
+    return of;
+  }
 
   Compilers() {
     std::vector<long> speeds;
@@ -346,6 +354,21 @@ void compilers_aside(bool aside) {
 #endif
 }
 
+CompilersTime compilers_time() {
+  CompilersTime all;
+#if defined(__linux__)
+  Compilers& c = compilers();
+  const std::lock_guard held(c.lock);
+  uint64_t ran = c.ran, waited = c.waited;
+  for (const pid_t thread : c.threads) {
+    const auto [r, w] = c.spent(thread);
+    ran += r, waited += w;
+  }
+  all = {static_cast<double>(ran) * 1e-9, static_cast<double>(waited) * 1e-9, c.threads.size()};
+#endif
+  return all;
+}
+
 LowPriorityThreads::LowPriorityThreads() { low_priority = true; }
 LowPriorityThreads::~LowPriorityThreads() { low_priority = false; }
 
@@ -368,15 +391,16 @@ extern "C" int __wrap_pthread_create(pthread_t* thread, const pthread_attr_t* at
     const auto self = static_cast<pid_t>(syscall(SYS_gettid));
     setpriority(PRIO_PROCESS, static_cast<id_t>(self), 19);
     auto& c = picanative::gpu::compilers();
-    if (c.both) {
+    {
       const std::lock_guard held(c.lock);
       c.threads.insert(self);
-      c.place(self);
+      if (c.both) c.place(self);
     }
     void* result = s.run(s.user);
-    if (c.both) {
+    {
+      const auto [ran, waited] = c.spent(self);
       const std::lock_guard held(c.lock);
-      c.threads.erase(self);
+      c.threads.erase(self), c.ran += ran, c.waited += waited;
     }
     return result;
   }, start);

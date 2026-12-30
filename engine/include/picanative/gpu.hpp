@@ -109,6 +109,12 @@ std::filesystem::path cache_dir();
 // The threads started so (the shader compilers) keep to the processor's slow cores while a game runs, where it has both
 // kinds: on the fast ones they slowed the game, which is not kept waiting for a shader. Everywhere before it starts
 void compilers_aside(bool aside);
+// so far, of the threads that compile: running, and ready to run with no core for them
+struct CompilersTime {
+  double ran = 0, waited = 0; // seconds
+  size_t threads = 0;
+};
+CompilersTime compilers_time();
 
 struct LowPriorityThreads {
   LowPriorityThreads();
