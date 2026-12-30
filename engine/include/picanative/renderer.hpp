@@ -213,6 +213,7 @@ private:
   void flush(bool write_back);
   // runs the pending work, and writes back the surfaces listed
   void submit(const std::vector<Surface*>& back);
+  void submit_for(const std::vector<Surface*>& read, const wgpu::TextureView& written);
   // the buffers the offsets of some draws are in
   struct DrawBuffers {
     wgpu::Buffer arena, luts, uniforms;
@@ -565,6 +566,10 @@ private:
   static constexpr size_t kLutCapacity = 1u << 21; // 8 MiB: about 160 sets of tables
   size_t luts_held() const { return luts_uploaded_ + luts_.size(); }
   std::unordered_map<uint64_t, uint32_t> luts_known_; // a hash of the content -> place
+  // where each light's tables come to nothing for good: from which place on along its distance, and up to which cosine
+  // for its cone (tables read by its size, or with its sign)
+  struct Reach { float distance[8], cone[2][8]; };
+  std::unordered_map<uint32_t, Reach> reaches_; // by the tables' place
   std::vector<uint8_t> uniforms_;   // vertex shader and draw uniform blocks, 256-aligned
   std::vector<float> made_vertices_, again_; // the pending draws' vertices made on the processor, and the kept ones'
   uint32_t made_bytes_ = 0;                  // of the pending ones

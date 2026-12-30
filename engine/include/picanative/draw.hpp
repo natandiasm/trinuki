@@ -85,6 +85,7 @@ struct Config {
     return (clip_plane ? 1u : 0u) | texture0_type << 1 | (shadow_map ? 16u : 0u) | (premultiplied ? 32u : 0u) | (flat ? 64u : 0u);
   }
   bool layered() const { return texture0_type == 1 || texture0_type == 4; } // unit 0's texture has the cube's six faces
+  bool reads_shadows() const { return texture0_type == 2 || texture0_type == 4; }
   bool can_be_general() const { return proctex == 0; }
   // a shadow map's draw that can only put its depth there, whatever its textures hold: the constants of its stages say so,
   // or they and (dark) vertices without green

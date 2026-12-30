@@ -267,12 +267,22 @@ std::string lighting_function(const Config& c) {
     const bool directional = flags & 1, two_sided = flags >> 1 & 1, geometric0 = flags >> 2 & 1,
                geometric1 = flags >> 3 & 1, distance = flags >> 4 & 1, spotlight = flags >> 5 & 1,
                shadowed = flags >> 6 & 1;
-    const uint32_t number = c.light_slots >> (slot * 4) & 7;
-    const std::string L = "dr.lights[" + std::to_string(slot) + "]";
-    w << "  {\n";
     // Of several lights a pixel is out of reach of most (too far, outside the cone), and some give no highlights at all:
     // nothing more is worked out for those. A game with eight in every material has the GPU do little else otherwise
     const bool spare = c.light_count > 1 && !(slot == c.light_count - 1 && fresnel.on);
+    // How far it reaches and how wide its cone is are known beforehand, squared (Renderer::Reach): whether a pixel is in
+    // it takes neither a root nor a table then. (A loop over the ones in reach instead is a shorter text, but what it
+    // reads by a light's number costs a GPU more than twice as much)
+    const bool coned = spotlight && spot.input == 4, guarded = spare && !directional && (distance || coned);
+    const std::string L = "dr.lights[" + std::to_string(slot) + "]";
+    const uint32_t number = c.light_slots >> (slot * 4) & 7;
+    w << "  {\n";
+    if (guarded) {
+      w << "    let towards = " << L << "[4].xyz + view;\n    let far = dot(towards, towards);\n";
+      if (coned) w << "    let aim = dot(towards, " << L << "[6].xyz);\n";
+      w << "    if (far < " << L << "[4].w" << (coned ? " && aim * " + std::string(spot.absolute && two_sided ? "aim" : "abs(aim)") + " >= " + L + "[6].w * far" : "")
+        << ") {\n";
+    }
     const auto halves = [&] {
       if (needs_half) w << "    let half_v = norm_view + light_vector;\n    let half_unit = normalize(half_v);\n";
       else w << "    let half_v = vec3f(0.0);\n    let half_unit = vec3f(0.0);\n";
@@ -362,6 +372,7 @@ std::string lighting_function(const Config& c) {
       << ", specular_sum.w);\n";
     if (spare && spotlight) w << "    }\n";
     if (spare && distance) w << "    }\n";
+    if (guarded) w << "    }\n";
     w << "  }\n";
   }
   if (shadow && shadow_alpha) {
@@ -639,13 +650,13 @@ std::vector<uint32_t> Config::key() const {
   for (const Field& field : fields) k.insert(k.end(), {field.offset, field.type, field.count, field.input});
   k.insert(k.end(), {aligned, plain_depth, upside_down, textures, texture0_projected, texture2_coord1, anisotropy});
   for (int s = 0; s < 6; ++s) k.insert(k.end(), {tev[s][0], tev[s][1], tev[s][2], tev_scale[s]});
-  k.insert(k.end(), {buffer_update, alpha_test, fog, fog_flip, lighting, light_count | (light_count > 1 ? 0x100u : 0u) /* their text since (spare) */, light_tables, light_config0,
+  k.insert(k.end(), {buffer_update, alpha_test, fog, fog_flip, lighting, light_count | (light_count > 1 ? 0x200u : 0u) /* their text since (spare) */, light_tables, light_config0,
                      light_config1});
   k.insert(k.end(), light_flags, light_flags + 8);
   k.insert(k.end(), {lut_absolute, lut_input, lut_scale, logic_mode, blend, color_mask, depth_test, depth_write,
                      stencil, stencil_test, stencil_op, cull});
   // two words more, where no other key has the same length (a field is four)
-  if (const uint32_t more = features()) k.insert(k.end(), {0x4D4F5245u, more});
+  if (const uint32_t more = features()) k.insert(k.end(), {0x4D4F5245u, more | (reads_shadows() ? 0x100u : 0u) /* their text since (shadow_at) */});
   if (straight) k.insert(k.end(), {booleans, integers[0], integers[1], integers[2], integers[3]});
   k.insert(k.end(), {proctex, proctex_coord, proctex_mode, proctex_lut,
                      proctex_offset, general ? 1u : worked ? 2u : straight ? leaner ? 4u : 3u : 0u});
@@ -879,26 +890,41 @@ fn wrapped(mode: u32, at: i32, size: i32) -> i32 {
     default: { return clamp(at, 0, size - 1); }
   }
 }
-fn shadow_texel(at: vec2i, LAYER_ARGUMENT z: u32) -> f32 {
-  let size = vec2i(textureDimensions(tex0)); // at a resolution scale the map is larger than the console's
+fn shadow_texel(at: vec2i, LAYER_ARGUMENT size: vec2i) -> vec4f {
   let ws = (dr.texture_size[0].w >> 12u) & 7u;
   let wt = (dr.texture_size[0].w >> 8u) & 7u;
-  var texel = dr.texture_border[0];
-  if (!((border(ws) && (at.x < 0 || at.x >= size.x)) || (border(wt) && (at.y < 0 || at.y >= size.y)))) {
-    texel = textureLoad(tex0, vec2i(wrapped(ws, at.x, size.x), wrapped(wt, at.y, size.y)), LAYER 0);
-  }
-  let b = vec4u(round(texel * 255.0));
-  return select(0.0, texel.r, z <= ((b.a << 16u) | (b.b << 8u) | b.g));
+  if ((border(ws) && (at.x < 0 || at.x >= size.x)) || (border(wt) && (at.y < 0 || at.y >= size.y))) { return dr.texture_border[0]; }
+  return textureLoad(tex0, vec2i(wrapped(ws, at.x, size.x), wrapped(wt, at.y, size.y)), LAYER 0);
+}
+// (24 bits fit a float)
+fn shadow_of(texel: vec4f, z: f32) -> f32 {
+  let b = round(texel * 255.0);
+  return select(0.0, texel.r, z <= b.a * 65536.0 + b.b * 256.0 + b.g);
 }
 fn shadow_at(uv: vec2f, LAYER_ARGUMENT depth: f32) -> vec4f {
-  let z = u32(max(i32(min(depth, 1.0) * 16777215.0) - i32(dr.shadow.x), 0));
-  let place = vec2f(uv.x, 1.0 - uv.y) * vec2f(textureDimensions(tex0));
-  if ((dr.texture_size[0].w & 2u) == 0u) { return vec4f(shadow_texel(vec2i(floor(place)), LAYER z)); }
+  let z = max(trunc(min(depth, 1.0) * 16777215.0) - f32(dr.shadow.x), 0.0);
+  let size = vec2i(textureDimensions(tex0)); // at a resolution scale the map is larger than the console's
+  let place = vec2f(uv.x, 1.0 - uv.y) * vec2f(size);
+  if ((dr.texture_size[0].w & 2u) == 0u) { return vec4f(shadow_of(shadow_texel(vec2i(floor(place)), LAYER size), z)); }
   let corner = floor(place - 0.5);
   let part = place - 0.5 - corner;
   let i = vec2i(corner);
-  return vec4f(mix(mix(shadow_texel(i, LAYER z), shadow_texel(i + vec2i(1, 0), LAYER z), part.x),
-                   mix(shadow_texel(i + vec2i(0, 1), LAYER z), shadow_texel(i + vec2i(1, 1), LAYER z), part.x), part.y));
+  var a: vec4f;
+  var b: vec4f;
+  var c: vec4f;
+  var d: vec4f;
+  if (all(i >= vec2i(0)) && all(i < size - 1)) { // away from the map's edges nothing wraps
+    a = textureLoad(tex0, i, LAYER 0);
+    b = textureLoad(tex0, i + vec2i(1, 0), LAYER 0);
+    c = textureLoad(tex0, i + vec2i(0, 1), LAYER 0);
+    d = textureLoad(tex0, i + vec2i(1, 1), LAYER 0);
+  } else {
+    a = shadow_texel(i, LAYER size);
+    b = shadow_texel(i + vec2i(1, 0), LAYER size);
+    c = shadow_texel(i + vec2i(0, 1), LAYER size);
+    d = shadow_texel(i + vec2i(1, 1), LAYER size);
+  }
+  return vec4f(mix(mix(shadow_of(a, z), shadow_of(b, z), part.x), mix(shadow_of(c, z), shadow_of(d, z), part.x), part.y));
 }
 )";
 const char* kShadowUnit = R"(
@@ -1350,7 +1376,7 @@ std::vector<uint32_t> Config::general_key(const std::vector<uint32_t>& state) co
   std::vector<uint32_t> k{static_cast<uint32_t>(program), static_cast<uint32_t>(program >> 32)};
   k.insert(k.end(), state.begin(), state.end());
   k.push_back((plain_depth ? 1u : 0u) | features() << 1 | (logic_mode == kInvertedCopy ? 1u << 8 : 0u) |
-              (logic_mode == kInvert ? 1u << 9 : 0u) | (worked ? 1u << 11 : 0u) | (lighting ? 1u << 13 : 0u) | (one_light ? 1u << 14 : 0u) | anisotropy << 16 | kGeneralVersion << 24);
+              (logic_mode == kInvert ? 1u << 9 : 0u) | (worked ? 1u << 11 : 0u) | (lighting ? 1u << 13 : 0u) | (one_light ? 1u << 14 : 0u) | (reads_shadows() ? 1u << 15 : 0u) | anisotropy << 16 | kGeneralVersion << 24);
   k.insert(k.end(), {0u, 0u, 0u, 0u, 0u, 1u}); // ends as key()'s do
   return k;
 }

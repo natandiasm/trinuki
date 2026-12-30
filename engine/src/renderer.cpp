@@ -587,6 +587,18 @@ uint32_t Renderer::lookup_tables(const pica::State& state) {
     luts_.push_back(static_cast<float>(w >> 13 & 0x7FF) / 2048.0f);
     luts_.push_back(static_cast<float>(static_cast<int32_t>((w & 0x1FFF) << 19) >> 19) / 2048.0f);
   }
+  Reach reach;
+  const auto nothing = [&](int table, int entry) { return (first[table * 256 + entry] & 0xFFFFFF) == 0; };
+  for (int n = 0; n < 8; ++n) {
+    int last = 255, whole = 0, half = -128;
+    while (last >= 0 && nothing(16 + n, last)) --last;
+    while (whole < 256 && nothing(8 + n, whole)) ++whole;
+    while (half < 128 && nothing(8 + n, half & 0xFF)) ++half;
+    reach.distance[n] = last == 255 ? INFINITY : static_cast<float>(last + 1) / 256.0f;
+    reach.cone[0][n] = whole == 256 ? INFINITY : static_cast<float>(whole) / 256.0f;
+    reach.cone[1][n] = half == 128 ? INFINITY : static_cast<float>(half) / 128.0f;
+  }
+  reaches_[at] = reach;
   last_luts_at_ = at;
   luts_known_[hash] = at;
   return at;
@@ -1102,7 +1114,7 @@ wgpu::TextureView Renderer::chain_texture(const pica::State& state, uint32_t add
     if (s) s->used = tick_;
   if (chain.texture && chain.made_of == made_of) return chain.view;
   deliver(address, bytes);
-  submit({}); // the draws into the levels first, and those that read the texture as it was
+  submit_for(of, chain.view); // the draws into the levels first, and those that read the texture as it was
   if (!chain.texture) {
     std::erase_if(chains_, [&](const auto& c) { return c.second.used + 600 < tick_; });
     wgpu::TextureDescriptor td{};
@@ -2500,6 +2512,7 @@ void Renderer::record(const pica::State& state, bool indexed, const std::vector<
   }
   if (config.lighting) {
     light_color(r[0x1C0], du.global_ambient);
+    const Reach& reach = reaches_[du.lut[0]];
     for (uint32_t slot = 0; slot < config.light_count; ++slot) {
       const uint32_t number = config.light_slots >> (slot * 4) & 7;
       const uint32_t* block = &r[0x140 + number * 0x10];
@@ -2513,6 +2526,15 @@ void Renderer::record(const pica::State& state, bool indexed, const std::vector<
       L[7][0] = pica_float(block[10] & 0xFFFFF, 12, 7);
       L[7][1] = pica_float(block[11] & 0xFFFFF, 12, 7);
       L[8][0] = static_cast<float>(number);
+      // draw::lighting_function: the square of the distance it reaches, and of its cone's cosine; a little wide, as what
+      // is in reach is worked out in full
+      const bool dark = std::all_of(L, L + 4, [](const float* color) { return color[0] == 0 && color[1] == 0 && color[2] == 0; });
+      float most = INFINITY;
+      if ((config.light_flags[slot] & 16) && reach.distance[number] == 0) most = -1;
+      else if ((config.light_flags[slot] & 16) && L[7][1] > 0) most = (reach.distance[number] - L[7][0]) / L[7][1] * 1.0005f;
+      L[4][3] = dark || most < 0 ? -1.0f : std::min(most * most, 3e38f);
+      const float cosine = reach.cone[config.lut_absolute >> 9 & 1][number] * 0.9995f - 1e-4f;
+      L[6][3] = cosine > 0 ? std::min(cosine * cosine, 1e15f) : -1e15f;
     }
   }
 
@@ -2618,7 +2640,8 @@ const wgpu::PassTimestampWrites* Renderer::clock_pass(uint32_t width, uint32_t h
 // a submit in some seconds, one with something in it: how long each pass took the GPU, the longest told
 void Renderer::start_clock(size_t draws) {
   static const bool log = std::getenv("PN_LOG_SLOW") != nullptr;
-  if (!log || draws < 20 || !gpu_.device.HasFeature(wgpu::FeatureName::TimestampQuery)) return;
+  if (!log || !gpu_.device.HasFeature(wgpu::FeatureName::TimestampQuery)) return;
+  if (clock_ && clock_->recording) return; // submits one after the other, for a tenth of a second
   const auto now = std::chrono::steady_clock::now();
   if (clock_ && clock_->mapped.id) { // the last one told first
     if (gpu_.instance.WaitAny(clock_->mapped, 0) != wgpu::WaitStatus::Success) return;
@@ -2626,7 +2649,8 @@ void Renderer::start_clock(size_t draws) {
     c.mapped = {};
     if (const auto* t = static_cast<const uint64_t*>(c.read.GetConstMappedRange(0, Clock::kPasses * 16))) {
       std::vector<std::pair<uint64_t, size_t>> took;
-      uint64_t all = 0;
+      uint64_t all = 0, from = UINT64_MAX, to = 0;
+      for (size_t i = 0; i < c.passes.size(); ++i) from = std::min(from, t[2 * i]), to = std::max(to, t[2 * i + 1]);
       for (size_t i = 0; i < c.passes.size(); ++i) took.push_back({t[2 * i + 1] > t[2 * i] ? t[2 * i + 1] - t[2 * i] : 0, i}), all += took.back().first;
       std::sort(took.rbegin(), took.rend());
       std::string said;
@@ -2637,12 +2661,12 @@ void Renderer::start_clock(size_t draws) {
                       p.width ? "drawing" : "vertices", p.width, p.height, p.draws, p.halves, p.vertices, p.longest);
         said += text;
       }
-      std::fprintf(stderr, "[picanative] the GPU took %.1f ms for %zu passes:%s; the processor so far %.1f ms for %llu thousand vertices\n", static_cast<double>(all) / 1e6, c.passes.size(),
-                   said.c_str(), stats_.vertices_time * 1e3, static_cast<unsigned long long>(stats_.vertices_worked / 1000));
+      std::fprintf(stderr, "[picanative] the GPU took %.1f ms for %zu passes:%s; from the first to the last %.1f ms; the processor so far %.1f ms for %llu thousand vertices\n", static_cast<double>(all) / 1e6, c.passes.size(),
+                   said.c_str(), to > from ? static_cast<double>(to - from) / 1e6 : 0.0, stats_.vertices_time * 1e3, static_cast<unsigned long long>(stats_.vertices_worked / 1000));
     }
     c.read.Unmap();
   }
-  if (now - clocked_at_ < std::chrono::seconds(3)) return;
+  if (now - clocked_at_ < std::chrono::seconds(3) || draws < 20) return;
   clocked_at_ = now;
   if (!clock_) {
     clock_ = std::make_shared<Clock>();
@@ -2920,8 +2944,20 @@ void Renderer::encode_draws(const wgpu::CommandEncoder& encoder, const std::vect
 
 // the lookup tables' buffer started over (the kept draws, if any, still read the old one)
 void Renderer::restart_luts() {
-  luts_.clear(), luts_known_.clear(), luts_uploaded_ = 0, last_luts_at_ = UINT32_MAX;
+  luts_.clear(), luts_known_.clear(), reaches_.clear(), luts_uploaded_ = 0, last_luts_at_ = UINT32_MAX;
   if (between_) luts_buffer_ = nullptr;
+}
+
+// Before other work on these is sent, which then comes ahead of the draws still pending: those, but only where one of them
+// draws into a surface of these or reads what is about to change. A picture drawn in one go rather than in pieces spares
+// a GPU that draws by tiles the bringing in and out of all of them, and what hides behind what is known for the whole
+void Renderer::submit_for(const std::vector<Surface*>& read, const wgpu::TextureView& written) {
+  for (const PendingDraw& d : pending_) {
+    bool touched = false;
+    for (const Surface* s : read) touched |= s && (d.color == s || d.depth == s);
+    for (const wgpu::TextureView& view : d.views) touched |= written && view.Get() == written.Get();
+    if (touched) return submit({});
+  }
 }
 
 void Renderer::submit(const std::vector<Surface*>& back) {
@@ -2963,7 +2999,9 @@ void Renderer::submit(const std::vector<Surface*>& back) {
     send_vertices(made_vertices_.data(), made_bytes_);
   }
   encode_draws(encoder, pending_, {arena, luts, uniforms, arena_.size(), luts_held() * 4, arena_.data(), uniforms_.data(), made_vertices_.data(), shapes_buffer_});
-  const bool timed = clock_ && std::exchange(clock_->recording, false) && !clock_->passes.empty();
+  const bool timed = clock_ && clock_->recording && !clock_->passes.empty() &&
+                     (clock_->passes.size() >= Clock::kPasses || std::chrono::steady_clock::now() - clocked_at_ > std::chrono::milliseconds(100));
+  if (timed) clock_->recording = false;
   if (timed) {
     encoder.ResolveQuerySet(clock_->times, 0, static_cast<uint32_t>(clock_->passes.size()) * 2, clock_->resolved, 0);
     encoder.CopyBufferToBuffer(clock_->resolved, 0, clock_->read, 0, Clock::kPasses * 16);
@@ -3369,7 +3407,7 @@ fn e5(v: u32) -> u32 { return ((v >> 3u) << 3u) | (v >> 5u); }
     s.as_color = gpu_.device.CreateTexture(&td);
     s.as_color_view = s.as_color.CreateView();
   }
-  submit({}); // the draws into it first, and those that read the copy as it was
+  submit_for({&s}, s.as_color_view); // the draws into it first, and those that read the copy as it was
   if (!s.view) s.view = s.texture.CreateView();
   wgpu::BindGroupEntry e[2] = {};
   e[0].binding = 0, e[0].textureView = s.view;
@@ -3420,7 +3458,7 @@ wgpu::TextureView Renderer::depth_as_color(Surface& s) {
     s.as_color = gpu_.device.CreateTexture(&td);
     s.as_color_view = s.as_color.CreateView();
   }
-  submit({}); // the draws into the depth buffer first
+  submit_for({&s}, s.as_color_view); // the draws into the depth buffer first, and those that read the copy as it was
   wgpu::TextureViewDescriptor depth_view{}, stencil_view{};
   depth_view.aspect = wgpu::TextureAspect::DepthOnly;
   stencil_view.aspect = wgpu::TextureAspect::StencilOnly;
