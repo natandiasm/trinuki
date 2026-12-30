@@ -132,8 +132,8 @@ void pn_print_stats(pn_engine* e) {
               (unsigned long long)s.rtt_seen[3], (unsigned long long)s.rtt_seen[4], (unsigned long long)s.stores_merged);
   std::printf("[picanative] vertices made on the processor %llu, in %.3f s; pictures not needed in memory %llu, copied on the GPU %llu, textures of several levels made there %llu\n",
               (unsigned long long)s.vertices_worked, s.vertices_time, (unsigned long long)s.stores_dropped, (unsigned long long)s.gpu_texture_copies, (unsigned long long)s.chains_made);
-  std::printf("[picanative] without a wait for the GPU: %llu buffers stored, %llu loaded, %llu transfers, %llu copies\n", (unsigned long long)s.stores_late,
-              (unsigned long long)s.loads_late, (unsigned long long)s.transfers_late, (unsigned long long)s.copies_late);
+  std::printf("[picanative] without a wait for the GPU: %llu buffers stored, %llu loaded, %llu transfers, %llu copies, %llu pictures\n", (unsigned long long)s.stores_late,
+              (unsigned long long)s.loads_late, (unsigned long long)s.transfers_late, (unsigned long long)s.copies_late, (unsigned long long)s.pictures_late);
   if (s.frames_kept)
     std::printf("[picanative] pictures between the game's: %llu made; of %llu frames, %llu can be drawn again\n",
                 (unsigned long long)s.between, (unsigned long long)s.frames_kept, (unsigned long long)s.frames_whole);

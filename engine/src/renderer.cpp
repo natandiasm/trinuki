@@ -470,16 +470,16 @@ void Renderer::load(Surface& s) {
   pending_.push_back(upload);
 }
 
-void Renderer::remember(Surface& s) {
+// beside: the one drawn into along with it
+void Renderer::remember(Surface& s, const Surface* beside) {
   // drawn over by another: what that one drew comes before what this one will
-  if (!s.depth && late_can())
+  if (late_can())
     for (auto& [key, other] : surfaces_)
-      if (other.get() != &s && !other->depth && other->drawn && s.address < other->address + other->bytes() && other->address < s.address + s.bytes() && !store_late(*other)) submit({other.get()});
+      if (other.get() != &s && other.get() != beside && other->drawn && s.address < other->address + other->bytes() && other->address < s.address + s.bytes() && !store_late(*other)) submit({other.get()});
   if (!cut(s.address, s.bytes())) deliver(s.address, s.bytes()); // the buffer holds those too, and is what is stored
-  // the other color buffers there, as they were loaded: no longer what is there
-  if (!s.depth)
-    for (auto& [key, other] : surfaces_)
-      if (other.get() != &s && !other->depth && other->loaded && !other->drawn && s.address < other->address + other->bytes() && other->address < s.address + s.bytes()) {
+  // the others there, as they were loaded: no longer what is there
+  for (auto& [key, other] : surfaces_)
+      if (other.get() != &s && other.get() != beside && other->loaded && !other->drawn && s.address < other->address + other->bytes() && other->address < s.address + s.bytes()) {
         if (other->view) submit({}); // those that read it as it was
         other->loaded = false;
       }
@@ -2188,6 +2188,25 @@ void Renderer::record(const pica::State& state, bool indexed, const std::vector<
                         ? texture(state, unit, du.texture_size[unit], du.texture_border[unit], du.texture_lod[unit])
                         : empty_texture_;
   for (int unit = 0; unit < 3; ++unit) d.samplers[unit] = sampler(du.texture_size[unit][3]);
+  // the buffers drawn into next, before anything is put in the arenas, for the same reason. Blending reads the color
+  // buffer at 8 bits a channel, as stored only when written back (shortcut: the console blends what the format kept)
+  Surface& color = surface(color_address, width, height, false, static_cast<uint32_t>(color_format));
+  Surface* const beside = shadow_map ? nullptr : &surface(depth_address, width, height, true, depth_format); // a shadow map has no depth buffer
+  load(color);
+  if (!color.drawn) forget_textures(color.address, color.bytes()), remember(color, beside);
+  color.drawn = true;
+  ++color.version;
+  d.color = &color;
+  if (beside) {
+    Surface& depth = *beside;
+    if (config.depth_test != 0 || config.depth_write || config.stencil) { // one only there is as it was
+      load(depth);
+      if (!depth.drawn) forget_textures(depth.address, depth.bytes()), remember(depth, &color);
+      depth.drawn = true;
+      ++depth.version;
+    }
+    d.depth = &depth;
+  }
   if (immediate) {
     arena_.resize((arena_.size() + 3) & ~size_t{3}, 0);
     const uint32_t at = static_cast<uint32_t>(arena_.size());
@@ -2389,22 +2408,6 @@ void Renderer::record(const pica::State& state, bool indexed, const std::vector<
     std::memcpy(uniforms_.data() + d.draw_offset, &du, sizeof du);
   }
 
-  // the color buffer's format: blending reads it at 8 bits a channel, as stored
-  // only when written back (shortcut: the console blends what the format kept)
-  Surface& color = surface(color_address, width, height, false, static_cast<uint32_t>(color_format));
-  load(color);
-  if (!color.drawn) forget_textures(color.address, color.bytes()), remember(color);
-  color.drawn = true;
-  ++color.version;
-  d.color = &color;
-  if (!shadow_map) { // which has no depth buffer beside it
-    Surface& depth = surface(depth_address, width, height, true, depth_format);
-    load(depth);
-    if (!depth.drawn) forget_textures(depth.address, depth.bytes()), remember(depth);
-    depth.drawn = true;
-    ++depth.version;
-    d.depth = &depth;
-  }
   if (scissor != 1) {
     pending_.push_back(d);
     return;
@@ -2853,7 +2856,7 @@ void Renderer::write_back(uint32_t address, uint32_t size, bool forget, bool cov
     // those that go past the range, or start before it: the rest of them can come later
     if (late_can() && address % 4 == 0 && size % 4 == 0) {
       for (auto& [key, s] : surfaces_)
-        if (s->drawn && !s->depth && s->address < address + size && address < s->address + s->bytes()) store_late(*s);
+        if (s->drawn && s->address < address + size && address < s->address + s->bytes()) store_late(*s);
       cut(address, size);
     }
   }

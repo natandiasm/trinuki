@@ -60,6 +60,21 @@ fn of_tiles(i: u32, width: u32) -> vec2u {
   let c = decoded(p.a.w, at);
   dst[id.y * p.b.x + id.x] = c.r | (c.g << 8u) | (c.b << 16u) | (c.a << 24u);
 }
+// a depth buffer's, 24 bits a word, or (b.z) its stencil, a byte each. a: where it starts, its width, its height, its
+// bytes a pixel; b: words a line, scale
+@compute @workgroup_size(8, 8) fn load_depth(@builtin(global_invocation_id) id: vec3u) {
+  let line = p.a.y * p.b.y;
+  let each = select(1u, 4u, p.b.z != 0u);
+  if (id.x * each >= line || id.y >= p.a.z * p.b.y) { return; }
+  var word = 0u;
+  for (var k = 0u; k < each; k++) {
+    let at = p.a.x + in_tiles((id.x * each + k) / p.b.y, id.y / p.b.y, p.a.y) * p.a.w;
+    if (p.b.z != 0u) { word |= byte_at(at + 3u) << (k * 8u); }
+    else if (p.a.w == 2u) { let v = half_word(at); word = (v << 8u) | (v >> 8u); }
+    else { word = byte_at(at) | (byte_at(at + 1u) << 8u) | (byte_at(at + 2u) << 16u); }
+  }
+  dst[id.y * p.b.x + id.x] = word;
+}
 // a display transfer. a: where the input starts, its width, its format, in tiles or not; b: the output's width, height,
 // format, in tiles or not; c: input pixels across and down for each, upside down, words
 @compute @workgroup_size(64) fn move_picture(@builtin(global_invocation_id) id: vec3u) {
@@ -106,6 +121,38 @@ fn of_tiles(i: u32, width: u32) -> vec2u {
   dst[to >> 2u] = src[origin >> 2u];
 }
 )";
+
+// a depth buffer, as Renderer::store writes it to memory. p: its width, its words, bytes a pixel, the scale
+constexpr const char* kDepthWgsl = R"(
+@group(0) @binding(0) var depth: texture_depth_2d;
+@group(0) @binding(1) var stencil: texture_2d<u32>;
+@group(0) @binding(2) var<storage, read_write> dst: array<u32>;
+@group(0) @binding(3) var<uniform> p: vec4u;
+@compute @workgroup_size(64) fn main(@builtin(global_invocation_id) id: vec3u) {
+  let i = id.y * 65535u * 64u + id.x;
+  if (i >= p.y) { return; }
+  var word = 0u;
+  for (var k = 0u; k < 4u; k++) {
+    let at = i * 4u + k;
+    let n = at / p.z;
+    let tile = n >> 6u;
+    let place = vec2u((tile % (p.x >> 3u)) * 8u + ((n & 1u) | ((n >> 1u) & 2u) | ((n >> 2u) & 4u)),
+                      (tile / (p.x >> 3u)) * 8u + (((n >> 1u) & 1u) | ((n >> 2u) & 2u) | ((n >> 3u) & 4u))) * p.w;
+    let d = clamp(textureLoad(depth, place, 0), 0.0, 1.0);
+    var value = 0u;
+    if (p.z == 2u) { value = u32(round(d * 65535.0)); }
+    else { value = u32(d * 16777215.0) | ((textureLoad(stencil, place, 0).r & 0xFFu) << 24u); }
+    word |= ((value >> ((at % p.z) * 8u)) & 0xFFu) << (k * 8u);
+  }
+  dst[i] = word;
+}
+)";
+
+wgpu::Buffer room(gpu::Context& gpu, uint64_t bytes) {
+  wgpu::BufferDescriptor bd{};
+  bd.size = bytes, bd.usage = wgpu::BufferUsage::Storage | wgpu::BufferUsage::CopySrc;
+  return gpu.device.CreateBuffer(&bd);
+}
 
 } // namespace
 
@@ -161,17 +208,21 @@ void Renderer::deliver_later(uint32_t address, uint32_t size, const wgpu::Buffer
   if (deliveries_.size() > kDeliveries) deliver(deliveries_.front().address, 1);
 }
 
-// what was drawn into a color buffer, as its memory will hold it: a delivery. False when only the processor can tell
+// what was drawn into a buffer, as its memory will hold it: a delivery. False when only the processor can tell
 bool Renderer::store_late(Surface& s) {
   const uint32_t bytes = s.bytes();
-  if (s.depth || s.address % 4 || bytes % 4 || s.width % 8 || s.height % 8 || s.before.size() != bytes) return false;
+  if (s.address % 4 || bytes % 4 || s.width % 8 || s.height % 8 || s.before.size() != bytes) return false;
   const uint8_t* now = memory_.map(s.address, bytes);
   if (!now || std::memcmp(now, s.before.data(), bytes) != 0) return false; // the game wrote there meanwhile
   submit({}); // the draws into it first
-  const auto format = static_cast<uint32_t>(s.format);
-  const Shown whole{s.width, s.height, format | format << 9 | 1u << 14 | scale_ << 26, bytes / 4};
   const wgpu::CommandEncoder encoder = gpu_.device.CreateCommandEncoder();
-  const wgpu::Buffer out = transferred(encoder, s.texture, whole);
+  wgpu::Buffer out;
+  if (s.depth) {
+    out = depth_bytes(encoder, s);
+  } else {
+    const auto format = static_cast<uint32_t>(s.format);
+    out = transferred(encoder, s.texture, Shown{s.width, s.height, format | format << 9 | 1u << 14 | scale_ << 26, bytes / 4});
+  }
   const wgpu::CommandBuffer commands = encoder.Finish();
   gpu_.queue.Submit(1, &commands);
   s.drawn = false;
@@ -219,7 +270,7 @@ wgpu::Buffer Renderer::gathered(uint32_t address, uint32_t size, uint32_t& at, b
 }
 
 void Renderer::move_bytes(const wgpu::CommandEncoder& encoder, int what, const wgpu::Buffer& from, const wgpu::Buffer& to, const uint32_t (&parameters)[12], uint32_t across, uint32_t down) {
-  static constexpr const char* kEntries[3] = {"load", "move_picture", "move_lines"};
+  static constexpr const char* kEntries[4] = {"load", "move_picture", "move_lines", "load_depth"};
   if (!bytes_pipelines_[what]) {
     if (!bytes_module_) bytes_module_ = shader_module(gpu_, kBytesWgsl);
     wgpu::ComputePipelineDescriptor cd{};
@@ -240,20 +291,90 @@ void Renderer::move_bytes(const wgpu::CommandEncoder& encoder, int what, const w
   pass.End();
 }
 
-namespace {
-wgpu::Buffer room(gpu::Context& gpu, uint64_t bytes) {
-  wgpu::BufferDescriptor bd{};
-  bd.size = bytes, bd.usage = wgpu::BufferUsage::Storage | wgpu::BufferUsage::CopySrc;
-  return gpu.device.CreateBuffer(&bd);
+wgpu::Buffer Renderer::depth_bytes(const wgpu::CommandEncoder& encoder, Surface& s) {
+  if (!depth_pipeline_) {
+    wgpu::ComputePipelineDescriptor cd{};
+    cd.compute.module = shader_module(gpu_, kDepthWgsl), cd.compute.entryPoint = "main";
+    depth_pipeline_ = gpu_.device.CreateComputePipeline(&cd);
+  }
+  const uint32_t words = s.bytes() / 4, groups = (words + 63) / 64, p[4] = {s.width, words, s.pixel_bytes(), scale_};
+  const wgpu::Buffer out = room(gpu_, s.bytes());
+  wgpu::TextureViewDescriptor depth{}, stencil{};
+  depth.aspect = wgpu::TextureAspect::DepthOnly, stencil.aspect = wgpu::TextureAspect::StencilOnly;
+  wgpu::BindGroupEntry e[4] = {};
+  e[0].binding = 0, e[0].textureView = s.texture.CreateView(&depth);
+  e[1].binding = 1, e[1].textureView = s.texture.CreateView(&stencil);
+  e[2].binding = 2, e[2].buffer = out;
+  e[3].binding = 3, e[3].buffer = make_buffer(gpu_, p, sizeof p, wgpu::BufferUsage::Uniform), e[3].size = sizeof p;
+  wgpu::BindGroupDescriptor group{};
+  group.layout = depth_pipeline_.GetBindGroupLayout(0);
+  group.entryCount = 4, group.entries = e;
+  const wgpu::ComputePassEncoder pass = encoder.BeginComputePass();
+  pass.SetPipeline(depth_pipeline_);
+  pass.SetBindGroup(0, gpu_.device.CreateBindGroup(&group));
+  pass.DispatchWorkgroups(std::min(groups, 65535u), (groups + 65534) / 65535);
+  pass.End();
+  return out;
 }
-} // namespace
 
-// a color buffer from what its memory will hold
+// what the screen shows, when memory does not have it yet and no one transfer made it: put together on the GPU
+wgpu::Buffer Renderer::picture_late(uint32_t address, uint32_t size) {
+  size = (size + 3) & ~3u;
+  if (!late_can() || !late_in(address, size)) return nullptr;
+  uint32_t at = 0;
+  const wgpu::Buffer out = gathered(address, size, at, true);
+  if (out) ++stats_.pictures_late;
+  return out;
+}
+
+void Renderer::depth_from(Surface& s, const wgpu::Buffer& from, uint32_t at) {
+  submit({}); // the draws that read or make it as it was
+  const uint32_t w = s.width * scale_, h = s.height * scale_, row = align_up(w, 256), bpp = s.pixel_bytes();
+  const wgpu::CommandEncoder encoder = gpu_.device.CreateCommandEncoder();
+  const wgpu::Buffer words = room(gpu_, uint64_t{w} * h * 4), stencil = room(gpu_, uint64_t{row} * h);
+  move_bytes(encoder, 3, from, words, {at, s.width, s.height, bpp, w, scale_}, (w + 7) / 8, (h + 7) / 8);
+  if (bpp == 4) move_bytes(encoder, 3, from, stencil, {at, s.width, s.height, bpp, row / 4, scale_, 1}, (w / 4 + 7) / 8, (h + 7) / 8);
+  wgpu::TexelCopyBufferInfo source{};
+  source.buffer = stencil, source.layout.bytesPerRow = row, source.layout.rowsPerImage = h;
+  wgpu::TexelCopyTextureInfo to{};
+  to.texture = s.texture, to.aspect = wgpu::TextureAspect::StencilOnly;
+  const wgpu::Extent3D extent{w, h, 1};
+  encoder.CopyBufferToTexture(&source, &to, &extent); // without one: zero, as a new buffer is
+  const uint32_t size[4] = {w, h, 0, 0};
+  wgpu::BindGroupEntry e[2] = {};
+  e[0].binding = 0, e[0].buffer = words;
+  e[1].binding = 1, e[1].buffer = make_buffer(gpu_, size, sizeof size, wgpu::BufferUsage::Uniform), e[1].size = sizeof size;
+  wgpu::BindGroupDescriptor group{};
+  group.layout = depth_upload_layout_, group.entryCount = 2, group.entries = e;
+  wgpu::RenderPassDepthStencilAttachment da{};
+  da.view = s.texture.CreateView();
+  da.depthLoadOp = wgpu::LoadOp::Clear, da.depthStoreOp = wgpu::StoreOp::Store, da.depthClearValue = 0;
+  da.stencilLoadOp = wgpu::LoadOp::Load, da.stencilStoreOp = wgpu::StoreOp::Store;
+  wgpu::RenderPassDescriptor rp{};
+  rp.depthStencilAttachment = &da;
+  const wgpu::RenderPassEncoder pass = encoder.BeginRenderPass(&rp);
+  pass.SetPipeline(depth_upload_);
+  pass.SetBindGroup(0, gpu_.device.CreateBindGroup(&group));
+  pass.Draw(3);
+  pass.End();
+  const wgpu::CommandBuffer commands = encoder.Finish();
+  gpu_.queue.Submit(1, &commands);
+}
+
+// a buffer from what its memory will hold
 bool Renderer::load_late(Surface& s) {
-  if (!late_can() || s.depth || s.width % 8 || s.height % 8 || !late_in(s.address, s.bytes())) return false;
+  if (!late_can() || s.width % 8 || s.height % 8 || !late_in(s.address, s.bytes())) return false;
   uint32_t at = 0;
   const wgpu::Buffer from = gathered(s.address, s.bytes(), at, false);
   if (!from) return false;
+  if (s.depth) {
+    depth_from(s, from, at);
+    s.loaded = true;
+    if (between_) keep_loaded(s);
+    ++s.version;
+    ++stats_.loads_late;
+    return true;
+  }
   const uint32_t w = s.width * scale_, h = s.height * scale_, row = align_up(w * 4, 256);
   const wgpu::Buffer texels = room(gpu_, uint64_t{row} * h);
   const wgpu::CommandEncoder encoder = gpu_.device.CreateCommandEncoder();

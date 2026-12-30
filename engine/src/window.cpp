@@ -911,6 +911,7 @@ static void compose(pn_window* w, const pn_screen screens[2], const wgpu::Textur
     }
     // drawn by a transfer on the GPU: shown from there; otherwise from memory
     wgpu::Buffer source = renderer.picture(s.address, bytes);
+    if (!source) source = renderer.picture_late(s.address, bytes);
     if (!source) {
       renderer.sync(s.address, bytes);
       const uint32_t padded = (bytes + 3) & ~3u;

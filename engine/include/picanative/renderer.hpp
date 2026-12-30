@@ -75,6 +75,7 @@ public:
   // there since (as far as the renderer is told); null otherwise. A window
   // shows a screen from it without reading anything back.
   wgpu::Buffer picture(uint32_t address, uint32_t size) const;
+  wgpu::Buffer picture_late(uint32_t address, uint32_t size);
   // with a resolution scale: the picture at that resolution, as the surface
   // it came from had it (flipped when the transfer flipped), or null
   wgpu::TextureView picture_view(uint32_t address, bool& flip) const;
@@ -120,7 +121,7 @@ public:
     uint64_t tex_calls = 0, textures_updated = 0; // updated: in part, in place
     double vertices_time = 0;     // of those: the vertices made on the processor
     uint64_t vertices_worked = 0;
-    uint64_t stores_dropped = 0, gpu_texture_copies = 0, chains_made = 0, stores_late = 0, loads_late = 0, transfers_late = 0, copies_late = 0; // waits for the GPU spared
+    uint64_t stores_dropped = 0, gpu_texture_copies = 0, chains_made = 0, stores_late = 0, loads_late = 0, transfers_late = 0, copies_late = 0, pictures_late = 0; // waits for the GPU spared
     double submit_buffers = 0, submit_draws = 0; // of encoding: the buffers made, the draws encoded
     uint64_t submit_bytes = 0, arena_bytes = 0, lut_bytes = 0;
     uint64_t pipelines_warmed = 0;
@@ -246,7 +247,7 @@ private:
   Surface& surface(uint32_t address, uint32_t width, uint32_t height, bool depth, uint32_t format = 0);
   void load(Surface& surface);
   void store(Surface& surface, const std::vector<uint8_t>& data);
-  void remember(Surface& surface); // memory under a surface as drawing into it begins
+  void remember(Surface& surface, const Surface* beside = nullptr); // memory under a surface as drawing into it begins
   wgpu::TextureView texture(const pica::State& state, int unit, uint32_t uniforms[4], float border[4], float lod[4]);
   wgpu::TextureView cube_texture(const pica::State& state, uint32_t uniforms[4], float border[4], float lod[4]);
   wgpu::TextureView empty_cube_;
@@ -409,6 +410,9 @@ private:
   void deliver_later(uint32_t address, uint32_t size, const wgpu::Buffer& buffer, std::vector<uint8_t> before);
   bool store_late(Surface& s);
   bool load_late(Surface& s);
+  void depth_from(Surface& s, const wgpu::Buffer& from, uint32_t at);
+  wgpu::Buffer depth_bytes(const wgpu::CommandEncoder& encoder, Surface& s);
+  wgpu::ComputePipeline depth_pipeline_;
   wgpu::Buffer gathered(uint32_t address, uint32_t size, uint32_t& at, bool own);
   bool transfer_late(uint32_t input, uint32_t output, uint32_t input_dimensions, uint32_t output_dimensions, uint32_t flags,
                      uint32_t input_bytes, uint32_t output_bytes);
@@ -416,7 +420,7 @@ private:
   void move_bytes(const wgpu::CommandEncoder& encoder, int what, const wgpu::Buffer& from, const wgpu::Buffer& to,
                   const uint32_t (&parameters)[12], uint32_t across, uint32_t down);
   wgpu::ShaderModule bytes_module_;
-  wgpu::ComputePipeline bytes_pipelines_[3];
+  wgpu::ComputePipeline bytes_pipelines_[4];
   std::set<uint32_t> pictures_read_;
   struct Picture {
     uint32_t address, size;
