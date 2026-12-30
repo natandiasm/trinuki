@@ -160,6 +160,7 @@ public:
     uint64_t lists_run = 0;
     uint64_t draws = 0, skipped = 0, passes = 0, pipelines = 0, textures_decoded = 0, textures_compressed = 0, flushes = 0;
     uint64_t shader_errors = 0, waiting = 0, gpu_transfers = 0, pictures_fetched = 0, textures_dropped = 0, general = 0; // general: draws done with the general pipeline // waiting: draws skipped while their pipeline compiles
+    uint64_t unready = 0; // of the skipped, those with no shader yet, nor one to stand in for it: objects missing
     uint64_t spared = 0; // of the skipped, those left out for the GPU's sake (spare_gpu)
     uint64_t worked = 0; // draws whose vertices were made before the pass, with their own fragment stage
     // vertex programs: translations loaded (load_translations), programs translated while running

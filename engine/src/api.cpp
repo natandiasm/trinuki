@@ -135,9 +135,9 @@ void pn_times(pn_engine* e, double out[7]) {
 void pn_print_stats(pn_engine* e) {
   Hold hold(e->lock);
   const auto& s = e->renderer->stats();
-  std::printf("[picanative] draws with the general pipeline %llu, left out %llu (%llu for the GPU's sake); pictures fetched for the CPU %llu "
+  std::printf("[picanative] draws with the general pipeline %llu, left out %llu (%llu with no shader yet, %llu for the GPU's sake); pictures fetched for the CPU %llu "
               "of %llu; textures dropped %llu, kept compressed %llu of %llu\n",
-              static_cast<unsigned long long>(s.general), static_cast<unsigned long long>(s.skipped), static_cast<unsigned long long>(s.spared),
+              static_cast<unsigned long long>(s.general), static_cast<unsigned long long>(s.skipped), static_cast<unsigned long long>(s.unready), static_cast<unsigned long long>(s.spared),
               static_cast<unsigned long long>(s.pictures_fetched), static_cast<unsigned long long>(s.gpu_transfers),
               static_cast<unsigned long long>(s.textures_dropped),
               static_cast<unsigned long long>(s.textures_compressed), static_cast<unsigned long long>(s.textures_decoded));

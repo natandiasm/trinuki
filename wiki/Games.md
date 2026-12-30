@@ -3,7 +3,7 @@
 | Game | ID | Status | Typical FPS | Game's own rate | Last tested |
 |---|---|---|---|---|---|
 | [Kirby: Planet Robobot](Kirby-Planet-Robobot) | `0004000000183600` | 🟢 **Stable** | 51 (59–60 once shaders are ready) | 60 | v0.1.121 |
-| [Luigi's Mansion: Dark Moon](Luigis-Mansion-Dark-Moon) | `0004000000055F00` | 🟠 **Unstable** | 33 (as low as 24) | 30 | v0.1.121 |
+| [Luigi's Mansion: Dark Moon](Luigis-Mansion-Dark-Moon) | `0004000000055F00` | 🟠 **Unstable** | 33 (as low as 28) | 30 | v0.1.122 |
 | [Mars3DS](Mars3DS) (homebrew) | `0004000000232100` | 🟢 **Stable** | 59 | 60 | v0.1.41 |
 | [Super Mario 3D Land](Super-Mario-3D-Land) | `0004000000054000` | 🟢 **Stable** | 58 with "Always 60 FPS" | 30 | v0.1.121 |
 

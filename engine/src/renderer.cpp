@@ -2685,7 +2685,7 @@ void Renderer::record(const pica::State& state, bool indexed, const std::vector<
   }
   const bool spared = d.pipeline && with_general != stats_.general && general_drawn_++ >= general_most_; // (spare_gpu)
   if (!d.pipeline || spared) {
-    ++stats_.skipped, stats_.spared += spared;
+    ++stats_.skipped, stats_.spared += spared, stats_.unready += !spared;
     return;
   }
 

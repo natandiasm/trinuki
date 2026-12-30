@@ -1,4 +1,7 @@
 #include "picanative/gpu.hpp"
+#include "picanative/workers.hpp"
+
+#include <dawn/native/DawnNative.h>
 
 #include <array>
 #include <chrono>
@@ -81,6 +84,8 @@ bool wait(Context& context, wgpu::Future future) {
 bool create(Context& context, std::string& error, wgpu::BackendType backend) {
   const std::array features{wgpu::InstanceFeatureName::TimedWaitAny};
   wgpu::InstanceDescriptor instance_descriptor{};
+  dawn::native::DawnInstanceDescriptor ours{};
+  if (!std::getenv("PN_DAWN_POOL")) ours.platform = platform(), instance_descriptor.nextInChain = &ours; // set: Dawn's own threads, to compare
   instance_descriptor.requiredFeatureCount = features.size();
   instance_descriptor.requiredFeatures = features.data();
   context.instance = wgpu::CreateInstance(&instance_descriptor);
