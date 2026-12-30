@@ -74,6 +74,12 @@ void pn_set_watch_hook(pn_engine* e, pn_watch_fn hook, void* user) {
   else e->renderer->on_watch = nullptr;
 }
 
+void pn_set_ahead_hook(pn_engine* e, pn_ahead_fn hook, void* user) {
+  Hold hold(e->lock);
+  if (hook) e->renderer->on_ahead = [hook, user] { hook(user); };
+  else e->renderer->on_ahead = nullptr;
+}
+
 void pn_set_native_operations(pn_engine* e, pn_native_fn run, void* user) {
   Hold hold(e->lock);
   if (run) e->renderer->processor().on_native = [run, user](uint32_t operation) { run(user, operation); };

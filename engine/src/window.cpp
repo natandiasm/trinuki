@@ -742,6 +742,7 @@ double seconds_now() { return std::chrono::duration<double>(std::chrono::steady_
 bool wait_for_gpu(pn_window* w) {
   constexpr double kLongest = 0.25; // seconds: past it something is wrong, and the window is asked all the same
   Hold::showing = true;
+  w->engine->gpu.queue.settle(); // (the last present would wait for it with the engine held)
   const double from = seconds_now();
   double locked = 0;
   for (bool behind = false;; behind = true) {
@@ -763,6 +764,7 @@ bool wait_for_gpu(pn_window* w) {
 
 // the window's picture to the display. When it was asked for, was there, and was drawn
 void hand_over(pn_window* w, double asked, double acquired, double drawn) {
+  w->engine->gpu.queue.settle();
   w->surface.Present();
   const double handing = seconds_now() - drawn; // a driver may wait for the GPU here as well
   w->engine->renderer->gpu_took(std::exchange(w->waited, 0) + handing);
@@ -1012,6 +1014,7 @@ static void compose(pn_window* w, const pn_screen screens[2], const wgpu::Textur
       if (lower.status == wgpu::SurfaceGetCurrentTextureStatus::SuccessOptimal ||
           lower.status == wgpu::SurfaceGetCurrentTextureStatus::SuccessSuboptimal) {
         frame_pass(lower.texture, [&](const wgpu::RenderPassEncoder& pass) { draw(pass, 1, w->second_place()); });
+        g.queue.settle();
         w->second_surface.Present();
       } else if (lower.status == wgpu::SurfaceGetCurrentTextureStatus::Lost) {
         // its window went away: never configure it again (that loses the device)
@@ -1162,7 +1165,7 @@ int pn_window_shot(pn_window* w, const pn_screen screens[2], const char* path) {
   const wgpu::CommandEncoder encoder = g.device.CreateCommandEncoder();
   encoder.CopyTextureToBuffer(&from, &to, &td.size);
   const wgpu::CommandBuffer commands = encoder.Finish();
-  g.queue.Submit(1, &commands);
+  g.queue.Submit(1, &commands), g.queue.settle();
   bool mapped = false;
   gpu::wait(g, back.MapAsync(wgpu::MapMode::Read, 0, bd.size, wgpu::CallbackMode::WaitAnyOnly,
                              [&](wgpu::MapAsyncStatus status, wgpu::StringView) { mapped = status == wgpu::MapAsyncStatus::Success; }));

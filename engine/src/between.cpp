@@ -24,22 +24,22 @@ void Renderer::keep_frames(bool on) {
   stand_down();
 }
 
-void Renderer::keep_draws(const DrawBuffers& buffers) {
+void Renderer::keep_draws(const DrawBuffers& buffers, const gpu::Held& uniforms, const gpu::Held& arena) {
   Between& b = *between_;
   if (b.now.size() >= 64) b.now.clear(), b.cut = true; // nothing shown on the top screen for long
-  const size_t draws = pending_.size(), bytes = uniforms_.size();
+  const size_t draws = pending_.size();
   const bool made = std::any_of(pending_.begin(), pending_.end(), [](const PendingDraw& d) { return d.program != nullptr; });
-  b.now.emplace_back(std::move(pending_), buffers, std::move(uniforms_), made ? arena_ : std::vector<uint8_t>());
+  b.now.emplace_back(std::move(pending_), buffers, uniforms, made ? arena : gpu::Held());
   // given away with their room: as much again at once, or each grows from nothing, copied every time
-  pending_ = {}, uniforms_ = {};
-  pending_.reserve(draws + draws / 8), uniforms_.reserve(bytes + bytes / 8);
+  pending_ = {};
+  pending_.reserve(draws + draws / 8);
 }
 
 void Renderer::keep_loaded(Surface& s) { between_->loaded.insert(&s); }
 
 void Renderer::keep_move(void* what) {
   Between& b = *between_;
-  if (b.now.empty()) b.now.emplace_back(std::vector<PendingDraw>(), DrawBuffers{}, std::vector<uint8_t>(), std::vector<uint8_t>());
+  if (b.now.empty()) b.now.emplace_back(std::vector<PendingDraw>(), DrawBuffers{}, gpu::Held(), gpu::Held());
   auto& moves = b.now.back().moves;
   if (moves.size() >= 256) moves.clear(), b.cut = true; // nothing shown on the top screen for long
   moves.push_back(std::move(*static_cast<Between::Move*>(what)));
@@ -325,26 +325,26 @@ bool Renderer::stand_in(uint32_t address, float part) {
       continue;
     }
     std::vector<PendingDraw> draws = batch.draws;
-    std::vector<uint8_t> uniforms = batch.uniforms;
+    std::vector<uint8_t> uniforms = *batch.uniforms;
     std::map<std::pair<uint32_t, int64_t>, uint32_t> mixed; // draws that share both blocks share theirs
     for (size_t i = 0; i < draws.size(); ++i) {
       if (batch.before[i] < 0 || !draws[i].reads) continue;
       const auto [place, added] = mixed.try_emplace({draws[i].vs_offset, batch.before[i]}, static_cast<uint32_t>(uniforms.size()));
       if (added) {
-        const uint8_t* a = before.batches[static_cast<size_t>(batch.before[i] >> 32)].uniforms.data() + (batch.before[i] & 0xFFFFFFFF);
-        const uint8_t* b = batch.uniforms.data() + draws[i].vs_offset;
+        const uint8_t* a = before.batches[static_cast<size_t>(batch.before[i] >> 32)].uniforms->data() + (batch.before[i] & 0xFFFFFFFF);
+        const uint8_t* b = batch.uniforms->data() + draws[i].vs_offset;
         float from[96 * 4], to[96 * 4], out[96 * 4];
         std::memcpy(from, a, sizeof from), std::memcpy(to, b, sizeof to);
         mix(from, to, part, *draws[i].reads, out);
         uniforms.resize(uniforms.size() + align_up(kVsUniformsSize, kUniformAlign), 0);
-        std::memcpy(uniforms.data() + place->second, batch.uniforms.data() + draws[i].vs_offset, kVsUniformsSize);
+        std::memcpy(uniforms.data() + place->second, batch.uniforms->data() + draws[i].vs_offset, kVsUniformsSize);
         std::memcpy(uniforms.data() + place->second, out, sizeof out);
       }
       draws[i].vs_offset = place->second;
     }
     DrawBuffers buffers = batch.buffers;
     buffers.uniforms = make_buffer(gpu_, uniforms.data(), uniforms.size(), wgpu::BufferUsage::Uniform);
-    buffers.arena_data = batch.arena.data(), buffers.uniform_data = uniforms.data();
+    buffers.arena_data = batch.arena ? batch.arena->data() : nullptr, buffers.uniform_data = uniforms.data();
     encode_draws(encoder, draws, buffers);
     for (const Between::Move& m : batch.moves) move(m);
   }

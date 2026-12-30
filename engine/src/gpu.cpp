@@ -1,6 +1,7 @@
 #include "picanative/gpu.hpp"
 
 #include <array>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -171,8 +172,102 @@ bool create(Context& context, std::string& error, wgpu::BackendType backend) {
     if (error.empty()) error = "cannot create a GPU device";
     return false;
   }
-  context.queue = context.device.GetQueue();
+  context.queue.start(context.device.GetQueue(), context.threads);
   return true;
+}
+
+Held Rooms::hold(std::vector<uint8_t>& bytes) {
+  const size_t room = bytes.size() + bytes.size() / 8;
+  auto* kept = new std::vector<uint8_t>(std::move(bytes));
+  Held held(kept, [spare = spare_](std::vector<uint8_t>* done) {
+    {
+      const std::lock_guard lock(spare->lock);
+      if (spare->rooms.size() < 4 && done->capacity() <= 4u << 20) spare->rooms.push_back(std::move(*done));
+    }
+    delete done;
+  });
+  bytes = {};
+  {
+    const std::lock_guard lock(spare_->lock);
+    if (!spare_->rooms.empty()) bytes = std::move(spare_->rooms.back()), spare_->rooms.pop_back();
+  }
+  bytes.clear();
+  bytes.reserve(room);
+  return held;
+}
+
+void Queue::start(const wgpu::Queue& queue, bool threads) { queue_ = queue, threads_ = threads && !std::getenv("PN_NO_SENDER"); }
+
+Queue::~Queue() {
+  settle();
+  {
+    const std::lock_guard held(lock_);
+    end_ = true;
+  }
+  asked_.notify_all();
+  if (thread_.joinable()) thread_.join();
+}
+
+void Queue::Submit(size_t count, const wgpu::CommandBuffer* commands) {
+  if (!threads_) return queue_.Submit(count, commands);
+  later([held = std::vector<wgpu::CommandBuffer>(commands, commands + count)](const wgpu::Queue& queue) { queue.Submit(held.size(), held.data()); });
+}
+
+void Queue::later(std::function<void(const wgpu::Queue&)> work) {
+  if (!threads_) return work(queue_);
+  {
+    std::unique_lock held(lock_);
+    if (!thread_.joinable()) thread_ = std::thread([this] { run(); });
+    if (left_.load() >= kMost) kept_ = false, asked_.notify_one();
+    done_.wait(held, [&] { return left_.load() < kMost; });
+    work_.push_back(std::move(work)), ++left_;
+    if (kept_) return;
+  }
+  asked_.notify_one();
+}
+
+void Queue::keep(bool on) {
+  if (!threads_) return;
+  {
+    const std::lock_guard held(lock_);
+    kept_ = on;
+  }
+  if (!on) asked_.notify_one();
+}
+
+void Queue::settle() {
+  if (left_.load(std::memory_order_acquire) == 0) return;
+  const auto from = std::chrono::steady_clock::now();
+  std::unique_lock held(lock_);
+  if (std::exchange(kept_, false)) asked_.notify_one();
+  done_.wait(held, [&] { return left_.load() == 0; });
+  waited_.fetch_add(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - from).count(), std::memory_order_relaxed);
+}
+
+void Queue::run() {
+#if defined(__linux__)
+  // ahead of the compilers and level with nobody the game waits for; on any core, not only those of the thread that
+  // started it (the host keeps that one to the fast ones)
+  setpriority(PRIO_PROCESS, static_cast<id_t>(syscall(SYS_gettid)), -7);
+  cpu_set_t every;
+  CPU_ZERO(&every);
+  for (long i = 0, n = std::min<long>(sysconf(_SC_NPROCESSORS_CONF), CPU_SETSIZE); i < n; ++i) CPU_SET(i, &every);
+  sched_setaffinity(0, sizeof every, &every);
+#endif
+  std::unique_lock held(lock_);
+  for (;;) {
+    asked_.wait(held, [&] { return end_ || (!work_.empty() && !kept_); });
+    if (work_.empty()) return;
+    auto work = std::move(work_.front());
+    work_.pop_front();
+    held.unlock();
+    const auto from = std::chrono::steady_clock::now();
+    work(queue_), work = nullptr;
+    aside_.fetch_add(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - from).count(), std::memory_order_relaxed);
+    held.lock();
+    --left_;
+    done_.notify_all();
+  }
 }
 
 std::vector<uint8_t> read_back(Context& context, const wgpu::Buffer& buffer, uint64_t size) {
@@ -183,7 +278,7 @@ std::vector<uint8_t> read_back(Context& context, const wgpu::Buffer& buffer, uin
   const wgpu::CommandEncoder encoder = context.device.CreateCommandEncoder();
   encoder.CopyBufferToBuffer(buffer, 0, staging, 0, descriptor.size);
   const wgpu::CommandBuffer commands = encoder.Finish();
-  context.queue.Submit(1, &commands);
+  context.queue.Submit(1, &commands), context.queue.settle();
   std::vector<uint8_t> out(size);
   bool mapped = false;
   wait(context, staging.MapAsync(wgpu::MapMode::Read, 0, descriptor.size, wgpu::CallbackMode::WaitAnyOnly,

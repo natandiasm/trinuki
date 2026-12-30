@@ -54,6 +54,12 @@ PN_API void pn_set_pending_hook(pn_engine* engine, pn_pending_fn hook, void* use
    that a thread waiting for the engine may hold */
 typedef uint64_t (*pn_watch_fn)(void* user, uint32_t address, uint32_t size);
 PN_API void pn_set_watch_hook(pn_engine* engine, pn_watch_fn hook, void* user);
+/* called from inside pn_display_transfer where all that is left of it is the GPU's: the game's memory is read no more,
+   and its output, pending before as it is after, is still guarded against the game's writes (each waits for the engine).
+   The host can tell the game there that the transfer has ended, rather than when the call returns, the picture's draws
+   sent. With the engine's lock, as the hook above */
+typedef void (*pn_ahead_fn)(void* user);
+PN_API void pn_set_ahead_hook(pn_engine* engine, pn_ahead_fn hook, void* user);
 
 /* a host that does a game's graphics library natively puts marks in the game's command lists in place of the
    commands the library made (register 0x2F0, which the PICA200 has not): each one met calls this, in the list's

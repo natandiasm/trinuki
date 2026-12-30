@@ -195,6 +195,9 @@ void Renderer::tell_memory() {
                ms(&Stats::encode), more(&Stats::draws), more(&Stats::draws_alike), more(&Stats::general), more(&Stats::worked), ms(&Stats::wait), more(&Stats::passes), more(&Stats::textures_decoded),
                more(&Stats::textures_compressed));
   told_stats_ = stats_;
+  static double aside = 0, waited = 0; // so far
+  std::fprintf(stderr, "[picanative] handed to the GPU by a thread of its own: %.0f ms, waited for %.0f ms\n", (gpu_.queue.aside() - aside) * 1000, (gpu_.queue.waited() - waited) * 1000);
+  aside = gpu_.queue.aside(), waited = gpu_.queue.waited();
   for (const auto& [of, spent] : waits_)
     if (spent.second > 0.05)
       std::fprintf(stderr, "[picanative] pixels read back: %s, %u times, %.0f ms\n", of.c_str(), spent.first, spent.second * 1000);

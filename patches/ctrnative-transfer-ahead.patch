@@ -1,0 +1,89 @@
+--- a/src/host/gsp.cpp
++++ b/src/host/gsp.cpp
+@@ -264,6 +264,17 @@
+   has_ended_ = true;
+ }
+ 
++void Gsp::ahead() {
++  if (!threaded_ || quiet_ || told_ || (engine_interp_ && engine_interp_->enabled()) || std::this_thread::get_id() != worker_.get_id()) return;
++  {
++    std::lock_guard<std::mutex> hold(jobs_mutex_);
++    ended_.push_back(kPpf);
++    has_ended_ = early_ = told_ = true;
++  }
++  if (auto lock = kernel_.try_lock()) kernel_.nudge();
++  else kernel_.wake();
++}
++
+ void Gsp::deliver() {
+   if (ring_owed_ && kernel_.game_stands()) {
+     ring_owed_ = false;
+@@ -278,7 +289,8 @@
+   std::vector<Interrupt> ended;
+   {
+     std::lock_guard<std::mutex> hold(jobs_mutex_);
+-    if (working_ || !jobs_.empty()) return;
++    if (!early_ && (working_ || !jobs_.empty())) return;
++    early_ = false;
+     has_ended_.store(false, std::memory_order_relaxed);
+     ended.swap(ended_);
+   }
+@@ -535,7 +547,8 @@
+         on_picture(made);
+       }
+     }
+-    post(kPpf);
++    if (!told_) post(kPpf);
++    told_ = false;
+     break;
+   case 0x04: // TextureCopy(input, output, size, input gap, output gap)
+     { Timed t{kind_seconds[6]}; pn_texture_copy(engine_, physical(d[0]), physical(d[1]), d[2], d[3], d[4]); }
+--- a/src/host/gsp.hpp
++++ b/src/host/gsp.hpp
+@@ -69,6 +69,9 @@
+   // an image is shown: the worker sleeps at once instead of looking for the next request (the next image's is
+   // milliseconds away: 2.5 ms of a core looked away 120 times a second on the AYN Thor, the battery's)
+   void image_over() { image_over_.store(true, std::memory_order_relaxed), left_made_.store(false, std::memory_order_relaxed); }
++  // the engine, from inside a transfer: the rest of it is the GPU's alone. The game is told of its end there: it waited
++  // for the whole picture's draws to be sent to the GPU, the last thing of its step, with nothing else to do
++  void ahead();
+   void drain(); // with the kernel's lock: every request waiting is done and its interrupts are out
+   // with the kernel's lock: a request of the queue (id, its 7 words) run now, none of its interrupts given to the game: an
+   // image added between two steps, which the console never drew (native 80). id 0x100: the memory at d[0] (d[1] bytes)
+@@ -116,6 +119,7 @@
+   std::deque<Job> jobs_;
+   std::vector<Interrupt> ended_;
+   bool working_ = false;
++  bool early_ = false, told_ = false; // ended_ to be given though the worker is at work; its transfer's end already told
+   std::atomic<bool> leaving_{false}, has_ended_{false};
+   std::atomic<int> pending_{0}; // jobs_'s size, read without its lock
+   std::atomic<bool> left_made_{false}; // this image's top picture went to a framebuffer the game named
+--- a/src/host/main.cpp
++++ b/src/host/main.cpp
+@@ -447,6 +447,18 @@
+ extern "C" __attribute__((weak)) void pn_set_watch_hook(pn_engine*, uint64_t (*)(void*, uint32_t, uint32_t), void*);
+ #endif
+ 
++#if !defined(_WIN32)
++extern "C" __attribute__((weak)) void pn_set_ahead_hook(pn_engine*, void (*)(void*), void*);
++#endif
++
++// CTRN_NO_AHEAD=1: a transfer's end told when all of it is done, as before
++void tell_ahead(pn_engine* engine, host::Gsp& gsp) {
++#if !defined(_WIN32)
++  if (pn_set_ahead_hook && !std::getenv("CTRN_NO_AHEAD") && !std::getenv("CTRN_NO_GUARD"))
++    pn_set_ahead_hook(engine, [](void* user) { static_cast<host::Gsp*>(user)->ahead(); }, &gsp);
++#endif
++}
++
+ // CTRN_NO_WATCH=1: the engine compares, as before
+ void guard_watching(pn_engine* engine, host::Memory& memory) {
+   if (std::getenv("CTRN_NO_WATCH")) return;
+@@ -908,6 +920,7 @@
+   host::EngineInterp engine_interp(memory);
+   gfx_natives.set_engine_interp(&engine_interp);
+   gsp.set_engine_interp(&engine_interp);
++  tell_ahead(engine, gsp);
+   gsp.set_stereo(settings_look.stereo != 0);
+   host::Dsp dsp(kernel);
+   host::Csnd csnd(kernel);

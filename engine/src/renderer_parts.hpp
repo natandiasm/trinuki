@@ -119,8 +119,8 @@ struct Renderer::Between {
   struct Batch { // a submit's draws and what they read
     std::vector<PendingDraw> draws;
     DrawBuffers buffers;
-    std::vector<uint8_t> uniforms, arena; // the arena where the processor makes vertices from it
-    Batch(std::vector<PendingDraw> d, const DrawBuffers& b, std::vector<uint8_t> u, std::vector<uint8_t> a)
+    gpu::Held uniforms, arena; // the arena where the processor makes vertices from it
+    Batch(std::vector<PendingDraw> d, const DrawBuffers& b, gpu::Held u, gpu::Held a)
         : draws(std::move(d)), buffers(b), uniforms(std::move(u)), arena(std::move(a)) {}
     Batch(Batch&&) noexcept = default; // (or a growing vector copies them)
     Batch& operator=(Batch&&) = default;

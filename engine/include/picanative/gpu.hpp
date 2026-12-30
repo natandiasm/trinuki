@@ -2,20 +2,87 @@
 
 #include <webgpu/webgpu_cpp.h>
 
+#include <atomic>
+#include <condition_variable>
 #include <cstdint>
+#include <deque>
 #include <filesystem>
+#include <functional>
+#include <memory>
+#include <mutex>
 #include <string>
+#include <thread>
+#include <utility>
 #include <vector>
 
 // The WebGPU device the engine draws with (Dawn: D3D12 or Vulkan on
 // Windows, Vulkan on Android), set up as Aurora sets it up.
 namespace picanative::gpu {
 
+// Bytes given away, read by whoever holds them (the queue's thread, the pictures in between) for as long as they do. Their
+// room then comes back for the next: half a megabyte a picture asked of the system each time, it had to be cleared first.
+using Held = std::shared_ptr<const std::vector<uint8_t>>;
+class Rooms {
+public:
+  Held hold(std::vector<uint8_t>& bytes); // `bytes` is left empty, with as much room again
+private:
+  struct Spare {
+    std::mutex lock;
+    std::vector<std::vector<uint8_t>> rooms;
+  };
+  std::shared_ptr<Spare> spare_ = std::make_shared<Spare>();
+};
+
+// The device's queue, its work handed over by a thread of its own where the device takes several: a driver's part in a
+// picture's draws and the copies of what they read are half of what a picture costs the engine, and the game waits for the
+// engine. Everything goes in the order it was asked for; settle() waits until all of it is with the driver, which a
+// write into something in use, a map or a present asks for first. PN_NO_SENDER=1: all of it at once, as before.
+class Queue {
+public:
+  Queue() = default;
+  Queue(Queue&&) = delete;
+  ~Queue();
+  void start(const wgpu::Queue& queue, bool threads);
+
+  void later(std::function<void(const wgpu::Queue&)> work);
+  void settle();
+  // while one lives, what is asked for is kept: the thread, at work on the first of it, would have the device to itself
+  // each time the one asking needs it for the rest. (Anything that waits for the queue lets it go before.)
+  struct Together {
+    Queue& queue;
+    explicit Together(Queue& q) : queue(q) { queue.keep(true); }
+    ~Together() { queue.keep(false); }
+  };
+  void Submit(size_t count, const wgpu::CommandBuffer* commands);
+  void WriteBuffer(const wgpu::Buffer& buffer, uint64_t offset, const void* data, size_t size) { settle(), queue_.WriteBuffer(buffer, offset, data, size); }
+  void WriteTexture(const wgpu::TexelCopyTextureInfo* to, const void* data, size_t size, const wgpu::TexelCopyBufferLayout* layout, const wgpu::Extent3D* extent) {
+    settle(), queue_.WriteTexture(to, data, size, layout, extent);
+  }
+  template <typename Mode, typename F> wgpu::Future OnSubmittedWorkDone(Mode mode, F&& done) { return settle(), queue_.OnSubmittedWorkDone(mode, std::forward<F>(done)); }
+  // for what nothing handed over before can be using: new buffers, or parts of one never written yet
+  const wgpu::Queue& unused() const { return queue_; }
+  double aside() const { return aside_.load(std::memory_order_relaxed) * 1e-9; } // seconds of work done there
+  double waited() const { return waited_.load(std::memory_order_relaxed) * 1e-9; } // and waited for by others
+
+private:
+  static constexpr size_t kMost = 6; // on the way
+  void run();
+  void keep(bool on);
+  wgpu::Queue queue_;
+  bool threads_ = false, end_ = false, kept_ = false;
+  std::thread thread_;
+  std::mutex lock_;
+  std::condition_variable asked_, done_;
+  std::deque<std::function<void(const wgpu::Queue&)>> work_;
+  std::atomic<size_t> left_{0}; // asked for and not done
+  std::atomic<int64_t> aside_{0}, waited_{0};
+};
+
 struct Context {
   wgpu::Instance instance;
   wgpu::Adapter adapter;
   wgpu::Device device;
-  wgpu::Queue queue;
+  Queue queue;
   std::string adapter_name;
   wgpu::BackendType backend = wgpu::BackendType::Undefined;
   bool etc2 = false; // it reads ETC2 textures

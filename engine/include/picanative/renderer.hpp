@@ -100,6 +100,7 @@ public:
   std::function<void(uint32_t address, uint32_t size, bool pending)> on_pending;
   // pn_set_watch_hook
   std::function<uint64_t(uint32_t address, uint32_t size)> on_watch;
+  std::function<void()> on_ahead; // api.h, pn_set_ahead_hook
   ~Renderer();
 
   // Runs a command list and its draws.
@@ -525,7 +526,7 @@ private:
   struct Between;
   std::unique_ptr<Between> between_; // null: no frames kept
   Picture stand_in_{};
-  void keep_draws(const DrawBuffers& buffers); // the pending ones, as they are sent
+  void keep_draws(const DrawBuffers& buffers, const gpu::Held& uniforms, const gpu::Held& arena); // the pending ones, as they are sent
   void keep_loaded(Surface& s);                // filled from memory
   void keep_move(void* move); // a Between::Move
   void keep_stored(Surface& s, const Shown& shown, const wgpu::Buffer& to);
@@ -626,6 +627,7 @@ private:
   // for its cone (tables read by its size, or with its sign)
   struct Reach { float distance[8], cone[2][8]; };
   std::unordered_map<uint32_t, Reach> reaches_; // by the tables' place
+  gpu::Rooms rooms_;                // for those two, given away at each submit
   std::vector<uint8_t> uniforms_;   // vertex shader and draw uniform blocks, 256-aligned
   std::vector<float> made_vertices_, again_; // the pending draws' vertices made on the processor, and the kept ones'
   uint32_t made_bytes_ = 0;                  // of the pending ones

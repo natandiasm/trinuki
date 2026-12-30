@@ -21,12 +21,16 @@
 
 namespace picanative {
 
-wgpu::Buffer make_buffer(gpu::Context& g, const void* data, size_t size, wgpu::BufferUsage usage) {
+static wgpu::Buffer empty_buffer(gpu::Context& g, size_t size, wgpu::BufferUsage usage) {
   wgpu::BufferDescriptor d{};
   d.size = align_up(static_cast<uint32_t>(std::max<size_t>(size, 16)), 16);
   d.usage = usage | wgpu::BufferUsage::CopyDst;
-  const wgpu::Buffer buffer = g.device.CreateBuffer(&d);
-  if (data && size) g.queue.WriteBuffer(buffer, 0, data, align_up(static_cast<uint32_t>(size), 4));
+  return g.device.CreateBuffer(&d);
+}
+
+wgpu::Buffer make_buffer(gpu::Context& g, const void* data, size_t size, wgpu::BufferUsage usage) {
+  const wgpu::Buffer buffer = empty_buffer(g, size, usage);
+  if (data && size) g.queue.unused().WriteBuffer(buffer, 0, data, align_up(static_cast<uint32_t>(size), 4));
   return buffer;
 }
 
@@ -1604,6 +1608,7 @@ std::filesystem::path Renderer::making_file(const Recipe& recipe) const {
 
 // the run ends as it should: what still compiles is not to blame for it
 void Renderer::ending() {
+  gpu_.queue.settle(); // nothing half handed over as the process goes
   write_uses();
   ended_ = true;
   std::error_code ignored;
@@ -3064,11 +3069,12 @@ void Renderer::submit(const std::vector<Surface*>& back) {
   stats_.submit_bytes += arena_.size() + added_luts * 4 + uniforms_.size();
   stats_.arena_bytes += arena_.size(), stats_.lut_bytes += added_luts * 4;
   wgpu::Buffer arena, luts, uniforms;
+  gpu::Held arena_bytes, uniform_bytes;
   {
     Timed t{stats_.submit_buffers};
     make_room(arena_, 16);
     arena_.resize(align_up(static_cast<uint32_t>(arena_.size()), 16), 0); // the whole buffer written: Dawn clears it first otherwise
-    arena = make_buffer(gpu_, arena_.data(), arena_.size(), wgpu::BufferUsage::Storage | wgpu::BufferUsage::Index);
+    arena = empty_buffer(gpu_, arena_.size(), wgpu::BufferUsage::Storage | wgpu::BufferUsage::Index);
     if (!luts_buffer_) {
       wgpu::BufferDescriptor bd{};
       bd.size = kLutCapacity * 4;
@@ -3081,7 +3087,14 @@ void Renderer::submit(const std::vector<Surface*>& back) {
     luts_.clear();
     luts = luts_buffer_;
     send_shapes();
-    uniforms = make_buffer(gpu_, uniforms_.data(), uniforms_.size(), wgpu::BufferUsage::Uniform);
+    uniforms = empty_buffer(gpu_, uniforms_.size(), wgpu::BufferUsage::Uniform);
+    if (made_bytes_) vertices_.finish(); // it reads them
+    arena_most_ = std::max(arena_most_, arena_.size());
+    arena_bytes = rooms_.hold(arena_), uniform_bytes = rooms_.hold(uniforms_);
+    gpu_.queue.later([arena, arena_bytes, uniforms, uniform_bytes](const wgpu::Queue& queue) {
+      queue.WriteBuffer(arena, 0, arena_bytes->data(), arena_bytes->size());
+      if (!uniform_bytes->empty()) queue.WriteBuffer(uniforms, 0, uniform_bytes->data(), align_up(static_cast<uint32_t>(uniform_bytes->size()), 4));
+    });
   }
   const auto draws_start = std::chrono::steady_clock::now();
   const wgpu::CommandEncoder encoder = gpu_.device.CreateCommandEncoder();
@@ -3093,7 +3106,7 @@ void Renderer::submit(const std::vector<Surface*>& back) {
     vertices_.finish();
     send_vertices(made_vertices_.data(), made_bytes_);
   }
-  encode_draws(encoder, pending_, {arena, luts, uniforms, arena_.size(), luts_held() * 4, arena_.data(), uniforms_.data(), made_vertices_.data(), shapes_buffer_});
+  encode_draws(encoder, pending_, {arena, luts, uniforms, arena_bytes->size(), luts_held() * 4, arena_bytes->data(), uniform_bytes->data(), made_vertices_.data(), shapes_buffer_});
   const bool timed = clock_ && clock_->recording && !clock_->passes.empty() &&
                      (clock_->passes.size() >= Clock::kPasses || std::chrono::steady_clock::now() - clocked_at_ > std::chrono::milliseconds(100));
   if (timed) clock_->recording = false;
@@ -3145,6 +3158,7 @@ void Renderer::submit(const std::vector<Surface*>& back) {
   if (timed) clock_->mapped = start_reading(clock_->read, Clock::kPasses * 16);
   stats_.encode += std::chrono::duration<double>(std::chrono::steady_clock::now() - encode_start).count();
   Timed waited{stats_.wait};
+  if (!readbacks.empty()) gpu_.queue.settle();
   for (Readback& rb : readbacks) {
     bool mapped = false;
     gpu::wait(gpu_, rb.buffer.MapAsync(wgpu::MapMode::Read, 0, rb.size, wgpu::CallbackMode::WaitAnyOnly,
@@ -3159,15 +3173,12 @@ void Renderer::submit(const std::vector<Surface*>& back) {
     if (rb.surface->pending && on_pending) rb.surface->pending = false, on_pending(rb.surface->address, rb.surface->bytes(), false);
   }
 
-  if (between_ && !pending_.empty()) keep_draws({arena, luts, uniforms, arena_.size(), luts_held() * 4, nullptr, nullptr, nullptr, shapes_buffer_});
+  if (between_ && !pending_.empty()) keep_draws({arena, luts, uniforms, arena_bytes->size(), luts_held() * 4, nullptr, nullptr, nullptr, shapes_buffer_}, uniform_bytes, arena_bytes);
   pending_.clear();
-  arena_most_ = std::max(arena_most_, arena_.size());
-  arena_.clear();
   // the tables are kept (and their place, last_luts_at_) unless they grew large
   // full: start over (the tables are added again as draws need them)
   if (luts_held() + 2 * (24 * 256 + 3 * 128 + 5 * 256 + 3) > kLutCapacity)
     restart_luts();
-  uniforms_.clear();
   made_bytes_ = 0, last_made_.program = nullptr;
   last_vs_offset_ = last_draw_offset_ = UINT32_MAX;
   arena_known_.clear(), ++round_; // what was drawn may have gone to memory
@@ -3433,6 +3444,7 @@ void Renderer::display_transfer(uint32_t input, uint32_t output, uint32_t input_
   uint32_t input_bytes, output_bytes;
   transfer_ranges(input_dimensions, output_dimensions, flags, input_bytes, output_bytes);
   doing_ = {"transfer", {input, output, input_dimensions, output_dimensions, flags}};
+  const gpu::Queue::Together together{gpu_.queue};
   // tiled to tiled (a picture made smaller for an effect, then read as a texture): done on the GPU into a color
   // buffer there, its memory written only if the CPU reads it (PN_NO_TILED_TRANSFER=1: not)
   static const bool tiled_on_gpu = std::getenv("PN_NO_TILED_TRANSFER") == nullptr;
@@ -3773,6 +3785,7 @@ bool Renderer::gpu_transfer(uint32_t input, uint32_t output, uint32_t input_dime
   write_back(output, output_bytes, true, output_bytes == bytes);
   forget_textures(output, output_bytes);
 
+  if (kept && on_ahead) on_ahead();
   submit({}); // the draws into the surface first
   const wgpu::CommandEncoder encoder = gpu_.device.CreateCommandEncoder();
   const Shown shown{copy_width, copy_height,
@@ -3830,6 +3843,7 @@ wgpu::Buffer Renderer::read_back_buffer(const wgpu::CommandEncoder& encoder, con
 }
 
 wgpu::Future Renderer::start_reading(const wgpu::Buffer& buffer, uint64_t size) {
+  gpu_.queue.settle(); // mapped when what is with the driver is done, which has to be all that writes it
   return buffer.MapAsync(wgpu::MapMode::Read, 0, size, wgpu::CallbackMode::WaitAnyOnly,
                          [](wgpu::MapAsyncStatus, wgpu::StringView) {});
 }
