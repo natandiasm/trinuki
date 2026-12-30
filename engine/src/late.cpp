@@ -247,14 +247,17 @@ wgpu::Buffer Renderer::gathered(uint32_t address, uint32_t size, uint32_t& at, b
       if (overlap(drawn[i]->address, drawn[i]->bytes(), drawn[j]->address, drawn[j]->bytes())) return nullptr;
   for (Surface* s : drawn)
     if (!store_late(*s)) return nullptr;
-  bool all = true; // memory has some of it
+  bool all = true;     // memory has some of it
+  uint32_t still = 0;  // what it does not have yet, in bytes: no two deliveries are over the same ones (cut)
   for (const Delivery& d : deliveries_) {
     if (!overlap(address, size, d.address, d.size)) continue;
     const uint32_t from = std::max(address, d.address), to = std::min(address + size, d.address + d.size);
     if (d.address % 4 || d.size % 4 || d.before.size() != d.size || std::memcmp(now + (from - address), d.before.data() + (from - d.address), to - from) != 0) return nullptr;
+    still += to - from;
     if (from == address && to == address + size) all = false, at = d.at + (address - d.address);
     if (!all && !own) return d.picture;
   }
+  if (still == size) all = false; // nothing of memory's to send: a screen put together from two parts
   at = 0;
   const wgpu::CommandEncoder encoder = gpu_.device.CreateCommandEncoder();
   wgpu::Buffer out;
