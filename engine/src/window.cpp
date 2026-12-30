@@ -302,6 +302,8 @@ struct pn_window {
   int ticks = 0;                              // pictures shown since it
   float part = -1;                            // the one shown last: between two of the game's, or its own (negative)
   // pictures between the game's give way to the game: none for a time where the GPU or this thread cannot keep up
+  wgpu::Future handed{};                      // as `sent`, of the picture given to the queue's thread last; and what that took
+  double handing = 0;
   wgpu::Future sent{};                        // the GPU's work up to the last picture shown
   int extra = 0, rests = 0, late = 0, good = 0; // times it stopped; turns missed or before that work was done, less the others; in time since
   // where showing the pictures spends its time, in seconds
@@ -432,7 +434,7 @@ struct pn_window {
     return true;
   }
   void detach() {
-    if (surface) surface.Unconfigure();
+    if (surface) engine->gpu.queue.settle(), surface.Unconfigure(); // (its last picture may be on its way to it)
     surface = nullptr;
   }
 
@@ -459,7 +461,7 @@ struct pn_window {
       second_configure();
       return;
     }
-    if (second_surface) second_surface.Unconfigure();
+    if (second_surface) engine->gpu.queue.settle(), second_surface.Unconfigure();
     second_surface = nullptr;
     if (second_window) ANativeWindow_release(second_window);
     second_window = second.given;
@@ -498,6 +500,7 @@ struct pn_window {
     config.width = static_cast<uint32_t>(std::max(second_width, 1));
     config.height = static_cast<uint32_t>(std::max(second_height, 1));
     config.presentMode = second_mode;
+    engine->gpu.queue.settle();
     second_surface.Configure(&config);
   }
 #endif
@@ -511,6 +514,7 @@ struct pn_window {
     config.width = static_cast<uint32_t>(std::max(width, 1));
     config.height = static_cast<uint32_t>(std::max(height, 1));
     config.presentMode = mode; // Fifo: paced by the display; or the host paces it
+    engine->gpu.queue.settle();
     surface.Configure(&config);
   }
 };
@@ -646,6 +650,7 @@ pn_window* pn_window_open(pn_engine* engine, const char* title, uint32_t scale, 
 void pn_window_close(pn_window* w) {
   if (!w) return;
   Hold hold(w->engine->lock);
+  w->engine->gpu.queue.settle();
   if (w->audio) SDL_DestroyAudioStream(w->audio);
   w->pads = nullptr;
   w->surface = nullptr;
@@ -737,12 +742,14 @@ float between(pn_window* w) {
 
 double seconds_now() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 
+void handed(pn_window* w);
+
 // The GPU late on the picture before: the window has none to draw into, and asking it for one, or giving it one, waits
 // with the engine held, the game with it. Waited for here first, the engine free but to look. Whether it was late
 bool wait_for_gpu(pn_window* w) {
   constexpr double kLongest = 0.25; // seconds: past it something is wrong, and the window is asked all the same
   Hold::showing = true;
-  w->engine->gpu.queue.settle(); // (the last present would wait for it with the engine held)
+  w->engine->gpu.queue.settle(); // the last picture handed over: the window has no other to draw into before
   const double from = seconds_now();
   double locked = 0;
   for (bool behind = false;; behind = true) {
@@ -751,6 +758,7 @@ bool wait_for_gpu(pn_window* w) {
       Hold hold(w->engine->lock);
       const double now = seconds_now();
       locked += now - asked;
+      handed(w);
       w->spent.tell(now);
       if (!w->sent.id || now - from > kLongest || w->engine->gpu.instance.WaitAny(w->sent, 0) == wgpu::WaitStatus::Success) {
         if (behind) ++w->spent.behind, w->spent.gpu += now - from, w->spent.locked += locked, w->spent.longest = std::max(w->spent.longest, now - from);
@@ -764,12 +772,22 @@ bool wait_for_gpu(pn_window* w) {
 
 // the window's picture to the display. When it was asked for, was there, and was drawn
 void hand_over(pn_window* w, double asked, double acquired, double drawn) {
-  w->engine->gpu.queue.settle();
-  w->surface.Present();
-  const double handing = seconds_now() - drawn; // a driver may wait for the GPU here as well
-  w->engine->renderer->gpu_took(std::exchange(w->waited, 0) + handing);
-  ++w->spent.pictures, w->spent.window += acquired - asked, w->spent.drawing += drawn - acquired, w->spent.handing += handing;
-  w->sent = w->engine->gpu.queue.OnSubmittedWorkDone(wgpu::CallbackMode::WaitAnyOnly, [](wgpu::QueueWorkDoneStatus, wgpu::StringView) {});
+  ++w->spent.pictures, w->spent.window += acquired - asked, w->spent.drawing += drawn - acquired;
+  // after its draws, by the thread that hands those over: waited for here, the engine, and the game with it, would wait too
+  w->engine->gpu.queue.later([w, surface = w->surface](const wgpu::Queue& queue) {
+    const double from = seconds_now();
+    surface.Present();
+    w->handing = seconds_now() - from; // a driver may wait for the GPU here as well
+    w->handed = queue.OnSubmittedWorkDone(wgpu::CallbackMode::WaitAnyOnly, [](wgpu::QueueWorkDoneStatus, wgpu::StringView) {});
+  });
+}
+
+// what the last hand_over came to, the queue settled
+void handed(pn_window* w) {
+  if (!w->handed.id) return;
+  w->sent = std::exchange(w->handed, {});
+  w->engine->renderer->gpu_took(std::exchange(w->waited, 0) + w->handing);
+  w->spent.handing += w->handing;
 }
 
 // a picture made earlier into the window
@@ -1014,8 +1032,7 @@ static void compose(pn_window* w, const pn_screen screens[2], const wgpu::Textur
       if (lower.status == wgpu::SurfaceGetCurrentTextureStatus::SuccessOptimal ||
           lower.status == wgpu::SurfaceGetCurrentTextureStatus::SuccessSuboptimal) {
         frame_pass(lower.texture, [&](const wgpu::RenderPassEncoder& pass) { draw(pass, 1, w->second_place()); });
-        g.queue.settle();
-        w->second_surface.Present();
+        g.queue.later([surface = w->second_surface](const wgpu::Queue&) { surface.Present(); });
       } else if (lower.status == wgpu::SurfaceGetCurrentTextureStatus::Lost) {
         // its window went away: never configure it again (that loses the device)
         w->second_surface.Unconfigure();

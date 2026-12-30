@@ -1,0 +1,146 @@
+--- a/src/host/fast_thread.hpp
++++ b/src/host/fast_thread.hpp
+@@ -1,5 +1,33 @@
+ #pragma once
+ 
++#include <atomic>
++#include <cstdlib>
++#include <thread>
++#if defined(__aarch64__) && defined(__linux__)
++#include <sys/auxv.h>
++#endif
++
++namespace host {
++
++// One turn of a short wait for `count` to leave 0: a processor that can has the core stand still until another writes
++// there (or, for whatever else is waited for, some 100 us at most), at next to no power and awake at once. Turning
++// round instead heats one of the two or three fast cores for nothing, and a phone answers heat by slowing them all
++inline void stand_by(std::atomic<int>& count) {
++#if defined(__aarch64__) && defined(__linux__)
++  static const bool wakes = (getauxval(AT_HWCAP) & 1u << 2 /* EVTSTRM */) != 0 && !std::getenv("CTRN_NO_STAND_BY");
++  if (wakes) {
++    static_assert(sizeof count == sizeof(int));
++    int now;
++    __asm__ volatile("ldaxr %w0, %1" : "=r"(now), "+Q"(*reinterpret_cast<int*>(&count)) : : "memory");
++    if (now == 0) __asm__ volatile("wfe" : : : "memory");
++    else __asm__ volatile("clrex" : : : "memory");
++  }
++#endif
++  std::this_thread::yield(); // whoever else is to run on this core
++}
++
++} // namespace host
++
+ // Android: the two threads a picture waits for (the one all the game's threads run on, the drawing worker) kept off the
+ // slow cores. The system is asked first, by its performance hints (Android 12+, where the phone has them): it raises the
+ // core and its frequency as needed. Where there are none, the thread is kept to the fast cores.
+@@ -8,6 +36,7 @@
+ #include <dirent.h>
+ #include <dlfcn.h>
+ #include <sched.h>
++#include <sys/prctl.h>
+ #include <sys/resource.h>
+ #include <sys/stat.h>
+ #include <unistd.h>
+@@ -61,6 +90,7 @@
+   void begin(const char* role, int64_t target_ns, bool hinted = false) {
+     for (auto& tid : ours_)
+       if (int none = 0; tid.compare_exchange_strong(none, gettid())) break;
++    if (gettid() != getpid()) prctl(PR_SET_NAME, role); // (the process's own name is its first thread's)
+     const bool raised = setpriority(PRIO_PROCESS, 0, kPriority) == 0;
+     if (!hinted && target_ns)
+       if (void* lib = dlopen("libandroid.so", RTLD_NOW)) {
+--- a/src/host/gsp.cpp
++++ b/src/host/gsp.cpp
+@@ -362,7 +362,7 @@
+       for (const auto until = std::chrono::steady_clock::now() + std::chrono::microseconds(look_us);
+            pending_.load(std::memory_order_relaxed) == 0 && !image_over_.load(std::memory_order_relaxed) &&
+            std::chrono::steady_clock::now() < until;)
+-        std::this_thread::yield();
++        stand_by(pending_);
+       std::unique_lock<std::mutex> hold(jobs_mutex_);
+       jobs_wake_.wait(hold, [&] { return !jobs_.empty() || leaving_.load(); });
+       if (jobs_.empty()) return;
+--- a/src/host/gsp.hpp
++++ b/src/host/gsp.hpp
+@@ -121,8 +121,8 @@
+   bool working_ = false;
+   bool early_ = false, told_ = false; // ended_ to be given though the worker is at work; its transfer's end already told
+   std::atomic<bool> leaving_{false}, has_ended_{false};
+-  std::atomic<int> pending_{0}; // jobs_'s size, read without its lock
+-  std::atomic<bool> left_made_{false}; // this image's top picture went to a framebuffer the game named
++  alignas(64) std::atomic<int> pending_{0}; // jobs_'s size, read without its lock (stand_by: nothing written often beside it)
++  alignas(64) std::atomic<bool> left_made_{false}; // this image's top picture went to a framebuffer the game named
+   std::atomic<bool> image_over_{false}; // an image was just shown: no request follows for milliseconds (image_over)
+ 
+   Kernel& kernel_;
+--- a/src/host/main.cpp
++++ b/src/host/main.cpp
+@@ -42,6 +42,11 @@
+ #include <mutex>
+ #include <optional>
+ #include <vector>
++#include <algorithm>
++#include <tuple>
++#if defined(__linux__)
++#include <unistd.h>
++#endif
+ #include <map>
+ 
+ #if defined(_WIN32)
+@@ -451,6 +456,46 @@
+ extern "C" __attribute__((weak)) void pn_set_ahead_hook(pn_engine*, void (*)(void*), void*);
+ #endif
+ 
++// what each thread took of a core since the last time, the most first, and the core it was last on (PN_LOG_SLOW)
++void tell_threads(double seconds) {
++#if defined(__linux__)
++  static std::map<int, long> before;
++  std::vector<std::tuple<long, std::string, int>> took;
++  std::map<int, long> now;
++  std::error_code ignored;
++  for (const auto& task : std::filesystem::directory_iterator("/proc/self/task", ignored)) {
++    std::FILE* f = std::fopen((task.path() / "stat").c_str(), "re");
++    if (!f) continue;
++    char line[512];
++    const size_t n = std::fread(line, 1, sizeof line - 1, f);
++    std::fclose(f);
++    line[n] = 0;
++    const char *open = std::strchr(line, '('), *close = std::strrchr(line, ')');
++    if (!open || !close) continue;
++    long user = 0, system = 0;
++    int core = -1;
++    if (std::sscanf(close + 1, " %*c %*d %*d %*d %*d %*d %*u %*u %*u %*u %*u %ld %ld %*d %*d %*d %*d %*d %*d %*u %*u %*d %*u %*u %*u %*u %*u %*u %*u %*u %*u %*u %*u %*u %*u %*d %d",
++                    &user, &system, &core) < 2) continue;
++    const int id = std::atoi(line);
++    now[id] = user + system;
++    const auto was = before.find(id);
++    if (const long part = user + system - (was == before.end() ? 0 : was->second); part > 0) took.emplace_back(part, std::string(open + 1, close), core);
++  }
++  if (!before.empty()) {
++    std::sort(took.rbegin(), took.rend());
++    std::string all;
++    for (size_t i = 0; i < std::min<size_t>(took.size(), 9); ++i) {
++      char one[64];
++      std::snprintf(one, sizeof one, "%s %s %.0f (core %d)", i ? "," : "", std::get<1>(took[i]).c_str(),
++                    100.0 * static_cast<double>(std::get<0>(took[i])) / static_cast<double>(sysconf(_SC_CLK_TCK)) / seconds, std::get<2>(took[i]));
++      all += one;
++    }
++    std::printf("[host] threads, %% of a core:%s%c", all.c_str(), 10);
++  }
++  before = std::move(now);
++#endif
++}
++
+ // CTRN_NO_AHEAD=1: a transfer's end told when all of it is done, as before
+ void tell_ahead(pn_engine* engine, host::Gsp& gsp) {
+ #if !defined(_WIN32)
+@@ -2171,6 +2216,8 @@
+       const double busy = 1.0 - (idle - idle_at) / seconds, gpu = (engine - engine_at) / seconds;
+       std::printf("[host] %.1f images/s (top screen, last 10 s), busy %.0f %% (GPU %.0f %%, game code %.0f %%), frame %llu\n",
+                   pictures / seconds, 100 * busy, 100 * gpu, 100 * (busy - gpu), static_cast<unsigned long long>(frames));
++      static const bool slow = std::getenv("PN_LOG_SLOW") != nullptr;
++      if (slow) tell_threads(seconds);
+       if (engine_interp.enabled()) // the rates an exact game's images are counted on
+         std::printf("[host] the display %.3f refreshes a second, the game %.3f steps a second%c", engine_interp.real_display_hz(),
+                     engine_interp.real_tick_hz(), 10);

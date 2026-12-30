@@ -17,6 +17,7 @@
 #include <pthread.h>
 #include <sched.h>
 #include <set>
+#include <sys/prctl.h>
 #include <sys/resource.h>
 #include <sys/syscall.h>
 #include <unistd.h>
@@ -220,7 +221,7 @@ void Queue::later(std::function<void(const wgpu::Queue&)> work) {
     if (!thread_.joinable()) thread_ = std::thread([this] { run(); });
     if (left_.load() >= kMost) kept_ = false, asked_.notify_one();
     done_.wait(held, [&] { return left_.load() < kMost; });
-    work_.push_back(std::move(work)), ++left_;
+    work_.push_back(std::move(work)), ++left_, ++asked_for_;
     if (kept_) return;
   }
   asked_.notify_one();
@@ -240,7 +241,7 @@ void Queue::settle() {
   const auto from = std::chrono::steady_clock::now();
   std::unique_lock held(lock_);
   if (std::exchange(kept_, false)) asked_.notify_one();
-  done_.wait(held, [&] { return left_.load() == 0; });
+  done_.wait(held, [&, all = asked_for_] { return done_so_far_ >= all; }); // (others go on asking for more)
   waited_.fetch_add(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - from).count(), std::memory_order_relaxed);
 }
 
@@ -249,6 +250,7 @@ void Queue::run() {
   // ahead of the compilers and level with nobody the game waits for; on any core, not only those of the thread that
   // started it (the host keeps that one to the fast ones)
   setpriority(PRIO_PROCESS, static_cast<id_t>(syscall(SYS_gettid)), -7);
+  prctl(PR_SET_NAME, "gpu-sender");
   cpu_set_t every;
   CPU_ZERO(&every);
   for (long i = 0, n = std::min<long>(sysconf(_SC_NPROCESSORS_CONF), CPU_SETSIZE); i < n; ++i) CPU_SET(i, &every);
@@ -265,7 +267,7 @@ void Queue::run() {
     work(queue_), work = nullptr;
     aside_.fetch_add(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - from).count(), std::memory_order_relaxed);
     held.lock();
-    --left_;
+    --left_, ++done_so_far_;
     done_.notify_all();
   }
 }

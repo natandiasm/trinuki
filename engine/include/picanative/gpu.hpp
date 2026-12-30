@@ -35,8 +35,8 @@ private:
 
 // The device's queue, its work handed over by a thread of its own where the device takes several: a driver's part in a
 // picture's draws and the copies of what they read are half of what a picture costs the engine, and the game waits for the
-// engine. Everything goes in the order it was asked for; settle() waits until all of it is with the driver, which a
-// write into something in use, a map or a present asks for first. PN_NO_SENDER=1: all of it at once, as before.
+// engine. Everything goes in the order it was asked for; settle() waits until all asked for so far is with the driver,
+// which a map or a large write into something in use asks for first. PN_NO_SENDER=1: all of it at once, as before.
 class Queue {
 public:
   Queue() = default;
@@ -54,8 +54,13 @@ public:
     ~Together() { queue.keep(false); }
   };
   void Submit(size_t count, const wgpu::CommandBuffer* commands);
-  void WriteBuffer(const wgpu::Buffer& buffer, uint64_t offset, const void* data, size_t size) { settle(), queue_.WriteBuffer(buffer, offset, data, size); }
+  void WriteBuffer(const wgpu::Buffer& buffer, uint64_t offset, const void* data, size_t size) {
+    if (aside(size)) return later([buffer, offset, held = copy(data, size)](const wgpu::Queue& queue) { queue.WriteBuffer(buffer, offset, held.data(), held.size()); });
+    settle(), queue_.WriteBuffer(buffer, offset, data, size);
+  }
   void WriteTexture(const wgpu::TexelCopyTextureInfo* to, const void* data, size_t size, const wgpu::TexelCopyBufferLayout* layout, const wgpu::Extent3D* extent) {
+    if (aside(size))
+      return later([to = *to, layout = *layout, extent = *extent, held = copy(data, size)](const wgpu::Queue& queue) { queue.WriteTexture(&to, held.data(), held.size(), &layout, &extent); });
     settle(), queue_.WriteTexture(to, data, size, layout, extent);
   }
   template <typename Mode, typename F> wgpu::Future OnSubmittedWorkDone(Mode mode, F&& done) { return settle(), queue_.OnSubmittedWorkDone(mode, std::forward<F>(done)); }
@@ -66,6 +71,9 @@ public:
 
 private:
   static constexpr size_t kMost = 6; // on the way
+  // a write of this size taken along rather than waited with
+  bool aside(size_t size) const { return size <= 256u << 10 && left_.load(std::memory_order_acquire) != 0; }
+  static std::vector<uint8_t> copy(const void* data, size_t size) { return {static_cast<const uint8_t*>(data), static_cast<const uint8_t*>(data) + size}; }
   void run();
   void keep(bool on);
   wgpu::Queue queue_;
@@ -75,6 +83,7 @@ private:
   std::condition_variable asked_, done_;
   std::deque<std::function<void(const wgpu::Queue&)>> work_;
   std::atomic<size_t> left_{0}; // asked for and not done
+  uint64_t asked_for_ = 0, done_so_far_ = 0;
   std::atomic<int64_t> aside_{0}, waited_{0};
 };
 
