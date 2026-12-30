@@ -1757,6 +1757,14 @@ void Renderer::pump_pipelines() {
     if (suspect && !warming_.empty()) return;
   }
   if (!ahead_ && queued_.empty() && warming_.empty()) start_later();
+  while (!ahead_ && queued_.empty() && warming_.empty() && !leaner_.empty()) {
+    const Recipe r = std::move(leaner_.front());
+    leaner_.pop_front();
+    if (pipelines_.count(r.id) || compiling_.count(r.id)) continue;
+    compiling_.emplace(leaning_ = r.id, 0);
+    ++stats_.pipelines_leaner;
+    start_pipeline(r, true);
+  }
   if (!ahead_ && queued_.empty() && warming_.empty()) lighten();
   tell_left();
 }
@@ -1765,7 +1773,7 @@ void Renderer::pump_pipelines() {
 void Renderer::tell_left() {
   static const bool log = std::getenv("PN_LOG_SLOW") != nullptr;
   if (!log || ahead_) return;
-  const size_t left = std::max(compiling_.size(), warming_.size() - warming_.count(lightening_)) + later_.size();
+  const size_t left = std::max(compiling_.size() - compiling_.count(leaning_), warming_.size() - warming_.count(lightening_) - warming_.count(leaning_)) + later_.size();
   const auto now = std::chrono::steady_clock::now();
   if (left == left_told_ && (left == 0 || now - left_at_ < std::chrono::seconds(1))) return;
   if (left != 0 && now - left_at_ < std::chrono::milliseconds(250)) return;
@@ -1959,6 +1967,8 @@ wgpu::RenderPipeline Renderer::pipeline_for(const draw::Config& c, const pica::S
   static const bool only = set("PN_GENERIC_ONLY"), never = set("PN_NO_GENERIC"), always = set("PN_WORKED_ONLY");
   const bool general_can = c.can_be_general();
   if (never || (only && !general_can) || (!only && !always && !async_)) return pipeline(c, vs, wait_ ? kLongestWait : 20);
+  if (c.plain_textures && !only)
+    if (const wgpu::RenderPipeline p = leaner(c, vs, uniforms, program)) return p;
   const std::string own_id = only ? std::string() : id_of(c);
   const auto found = only ? pipelines_.end() : pipelines_.find(own_id);
   if (found != pipelines_.end() && found->second.pipeline) {
@@ -2072,6 +2082,34 @@ void Renderer::keep_recipe(const Recipe& recipe) {
   out.write(reinterpret_cast<const char*>(recipe.state.data()), n * 4);
 }
 
+Renderer::Recipe Renderer::recipe_of(const draw::Config& c, const pica::ShaderUnit& vs) {
+  const vertex_batch::Straight* straight = c.straight ? &written(c, vs) : nullptr;
+  return {id_of(c), straight ? draw::vertex_wgsl(c, straight->text, straight->inputs) : draw::vertex_wgsl(c, c.worked ? std::string() : translated(c.program, vs)),
+          draw::fragment_wgsl(c), state_words(c)};
+}
+
+wgpu::RenderPipeline Renderer::leaner(const draw::Config& c, const pica::ShaderUnit& vs, draw::DrawUniforms& uniforms, const vertex_batch::Program*& program) {
+  const auto there = [&](const draw::Config& of) {
+    const auto at = pipelines_.find(id_of(of));
+    return at != pipelines_.end() && at->second.pipeline;
+  };
+  if (there(c)) return nullptr;
+  draw::Config full = c;
+  full.plain_textures = 0;
+  const bool whole = there(full);
+  const draw::Config lean = whole ? c : c.as_worked(), now = whole ? full : full.as_worked();
+  if (!whole && there(lean)) return nullptr;
+  if (!whole && !there(now)) // one on its way serves as soon
+    return compiling_.count(id_of(full)) || compiling_.count(id_of(now)) ? pipeline_for(full, vs, uniforms, program) : nullptr;
+  if (const std::string id = id_of(lean); !compiling_.count(id) && !pipelines_.count(id) && replaces_.try_emplace(id, id_of(now)).second) {
+    if (whole && pace_ != Pace::Slow) halved_.insert(id);
+    leaner_.push_back(recipe_of(lean, vs));
+    keep_recipe(leaner_.back());
+    needed(id);
+  }
+  return pipeline_for(full, vs, uniforms, program);
+}
+
 // milliseconds: how long to wait for one that is compiling
 wgpu::RenderPipeline Renderer::pipeline(const draw::Config& c, const pica::ShaderUnit& vs, uint64_t milliseconds) {
   const std::string id = id_of(c);
@@ -2099,12 +2137,9 @@ wgpu::RenderPipeline Renderer::pipeline(const draw::Config& c, const pica::Shade
       for (const auto& [name, text] : {std::pair{"ahead", program->second}, std::pair{"whole", whole}})
         std::ofstream(std::to_string(c.program) + "-" + name + ".wgsl") << text;
   }
-  const vertex_batch::Straight* straight = c.straight ? &written(c, vs) : nullptr;
-  const std::string vertex_source = straight ? draw::vertex_wgsl(c, straight->text, straight->inputs)
-                                             : draw::vertex_wgsl(c, c.worked ? std::string() : translated(c.program, vs)), fragment_source = draw::fragment_wgsl(c);
-  const std::string source = vertex_source + fragment_source; // for error reports
+  const Recipe recipe = recipe_of(c, vs);
+  const std::string source = recipe.vertex + recipe.fragment; // for error reports
   wgpu::RenderPipeline result;
-  Recipe recipe{id, vertex_source, fragment_source, state_words(c)};
   const std::string error = gpu::checked(gpu_, [&] {
     keep_recipe(recipe);
     if (!async_) {
@@ -2369,7 +2404,19 @@ void Renderer::record(const pica::State& state, bool indexed, const std::vector<
     else d.views[unit] = config.textures >> unit & 1
                         ? texture(state, unit, du.texture_size[unit], du.texture_border[unit], du.texture_lod[unit])
                         : empty_texture_;
-  for (int unit = 0; unit < 3; ++unit) d.samplers[unit] = sampler(du.texture_size[unit][3]);
+  uint32_t plain = 0, borders = 0, read = 0;
+  for (int unit = 0; unit < 3; ++unit) {
+    uint32_t& bits = du.texture_size[unit][3];
+    d.samplers[unit] = sampler(bits);
+    const bool border = (bits >> 8 & 3) == 1 || (bits >> 12 & 3) == 1;
+    if (border) bits |= 1u << 31; // for the shader (texture_functions)
+    if ((config.textures >> unit & 1) && !(unit == 0 && config.texture0_type)) {
+      read |= 1u << unit, borders |= border;
+      plain |= !border && du.texture_size[unit][2] <= 1 ? 1u << unit : 0u;
+    }
+  }
+  config.plain_textures = plain | (read && !borders ? 8u : 0u);
+  const uint32_t fits = config.aligned | config.plain_textures << 28; // what changes of the draw's pipeline with the same state
   // the buffers drawn into next, before anything is put in the arenas, for the same reason. Blending reads the color
   // buffer at 8 bits a channel, as stored only when written back (shortcut: the console blends what the format kept)
   Surface& color = surface(color_address, width, height, false, static_cast<uint32_t>(color_format));
@@ -2543,9 +2590,9 @@ void Renderer::record(const pica::State& state, bool indexed, const std::vector<
   d.only_depth = shadow_map && config.only_depth(du.tev_constant, false);
   d.depth_if_dark = shadow_map && !d.only_depth && config.only_depth(du.tev_constant, true);
   const uint64_t with_general = stats_.general;
-  if (kept && kept->pipeline && kept->tick + kKeptTicks > tick_ && kept->aligned == config.aligned) {
+  if (kept && kept->pipeline && kept->tick + kKeptTicks > tick_ && kept->aligned == fits) {
     d.pipeline = kept->pipeline;
-  } else if (kept && kept->stand_in && kept->made == pipelines_made_ && kept->tick + kKeptTicks > tick_ && kept->aligned == config.aligned) {
+  } else if (kept && kept->stand_in && kept->made == pipelines_made_ && kept->tick + kKeptTicks > tick_ && kept->aligned == fits) {
     // nothing has finished since: its own still compiles, and asking for it again costs more than the draw
     d.pipeline = kept->stand_in, d.program = kept->program;
     if (kept->asked) ++*kept->asked;
@@ -2556,7 +2603,7 @@ void Renderer::record(const pica::State& state, bool indexed, const std::vector<
     d.pipeline = pipeline_for(config, vs, du, d.program);
     if (kept) { // (the general one goes with settings of the draw's, and until its own is there only)
       const bool own = general == stats_.general && worked == stats_.worked;
-      kept->pipeline = own ? d.pipeline : nullptr, kept->tick = tick_, kept->aligned = config.aligned;
+      kept->pipeline = own ? d.pipeline : nullptr, kept->tick = tick_, kept->aligned = fits;
       kept->stand_in = nullptr;
       if (const auto under_way = own || !d.pipeline ? compiling_.end() : compiling_.find(id_of(config)); under_way != compiling_.end())
         kept->stand_in = d.pipeline, kept->program = d.program, kept->stand_in_general = general != stats_.general, kept->made = pipelines_made_, kept->asked = &under_way->second;

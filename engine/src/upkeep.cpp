@@ -208,12 +208,12 @@ void Renderer::tell_memory() {
   for (const auto& [place, p] : previous_) copies += p.bytes.size();
   const auto dawn = dawn::native::ComputeEstimatedMemoryUsageInfo(gpu_.device.Get());
   const auto heaps = dawn::native::GetAllocatorMemoryInfo(gpu_.device.Get());
-  char text[480];
+  char text[520];
   std::snprintf(text, sizeof text, "%zu surfaces %.1f MB (%llu dropped), %zu for pictures between %.1f MB, %zu textures %.1f MB (%.1f MB "
-                "to compare), %zu pipelines (%zu later, %llu dropped, %llu lightened); Dawn's textures %.1f MB, buffers %.1f MB, in heaps of %.1f MB",
+                "to compare), %zu pipelines (%zu later, %llu dropped, %llu lightened, %llu leaner); Dawn's textures %.1f MB, buffers %.1f MB, in heaps of %.1f MB",
                 surfaces_.size(), megabytes(surfaces), static_cast<unsigned long long>(stats_.surfaces_dropped),
                 between_ ? between_->shadows.size() : 0, megabytes(shadows), textures_.size(), megabytes(textures),
-                megabytes(copies), pipelines_.size(), later_.size(), static_cast<unsigned long long>(stats_.pipelines_dropped), static_cast<unsigned long long>(stats_.pipelines_lightened),
+                megabytes(copies), pipelines_.size(), later_.size(), static_cast<unsigned long long>(stats_.pipelines_dropped), static_cast<unsigned long long>(stats_.pipelines_lightened), static_cast<unsigned long long>(stats_.pipelines_leaner),
                 megabytes(dawn.texturesUsage), megabytes(dawn.buffersUsage), megabytes(heaps.totalAllocatedMemory));
   // the process is looked at on a thread: the system takes its time over it
   const gpu::LowPriorityThreads low;
@@ -300,6 +300,13 @@ static size_t pipelines_kept(uint64_t memory) {
 void Renderer::forget_old_pipelines() {
   // a draw's own fragment stage served until its whole pipeline was there: not drawn with since, it goes, however few there are
   size_t gone = std::erase_if(pipelines_, [&](const auto& p) { return pace_ != Pace::Slow && p.second.pipeline && soon_made(p.first) && p.second.used + patience() < tick_; });
+  for (auto at = replaces_.begin(); at != replaces_.end();) { // one a leaner one has taken the place of
+    const auto lean = pipelines_.find(at->first), full = pipelines_.find(at->second);
+    const bool done = lean != pipelines_.end() && lean->second.pipeline;
+    if (done && full != pipelines_.end() && full->second.used + patience() < tick_) pipelines_.erase(full), ++gone, at = replaces_.erase(at);
+    else if (done && full == pipelines_.end()) at = replaces_.erase(at);
+    else ++at;
+  }
   if (const size_t kept = pipelines_kept(device_memory()); pipelines_.size() > kept) {
     std::vector<std::tuple<bool, uint64_t, const std::string*>> old; // general, last used
     for (const auto& [id, made] : pipelines_)
@@ -454,6 +461,17 @@ size_t Renderer::warm_pipelines(const std::string& path) {
       const auto p = programs.find(program_of(found[i].id));
       order.push_back(p == programs.end() ? Order{4, 0, 0, i} : Order{p->second < kFirstSeconds ? 0u : 2u, 0, p->second, i});
     } else if (const Use* u = recent(found[i])) {
+      std::vector<uint32_t> key(found[i].id.size() / 4);
+      std::memcpy(key.data(), found[i].id.data(), key.size() * 4);
+      if (auto c = draw::Config::from_key(key); c && c->textures && !c->plain_textures) { // the leaner one draws in its place since
+        bool replaced = false;
+        for (c->plain_textures = 1; c->plain_textures < 16 && !replaced; ++c->plain_textures) {
+          key = c->key();
+          const auto lean = last.find(hash_of(std::string(reinterpret_cast<const char*>(key.data()), key.size() * 4)));
+          replaced = lean != last.end() && lean->second.run > u->run;
+        }
+        if (replaced) continue;
+      }
       order.push_back({u->second < kFirstSeconds ? 1u : 3u, run_ - u->run, u->second, i});
     }
   }
@@ -554,6 +572,10 @@ bool Renderer::read_recipe(Recipe& r) const {
   r.state.resize(n);
   if (!in.read(reinterpret_cast<char*>(r.state.data()), n * 4)) return false;
   r.at = 0;
+  // its fragment stage as this version writes it: a better text does not cost a player the list of what their game draws with
+  std::vector<uint32_t> key(r.id.size() / 4);
+  std::memcpy(key.data(), r.id.data(), key.size() * 4);
+  if (const auto c = draw::Config::from_key(key)) r.fragment = draw::fragment_wgsl(*c);
   return true;
 }
 

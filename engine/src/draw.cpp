@@ -396,16 +396,15 @@ std::string lighting_function(const Config& c) {
 // A texture unit's lookup: the sampler bound with it wraps and filters (see
 // Renderer::sampler); the border color and the level of detail are the
 // shader's. Rows are stored top down, so t runs the other way.
-std::string texture_functions(int unit, bool anisotropic) {
+std::string texture_functions(int unit, bool anisotropic, bool borders) {
   const std::string n = std::to_string(unit);
   std::ostringstream w;
   w << "fn sample" << n << "(uv: vec2f, rate: f32, gx: vec2f, gy: vec2f) -> vec4f {\n"
     << "  let size = dr.texture_size[" << n << "];\n"
     << "  let st = vec2f(uv.x, 1.0 - uv.y);\n"
-    << "  let ws = (size.w >> 12u) & 7u;\n  let wt = (size.w >> 8u) & 7u;\n"
-    << "  if ((border(ws) && (st.x < 0.0 || st.x >= 1.0)) || (border(wt) && (st.y < 0.0 || st.y >= 1.0))) { return "
-       "dr.texture_border["
-    << n << "]; }\n"
+    << (!borders ? std::string() : std::string("  if ((size.w & 0x80000000u) != 0u) {\n    let ws = (size.w >> 12u) & 7u;\n    let wt = (size.w >> 8u) & 7u;\n"
+         "    if ((border(ws) && (st.x < 0.0 || st.x >= 1.0)) || (border(wt) && (st.y < 0.0 || st.y >= 1.0))) { return "
+       "dr.texture_border[") + n + "]; }\n  }\n")
     << "  var level = 0.0;\n";
   // anisotropic: along the slope of the coordinates (the game's level bias as a scale of it; its clamps left
   // to the sampler), for textures with levels the game filters linearly
@@ -648,15 +647,15 @@ std::vector<uint32_t> Config::key() const {
   k.push_back(loader_count);
   k.insert(k.end(), loader_fields, loader_fields + 12);
   for (const Field& field : fields) k.insert(k.end(), {field.offset, field.type, field.count, field.input});
-  k.insert(k.end(), {aligned, plain_depth, upside_down, textures, texture0_projected, texture2_coord1, anisotropy});
+  k.insert(k.end(), {aligned, plain_depth, upside_down, textures, texture0_projected, texture2_coord1, anisotropy | plain_textures << 8});
   for (int s = 0; s < 6; ++s) k.insert(k.end(), {tev[s][0], tev[s][1], tev[s][2], tev_scale[s]});
-  k.insert(k.end(), {buffer_update, alpha_test, fog, fog_flip, lighting, light_count | (light_count > 1 ? 0x200u : 0u) /* their text since (spare) */, light_tables, light_config0,
+  k.insert(k.end(), {buffer_update, alpha_test, fog, fog_flip, lighting, light_count | (light_count > 1 ? 0x100u : 0u) /* of old: from_key() */, light_tables, light_config0,
                      light_config1});
   k.insert(k.end(), light_flags, light_flags + 8);
   k.insert(k.end(), {lut_absolute, lut_input, lut_scale, logic_mode, blend, color_mask, depth_test, depth_write,
                      stencil, stencil_test, stencil_op, cull});
   // two words more, where no other key has the same length (a field is four)
-  if (const uint32_t more = features()) k.insert(k.end(), {0x4D4F5245u, more | (reads_shadows() ? 0x100u : 0u) /* their text since (shadow_at) */});
+  if (const uint32_t more = features()) k.insert(k.end(), {0x4D4F5245u, more});
   if (straight) k.insert(k.end(), {booleans, integers[0], integers[1], integers[2], integers[3]});
   k.insert(k.end(), {proctex, proctex_coord, proctex_mode, proctex_lut,
                      proctex_offset, general ? 1u : worked ? 2u : straight ? leaner ? 4u : 3u : 0u});
@@ -1376,9 +1375,66 @@ std::vector<uint32_t> Config::general_key(const std::vector<uint32_t>& state) co
   std::vector<uint32_t> k{static_cast<uint32_t>(program), static_cast<uint32_t>(program >> 32)};
   k.insert(k.end(), state.begin(), state.end());
   k.push_back((plain_depth ? 1u : 0u) | features() << 1 | (logic_mode == kInvertedCopy ? 1u << 8 : 0u) |
-              (logic_mode == kInvert ? 1u << 9 : 0u) | (worked ? 1u << 11 : 0u) | (lighting ? 1u << 13 : 0u) | (one_light ? 1u << 14 : 0u) | (reads_shadows() ? 1u << 15 : 0u) | anisotropy << 16 | kGeneralVersion << 24);
+              (logic_mode == kInvert ? 1u << 9 : 0u) | (worked ? 1u << 11 : 0u) | (lighting ? 1u << 13 : 0u) | (one_light ? 1u << 14 : 0u) | anisotropy << 16 | kGeneralVersion << 24);
   k.insert(k.end(), {0u, 0u, 0u, 0u, 0u, 1u}); // ends as key()'s do
   return k;
+}
+
+namespace {
+
+void take_features(Config& c, uint32_t more) {
+  c.clip_plane = more & 1, c.texture0_type = more >> 1 & 7, c.shadow_map = more >> 4 & 1;
+  c.premultiplied = more >> 5 & 1, c.flat = more >> 6 & 1;
+}
+
+} // namespace
+
+std::optional<Config> Config::from_key(const std::vector<uint32_t>& k) {
+  Config c;
+  if (k.size() == 28 && k.back() == 1) { // general_key's
+    const uint32_t flags = k[21];
+    if (flags >> 24 != kGeneralVersion || !(flags >> 11 & 1)) return std::nullopt;
+    c.general = c.worked = true;
+    c.program = k[0] | uint64_t{k[1]} << 32;
+    c.plain_depth = flags & 1, take_features(c, flags >> 1 & 127);
+    c.logic_mode = flags >> 8 & 1 ? kInvertedCopy : flags >> 9 & 1 ? kInvert : 0;
+    c.lighting = flags >> 13 & 1, c.one_light = flags >> 14 & 1, c.anisotropy = flags >> 16 & 255;
+    return c;
+  }
+  size_t at = 0;
+  const auto next = [&] { return at < k.size() ? k[at++] : 0u; };
+  c.program = next(), c.program |= uint64_t{next()} << 32;
+  c.entry = next(), c.output_mask = next(), c.output_total = next();
+  for (uint32_t& map : c.output_map) map = next();
+  c.loader_count = next();
+  uint32_t fields = 0;
+  for (uint32_t& n : c.loader_fields) fields += n = next();
+  if (fields > k.size()) return std::nullopt;
+  for (uint32_t i = 0; i < fields; ++i) {
+    Field field{};
+    field.offset = static_cast<decltype(field.offset)>(next()), field.type = static_cast<decltype(field.type)>(next());
+    field.count = static_cast<decltype(field.count)>(next()), field.input = static_cast<decltype(field.input)>(next());
+    c.fields.push_back(field);
+  }
+  c.aligned = next(), c.plain_depth = next(), c.upside_down = next(), c.textures = next();
+  c.texture0_projected = next(), c.texture2_coord1 = next(), c.anisotropy = next();
+  c.plain_textures = c.anisotropy >> 8, c.anisotropy &= 0xFF;
+  for (int s = 0; s < 6; ++s) c.tev[s][0] = next(), c.tev[s][1] = next(), c.tev[s][2] = next(), c.tev_scale[s] = next();
+  c.buffer_update = next(), c.alpha_test = next(), c.fog = next(), c.fog_flip = next(), c.lighting = next();
+  c.light_count = next() & 0xFF, c.light_slots = c.light_tables = next(), c.light_config0 = next(), c.light_config1 = next();
+  for (uint32_t& flags : c.light_flags) flags = next();
+  c.lut_absolute = next(), c.lut_input = next(), c.lut_scale = next(), c.logic_mode = next(), c.blend = next(), c.color_mask = next();
+  c.depth_test = next(), c.depth_write = next(), c.stencil = next(), c.stencil_test = next(), c.stencil_op = next(), c.cull = next();
+  const uint32_t kind = k.empty() ? 0 : k.back();
+  c.straight = kind >= 3, c.leaner = kind == 4, c.worked = kind == 2;
+  if (k.size() == at + (c.straight ? 5 : 0) + 6 + 2 && k[at] == 0x4D4F5245u) next(), take_features(c, next());
+  if (c.straight) {
+    c.booleans = next();
+    for (uint32_t& i : c.integers) i = next();
+  }
+  c.proctex = next(), c.proctex_coord = next(), c.proctex_mode = next(), c.proctex_lut = next(), c.proctex_offset = next();
+  if (c.key() != k) return std::nullopt; // of another version's making
+  return c;
 }
 
 // The green that comes out of the combiners, followed as zero or not known
@@ -1506,13 +1562,14 @@ std::string fragment_wgsl(const Config& c) {
        "    case 2u: { return a == b; }\n    case 3u: { return a != b; }\n    case 4u: { return a < b; }\n"
        "    case 5u: { return a <= b; }\n    case 6u: { return a > b; }\n    default: { return a >= b; }\n  }\n}\n";
   for (int unit = 0; unit < 3; ++unit)
-    if ((c.general || c.textures >> unit & 1) && !(unit == 0 && c.texture0_type)) w << texture_functions(unit, c.anisotropy != 0);
+    if ((c.general || c.textures >> unit & 1) && !(c.plain_textures >> unit & 1) && !(unit == 0 && c.texture0_type))
+      w << texture_functions(unit, c.anisotropy != 0, !(c.plain_textures & 8));
   if (c.texture0_type) w << unit0_functions(c.texture0_type);
   if (c.shadow_map) w << kShadowMap;
   if (c.general) {
     w << "struct FOut {\n  @location(0) color: vec4f,\n" << (c.plain_depth ? "" : "  @builtin(frag_depth) depth: f32,\n")
       << "}\n"
-         "fn rate(uv: vec2f, size: vec4u) -> f32 {\n  let scaled = uv * vec2f(f32(size.x), f32(size.y));\n"
+         "fn rate(uv: vec2f, size: vec4u) -> f32 {\n  if (size.z <= 1u) { return 0.0; }\n  let scaled = uv * vec2f(f32(size.x), f32(size.y));\n"
          "  let dx = dpdx(scaled);\n  let dy = dpdy(scaled);\n"
          "  return 0.5 * log2(max(dot(dx, dx), dot(dy, dy)));\n}\n"
       << general_wgsl(c) << (c.plain_depth ? "" : "  fout.depth = floor(d * 16777215.0) / 16777215.0;\n") << "  return fout;\n}\n";
@@ -1533,15 +1590,16 @@ std::string fragment_wgsl(const Config& c) {
     std::string uv = unit == 0 ? "inp.uv01.xy" : unit == 1 ? "inp.uv01.zw" : (c.texture2_coord1 ? "inp.uv01.zw" : "inp.uv2");
     if (unit == 0 && c.texture0_projected) uv = "(inp.uv01.xy / inp.uv0w)";
     w << "  let uv" << n << " = " << uv << ";\n";
-    w << "  let scaled" << n << " = uv" << n << " * vec2f(f32(dr.texture_size[" << n << "].x), f32(dr.texture_size["
-      << n << "].y));\n";
-    w << "  let dx" << n << " = dpdx(scaled" << n << ");\n  let dy" << n << " = dpdy(scaled" << n << ");\n";
-    w << "  let rate" << n << " = 0.5 * log2(max(dot(dx" << n << ", dx" << n << "), dot(dy" << n << ", dy" << n
-      << ")));\n";
+    if (c.plain_textures >> unit & 1) continue;
+    w << "  var rate" << n << " = 0.0;\n  if (dr.texture_size[" << n << "].z > 1u) {\n"; // most have one level
+    w << "    let scaled = uv" << n << " * vec2f(f32(dr.texture_size[" << n << "].x), f32(dr.texture_size[" << n << "].y));\n";
+    w << "    let dx = dpdx(scaled);\n    let dy = dpdy(scaled);\n    rate" << n << " = 0.5 * log2(max(dot(dx, dx), dot(dy, dy)));\n  }\n";
   }
   if (c.texture0_type) w << "  t0 = unit0(vec3f(inp.uv01.xy, inp.uv0w));\n";
   for (int unit = 0; unit < 3; ++unit)
-    if ((c.textures >> unit & 1) && !(unit == 0 && c.texture0_type))
+    if ((c.textures >> unit & 1) && !(unit == 0 && c.texture0_type) && (c.plain_textures >> unit & 1))
+      w << "  t" << unit << " = textureSampleLevel(tex" << unit << ", smp" << unit << ", vec2f(uv" << unit << ".x, 1.0 - uv" << unit << ".y), 0.0);\n";
+    else if ((c.textures >> unit & 1) && !(unit == 0 && c.texture0_type))
       // the slope in the texture's [0, 1] (t runs down: its sign flips)
       w << "  t" << unit << " = sample" << unit << "(uv" << unit << ", rate" << unit << ", vec2f(1.0, -1.0) * dpdx(uv"
         << unit << "), vec2f(1.0, -1.0) * dpdy(uv" << unit << "));\n";

@@ -151,6 +151,7 @@ public:
     uint64_t draws_alike = 0; // set up as an earlier one
     uint64_t surfaces_dropped = 0, pipelines_dropped = 0; // upkeep.cpp: unused for long
     uint64_t pipelines_lightened = 0; // made again from the disk (Renderer::lighten)
+    uint64_t pipelines_leaner = 0;    // in the place of one whose text allows for more (Renderer::leaner)
     uint64_t stores_merged = 0; // write-backs over bytes the game had changed since (kept)
   };
   const Stats& stats() const { return stats_; }
@@ -405,6 +406,13 @@ private:
   bool read_recipe(Recipe& recipe) const;
   void start_later();
   uint64_t patience() const; // transfers after which what is unused counts as old
+  // where a pipeline draws whose text allows for more than the draw needs (Config::plain_textures), the one that does not:
+  // made when nothing else is, the other draws until then and goes after
+  wgpu::RenderPipeline leaner(const draw::Config& c, const pica::ShaderUnit& vs, draw::DrawUniforms& uniforms, const vertex_batch::Program*& program);
+  Recipe recipe_of(const draw::Config& c, const pica::ShaderUnit& vs);
+  std::deque<Recipe> leaner_;
+  std::string leaning_; // the one under way: nobody waits for it
+  std::unordered_map<std::string, std::string> replaces_; // by its id, the other's
   std::deque<Recipe> later_; // of earlier runs, made one at a time when nothing else is: only their place in the file
   // the pipelines drawn with, by run, beside the recipes: 16 bytes each, the pipeline (a hash), the run, the second
   struct Use {

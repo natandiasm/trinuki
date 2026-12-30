@@ -4,6 +4,7 @@
 #include "picanative/vertex.hpp"
 
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -17,7 +18,7 @@ struct Field {
   uint32_t offset, type, count, input;
 };
 
-// in the key of a general one: another number whenever its text changes, or a saved one would go on drawing with the old
+// in the key of a general one: another number whenever what it reads changes
 constexpr uint32_t kGeneralVersion = 4;
 
 struct Config {
@@ -38,6 +39,8 @@ struct Config {
   // fragment stage
   uint32_t textures = 0;                   // bits 0-2: units on
   uint32_t anisotropy = 0;                 // PN_ANISOTROPY (an improvement, off: 0): textures read along their slope
+  uint32_t plain_textures = 0;             // bits 0-2: the unit's has one level and no border, bit 3: none has a border. The
+                                           // text for those is left out then: of one drawing's textures (Renderer::record)
   bool texture0_projected = false;
   bool texture2_coord1 = false;
   uint32_t tev[6][3] = {};                 // per stage: sources, operands, combiner (+ scale in tev_scale)
@@ -94,6 +97,8 @@ struct Config {
   Config as_worked() const;  // its own fragment stage, whatever the program and the vertices' layout
   Config as_general() const; // the draws the same general pipeline can do have the same one
   std::vector<uint32_t> key() const;
+  // of either kind of key, what fragment_wgsl() writes the same text for; none of one this version does not make
+  static std::optional<Config> from_key(const std::vector<uint32_t>& key);
   std::vector<uint32_t> general_key(const std::vector<uint32_t>& state) const; // of a general one: its fixed functions' words
   void forget_inputs(uint32_t read); // the arrays of the inputs the program does not read (a bit for each it does)
 };
