@@ -104,7 +104,7 @@ final class Keys {
       Matcher slot = SLOT.matcher(name), common = COMMON.matcher(name), seed = SEED.matcher(name);
       if (slot.matches()) keys.put(Integer.parseInt(slot.group(1), 16) + slot.group(2), key);
       else if (common.matches()) keys.put("common" + common.group(1) + (common.group(2).isEmpty() ? "y" : common.group(2)), key);
-      else if (name.equals("generator")) keys.put(name, key);
+      else if (name.equals("generator") || name.equals("generatorconstant") || name.equals("generator_constant")) keys.put("generator", key); // Azahar's name, and others'
       else if (seed.matches()) seeds.put(Long.parseUnsignedLong(seed.group(1), 16), key);
     }
   }
