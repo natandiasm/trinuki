@@ -29,7 +29,20 @@ struct Work {
   float* out; // draw::kWorkedVectors vectors a vertex, as the vertex stage would give them
 };
 
-// all of them, over several of the processor's cores
-void run(const std::vector<Work>& work);
+// Some draws' vertices, made over several of the processor's cores: begun as they are added, there once it has finished.
+// Until then what they are made of stays where it is, as it is
+class Making {
+public:
+  Making() = default;
+  Making(const Making&) = delete;
+  Making& operator=(const Making&) = delete;
+  ~Making() { finish(); }
+  void add(const Work& work);
+  void finish();
+
+private:
+  size_t left_ = 0; // parts, the threads' (under their lock)
+  bool any_ = false;
+};
 
 } // namespace picanative::vertex_batch

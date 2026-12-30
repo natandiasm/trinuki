@@ -463,6 +463,7 @@ void Renderer::load(Surface& s) {
   upload.depth_upload = true;
   upload.depth = &s;
   // a storage binding starts on 256 bytes
+  make_room(arena_, 256 + big_depth.size() * 4);
   arena_.resize(align_up(static_cast<uint32_t>(arena_.size()), 256), 0);
   upload.upload_offset = static_cast<uint32_t>(arena_.size());
   arena_.resize(arena_.size() + big_depth.size() * 4);
@@ -536,6 +537,14 @@ void Renderer::store(Surface& s, const std::vector<uint8_t>& data) {
     }
 }
 
+// so much more in one of the pending draws' arrays, which the threads making vertices are reading: moved to a larger place
+// only once they are done
+void Renderer::make_room(std::vector<uint8_t>& array, size_t more) {
+  if (array.capacity() - array.size() >= more) return;
+  vertices_.finish();
+  array.reserve(std::max(array.size() + more, array.capacity() * 2));
+}
+
 uint32_t Renderer::arena_copy(uint32_t address, uint32_t size) {
   // from a word boundary, so the shader reads whole words; the return is
   // where `address` lands in the arena
@@ -546,6 +555,7 @@ uint32_t Renderer::arena_copy(uint32_t address, uint32_t size) {
   if (!added) return known->second + lead;
   const uint32_t at = static_cast<uint32_t>(arena_.size());
   known->second = at;
+  make_room(arena_, total);
   if (const uint8_t* bytes = memory_.map(aligned, total)) {
     arena_.insert(arena_.end(), bytes, bytes + total);
   } else {
@@ -2208,6 +2218,7 @@ void Renderer::record(const pica::State& state, bool indexed, const std::vector<
     d.depth = &depth;
   }
   if (immediate) {
+    make_room(arena_, 4 + immediate->size() * attributes * 16);
     arena_.resize((arena_.size() + 3) & ~size_t{3}, 0);
     const uint32_t at = static_cast<uint32_t>(arena_.size());
     for (const auto& v : *immediate)
@@ -2246,6 +2257,7 @@ void Renderer::record(const pica::State& state, bool indexed, const std::vector<
   if (const bool strip = config.topology == 1, fan = config.topology == 2; strip || fan || config.flat || named) {
     const auto name = [&](uint32_t i) { return !named ? i : i < names_.size() ? names_[i] - low : 0; };
     d.wide = (immediate ? count : high - low) > 0xFFFF;
+    make_room(arena_, align_up(corners * (d.wide ? 4 : 2), 4));
     d.first_index = static_cast<uint32_t>(arena_.size() / 4);
     arena_.resize(arena_.size() + align_up(corners * (d.wide ? 4 : 2), 4), 0);
     uint8_t* to = arena_.data() + size_t{d.first_index} * 4;
@@ -2386,6 +2398,7 @@ void Renderer::record(const pica::State& state, bool indexed, const std::vector<
   // all their constants): less to copy and to send
   {
     constexpr uint32_t kVectors = 96 * 16;
+    make_room(uniforms_, align_up(kVsUniformsSize, kUniformAlign) + align_up(sizeof du, kUniformAlign));
     uint8_t rest[align_up(kVsUniformsSize, kUniformAlign) - kVectors] = {};
     for (int i = 0; i < 4; ++i) std::memcpy(rest + i * 4, vs.int_uniforms[i].data(), 4);
     const uint32_t bools = vs.bool_uniforms;
@@ -2407,6 +2420,7 @@ void Renderer::record(const pica::State& state, bool indexed, const std::vector<
     uniforms_.resize(uniforms_.size() + align_up(sizeof du, kUniformAlign), 0);
     std::memcpy(uniforms_.data() + d.draw_offset, &du, sizeof du);
   }
+  if (d.program) make_vertices(d);
 
   if (scissor != 1) {
     pending_.push_back(d);
@@ -2485,8 +2499,21 @@ void Renderer::start_clock(size_t draws) {
   clock_->passes.clear(), clock_->recording = true;
 }
 
-// The vertices of the draws whose pipelines take them from a buffer, made by the processor and sent before the first
-// pass. places: where each draw's are
+// The vertices of a draw just recorded, whose pipeline takes them from a buffer: begun on other threads while the next
+// ones are recorded, there and sent before the submit's first pass
+void Renderer::make_vertices(PendingDraw& d) {
+  if (last_made_.program == d.program && last_made_.vs_offset == d.vs_offset && last_made_.draw_offset == d.draw_offset && last_made_.vertices == d.vertices) {
+    d.made_at = last_made_.at; // an object drawn again
+    return;
+  }
+  const uint32_t bytes = d.vertices * draw::kWorkedVectors * 16;
+  d.made_at = made_bytes_, made_bytes_ += bytes;
+  if (made_vertices_.size() < made_bytes_ / 4) vertices_.finish(), made_vertices_.resize(std::max<size_t>(made_bytes_ / 4, made_vertices_.size() * 3 / 2));
+  vertices_.add({d.program, arena_.data(), arena_.size(), uniforms_.data() + d.draw_offset, uniforms_.data() + d.vs_offset, d.vertices, made_vertices_.data() + d.made_at / 4});
+  last_made_ = {d.program, d.vs_offset, d.draw_offset, d.vertices, d.made_at};
+}
+
+// The same for kept draws, with uniforms of their own, all of them now. places: where each draw's are
 void Renderer::work_vertices(const std::vector<PendingDraw>& draws, const DrawBuffers& with, std::vector<uint32_t>& places) {
   std::vector<vertex_batch::Work> work;
   std::vector<uint32_t> starts;
@@ -2508,21 +2535,32 @@ void Renderer::work_vertices(const std::vector<PendingDraw>& draws, const DrawBu
   if (!total) return;
   Timed timed{stats_.vertices_time};
   stats_.vertices_worked += total / (draw::kWorkedVectors * 16);
-  if (made_vertices_.size() < total / 4) made_vertices_.resize(total / 4 + total / 16);
-  for (size_t i = 0; i < work.size(); ++i) work[i].out = made_vertices_.data() + starts[i] / 4;
-  vertex_batch::run(work);
+  if (again_.size() < total / 4) again_.resize(total / 4 + total / 16);
+  vertex_batch::Making making;
+  for (size_t i = 0; i < work.size(); ++i) work[i].out = again_.data() + starts[i] / 4, making.add(work[i]);
+  making.finish();
+  send_vertices(again_.data(), total);
+}
+
+void Renderer::send_vertices(const float* vertices, uint32_t total) {
   if (!worked_ || worked_.GetSize() < total) {
     wgpu::BufferDescriptor bd{};
     bd.size = align_up(total + total / 4, 1u << 16);
     bd.usage = wgpu::BufferUsage::CopyDst | wgpu::BufferUsage::Vertex;
     worked_ = gpu_.device.CreateBuffer(&bd);
   }
-  gpu_.queue.WriteBuffer(worked_, 0, made_vertices_.data(), total);
+  gpu_.queue.WriteBuffer(worked_, 0, vertices, total);
 }
 
 void Renderer::encode_draws(const wgpu::CommandEncoder& encoder, const std::vector<PendingDraw>& draws, const DrawBuffers& with) {
   std::vector<uint32_t> places;
-  work_vertices(draws, with, places);
+  const float* made = again_.data();
+  if (with.made) {
+    made = with.made, places.reserve(draws.size());
+    for (const PendingDraw& d : draws) places.push_back(d.made_at);
+  } else {
+    work_vertices(draws, with, places), made = again_.data();
+  }
   wgpu::RenderPassEncoder pass;
   Surface *pass_color = nullptr, *pass_depth = nullptr;
   bool pass_depth_only = false, clocked = false;
@@ -2601,7 +2639,7 @@ void Renderer::encode_draws(const wgpu::CommandEncoder& encoder, const std::vect
   };
   const auto puts_depth = [&](const PendingDraw& d) { // only that, into a shadow map
     if (d.only_depth || !d.depth_if_dark || !d.program) return d.only_depth;
-    const float* green = made_vertices_.data() + places[static_cast<size_t>(&d - draws.data())] / 4 + 5;
+    const float* green = made + places[static_cast<size_t>(&d - draws.data())] / 4 + 5;
     for (uint32_t v = 0; v < d.vertices; ++v, green += draw::kWorkedVectors * 4)
       if (*green != 0.0f) return false;
     return true;
@@ -2737,6 +2775,7 @@ void Renderer::submit(const std::vector<Surface*>& back) {
   wgpu::Buffer arena, luts, uniforms;
   {
     Timed t{stats_.submit_buffers};
+    make_room(arena_, 16);
     arena_.resize(align_up(static_cast<uint32_t>(arena_.size()), 16), 0); // the whole buffer written: Dawn clears it first otherwise
     arena = make_buffer(gpu_, arena_.data(), arena_.size(), wgpu::BufferUsage::Storage | wgpu::BufferUsage::Index);
     if (!luts_buffer_) {
@@ -2756,7 +2795,13 @@ void Renderer::submit(const std::vector<Surface*>& back) {
   const wgpu::CommandEncoder encoder = gpu_.device.CreateCommandEncoder();
 
   start_clock(pending_.size());
-  encode_draws(encoder, pending_, {arena, luts, uniforms, arena_.size(), luts_held() * 4, arena_.data(), uniforms_.data()});
+  if (made_bytes_) {
+    Timed t{stats_.vertices_time};
+    stats_.vertices_worked += made_bytes_ / (draw::kWorkedVectors * 16);
+    vertices_.finish();
+    send_vertices(made_vertices_.data(), made_bytes_);
+  }
+  encode_draws(encoder, pending_, {arena, luts, uniforms, arena_.size(), luts_held() * 4, arena_.data(), uniforms_.data(), made_vertices_.data()});
   const bool timed = clock_ && std::exchange(clock_->recording, false) && !clock_->passes.empty();
   if (timed) {
     encoder.ResolveQuerySet(clock_->times, 0, static_cast<uint32_t>(clock_->passes.size()) * 2, clock_->resolved, 0);
@@ -2820,7 +2865,7 @@ void Renderer::submit(const std::vector<Surface*>& back) {
     if (rb.surface->pending && on_pending) rb.surface->pending = false, on_pending(rb.surface->address, rb.surface->bytes(), false);
   }
 
-  if (between_ && !pending_.empty()) keep_draws({arena, luts, uniforms, arena_.size(), luts_held() * 4, nullptr, nullptr});
+  if (between_ && !pending_.empty()) keep_draws({arena, luts, uniforms, arena_.size(), luts_held() * 4, nullptr, nullptr, nullptr});
   pending_.clear();
   arena_most_ = std::max(arena_most_, arena_.size());
   arena_.clear();
@@ -2829,6 +2874,7 @@ void Renderer::submit(const std::vector<Surface*>& back) {
   if (luts_held() + 2 * (24 * 256 + 3 * 128 + 5 * 256 + 3) > kLutCapacity)
     restart_luts();
   uniforms_.clear();
+  made_bytes_ = 0, last_made_.program = nullptr;
   last_vs_offset_ = last_draw_offset_ = UINT32_MAX;
   arena_known_.clear();
 }

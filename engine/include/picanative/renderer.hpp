@@ -199,6 +199,7 @@ private:
     wgpu::Buffer arena, luts, uniforms;
     size_t arena_bytes, lut_bytes;
     const uint8_t *arena_data, *uniform_data; // the same, for the processor
+    const float* made;                        // the draws' vertices, sent already; null: to be made
   };
   void encode_draws(const wgpu::CommandEncoder& encoder, const std::vector<PendingDraw>& draws, const DrawBuffers& with);
   // what the GPU drew over a range goes to memory; with forget, the surfaces
@@ -302,7 +303,8 @@ private:
   void start_clock(size_t draws);
   std::shared_ptr<Clock> clock_;
   std::chrono::steady_clock::time_point clocked_at_{};
-  std::vector<float> made_vertices_;
+  void make_vertices(PendingDraw& d);
+  void send_vertices(const float* vertices, uint32_t bytes);
   wgpu::Buffer worked_; // the vertices they made for the submit under way
   wgpu::RenderPipeline pipeline(const draw::Config& config, const pica::ShaderUnit& vs, uint64_t milliseconds);
   uint32_t arena_copy(uint32_t address, uint32_t size);
@@ -495,6 +497,11 @@ private:
   size_t luts_held() const { return luts_uploaded_ + luts_.size(); }
   std::unordered_map<uint64_t, uint32_t> luts_known_; // a hash of the content -> place
   std::vector<uint8_t> uniforms_;   // vertex shader and draw uniform blocks, 256-aligned
+  std::vector<float> made_vertices_, again_; // the pending draws' vertices made on the processor, and the kept ones'
+  uint32_t made_bytes_ = 0;                  // of the pending ones
+  struct { const vertex_batch::Program* program = nullptr; uint32_t vs_offset = 0, draw_offset = 0, vertices = 0, at = 0; } last_made_;
+  vertex_batch::Making vertices_;            // them, under way: reads arena_ and uniforms_ (make_room)
+  void make_room(std::vector<uint8_t>& array, size_t more);
   // what the registers of a draw came to, for the next ones with the same but for what they draw and where: a game
   // draws much the same things from one picture to the next (idea from Pocket Native)
   struct Kept {

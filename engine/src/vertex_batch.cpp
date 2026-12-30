@@ -10,6 +10,7 @@
 #include <cstdlib>
 #include <condition_variable>
 #include <cstring>
+#include <deque>
 #include <map>
 #include <mutex>
 #include <thread>
@@ -412,14 +413,14 @@ const Native* native_of(const Work& w) {
 #endif
 }
 
-// a few threads that wait for work, beside the one that asks
+// a few threads that wait for work, beside those that ask
 struct Pool {
-  struct Part { const Work* work; const Native* native; uint32_t first, end; };
-  std::vector<Part> parts;
-  std::atomic<size_t> next{0};
-  size_t inside = 0; // threads at work
-  uint64_t round = 0;
-  bool open = false, over = false;
+  static constexpr uint32_t kPart = 256, kAlone = 1024; // vertices: fewer than these are not worth waking a thread for
+  struct Part { Work work; const Native* native; uint32_t first, end; size_t* left; };
+  std::deque<Part> parts;
+  size_t vertices = 0; // in `parts`
+  size_t asleep = 0;   // threads
+  bool over = false;
   std::mutex lock;
   std::condition_variable wake, done;
   std::vector<std::thread> threads;
@@ -433,8 +434,15 @@ struct Pool {
     wake.notify_all();
     for (std::thread& t : threads) t.join();
   }
-  void take() {
-    for (size_t i; (i = next.fetch_add(1)) < parts.size();) shade(*parts[i].work, parts[i].first, parts[i].end, parts[i].native);
+  void take(std::unique_lock<std::mutex>& held) {
+    const Part p = parts.front();
+    parts.pop_front(), vertices -= p.end - p.first;
+    const bool more = asleep && vertices > kAlone;
+    held.unlock();
+    if (more) wake.notify_one(); // each wakes the next
+    shade(p.work, p.first, p.end, p.native);
+    held.lock();
+    if (--*p.left == 0) done.notify_all();
   }
   void serve() {
 #if defined(__linux__)
@@ -442,38 +450,35 @@ struct Pool {
     std::memset(&every, 0xFF, sizeof every);
     sched_setaffinity(0, sizeof every, &every);
 #endif
-    uint64_t seen = 0;
     std::unique_lock held(lock);
-    for (;;) {
-      wake.wait(held, [&] { return over || (open && round != seen); });
-      if (over) return;
-      seen = round, ++inside;
-      held.unlock();
-      take();
-      held.lock();
-      if (--inside == 0) done.notify_one();
+    while (!over) {
+      if (!parts.empty()) take(held);
+      else ++asleep, wake.wait(held), --asleep;
     }
   }
-  void run(const std::vector<Work>& work) {
-    constexpr uint32_t kPart = 256, kAlone = 1024; // vertices
-    parts.clear(), next = 0;
-    uint32_t all = 0;
-    for (const Work& w : work) {
-      const Native* native = native_of(w);
-      for (uint32_t at = 0; at < w.vertices; at += kPart) parts.push_back({&w, native, at, std::min(at + kPart, w.vertices)}), all += parts.back().end - at;
-    }
-    if (all <= kAlone || threads.empty()) return take();
+  void add(const Work& w, size_t& left) {
+    bool call = false;
     {
       const std::lock_guard held(lock);
-      ++round, open = true;
+      const Native* native = native_of(w);
+      for (uint32_t at = 0; at < w.vertices; at += kPart) parts.push_back({w, native, at, std::min(at + kPart, w.vertices), &left}), ++left;
+      vertices += w.vertices;
+      call = asleep && vertices > kAlone;
     }
-    wake.notify_all();
-    take();
+    if (call) wake.notify_one();
+  }
+  void finish(size_t& left) {
     std::unique_lock held(lock);
-    open = false; // one that has not woken by now need not
-    done.wait(held, [&] { return inside == 0; });
+    while (left)
+      if (!parts.empty()) take(held);
+      else done.wait(held);
   }
 };
+
+Pool& pool() {
+  static Pool one;
+  return one;
+}
 
 } // namespace
 
@@ -542,11 +547,12 @@ std::shared_ptr<const Program> decode(const pica::ShaderUnit& given) {
   return out;
 }
 
-void run(const std::vector<Work>& work) {
-  static Pool pool;
-  static std::mutex one; // the pictures between the game's are made on another thread
-  const std::lock_guard held(one);
-  pool.run(work);
+void Making::add(const Work& work) {
+  if (work.vertices) any_ = true, pool().add(work, left_);
+}
+
+void Making::finish() {
+  if (std::exchange(any_, false)) pool().finish(left_);
 }
 
 } // namespace picanative::vertex_batch
