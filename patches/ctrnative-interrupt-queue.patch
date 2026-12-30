@@ -1,0 +1,173 @@
+--- a/src/host/gsp.cpp
++++ b/src/host/gsp.cpp
+@@ -46,7 +46,9 @@
+ 
+ Gsp::Gsp(Kernel& kernel, pn_engine* engine)
+     : kernel_(kernel), engine_(engine),
+-      registers_(reinterpret_cast<uint32_t*>(kernel.memory().physical(Memory::kGpuIo, Memory::kGpuIoSize))) {}
++      registers_(reinterpret_cast<uint32_t*>(kernel.memory().physical(Memory::kGpuIo, Memory::kGpuIoSize))) {
++  kernel_.on_pass = [this] { deliver(); };
++}
+ 
+ // a virtual address a title hands GSP (VRAM, the linear heap) to the physical one the GPU takes
+ uint32_t Gsp::physical(uint32_t address) const {
+@@ -61,6 +63,20 @@
+ void Gsp::interrupt(Interrupt id) {
+   const uint32_t queue = shared();
+   if (!queue) return;
++  // the game takes from this queue with ldrex and strex, which other host threads' writes do not break: written while
++  // it did, one of the two was lost, and with a command list's end the game waited for good (with a host thread for each
++  // game thread, one lost in every other start of some games; with fibers only a refresh's can meet the game, seldom).
++  // Left for the next pass where no game code runs
++  if (!kernel_.game_stands()) {
++    if ((id == kPdc0 || id == kPdc1) && std::find(owed_.begin(), owed_.end(), id) != owed_.end()) return void(++refreshes_not_queued);
++    owed_.push_back(id);
++    return kernel_.look_soon();
++  }
++  if (!owed_.empty()) { // in their order
++    std::vector<Interrupt> before;
++    before.swap(owed_);
++    for (Interrupt o : before) interrupt(o);
++  }
+   Memory& m = kernel_.memory();
+   uint8_t state[2];
+   m.read(queue, state, 2);
+@@ -155,7 +171,9 @@
+     registers_[(lcd + kStride) / 4] = m.read32(entry + 0xC);
+     registers_[(lcd + kFormat) / 4] = m.read32(entry + 0x10);
+     registers_[(lcd + kSelect) / 4] = index & 1;
+-    m.write32(record, index); // picked up: the flag clears, as the real GSP does
++    // picked up: the flag clears, as the real GSP does, unless the game (which runs meanwhile) named another since: next time
++    uint32_t was = head;
++    __atomic_compare_exchange_n(reinterpret_cast<uint32_t*>(m.host(record)), &was, index, false, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED);
+     // CTRN_LOG_SCREENS=1: each picture a screen is handed
+     static const bool log = std::getenv("CTRN_LOG_SCREENS") != nullptr;
+     if (log) std::printf("[gsp] screen %u: index %u, left %08x, format %x\n", s, index, left, m.read32(entry + 0x10));
+@@ -247,6 +265,15 @@
+ }
+ 
+ void Gsp::deliver() {
++  if (ring_owed_ && kernel_.game_stands()) {
++    ring_owed_ = false;
++    if (held_) held_ = false, run_ring();
++  }
++  if (!owed_.empty() && kernel_.game_stands()) {
++    std::vector<Interrupt> before;
++    before.swap(owed_);
++    for (Interrupt id : before) interrupt(id);
++  }
+   if (!has_ended_.load(std::memory_order_relaxed)) return; // every pass asks
+   std::vector<Interrupt> ended;
+   {
+@@ -530,7 +557,6 @@
+                             (std::getenv("CTRN_FIXED_STEP") == nullptr || std::getenv("CTRN_TEST_GPU_THREAD_FIXED") != nullptr);
+   if (asked && !threaded_) {
+     threaded_ = true;
+-    kernel_.on_pass = [this] { deliver(); };
+     worker_ = std::thread([this] { work(); });
+   }
+   Memory& m = kernel_.memory();
+@@ -625,9 +651,10 @@
+   Timed refresh{kind_seconds[4]};
+   apply_framebuffer_updates();
+   has_waiting_ = {};
+-  if (held_) {
+-    held_ = false;
+-    run_ring();
++  if (held_) { // the ring too is changed by the game's strex (interrupt)
++    ring_owed_ = true;
++    if (kernel_.game_stands()) deliver();
++    else kernel_.look_soon();
+   }
+   interrupt(kPdc0);
+   interrupt(kPdc1);
+--- a/src/host/gsp.hpp
++++ b/src/host/gsp.hpp
+@@ -84,6 +84,8 @@
+   std::vector<uint8_t> quiet_kept_; uint32_t quiet_kept_at_ = 0;
+   enum Interrupt : uint8_t { kPsc0, kPsc1, kPdc0, kPdc1, kPpf, kP3d, kDma };
+   void interrupt(Interrupt id);
++  bool ring_owed_ = false; // the held ring's turn came while the game ran
++  std::vector<Interrupt> owed_; // asked for while the game ran: the queue is the game's too (interrupt)
+   void run_ring();
+   bool outdrawn();
+   void write_register(uint32_t offset, uint32_t value);
+--- a/src/host/kernel.cpp
++++ b/src/host/kernel.cpp
+@@ -1085,6 +1085,13 @@
+ }
+ 
+ // with the lock: the stack of that thread, or the timekeeper's (nobody can run, or the run stopped)
++static thread_local const Thread* thread_here = nullptr; // no fibers: the game thread this host thread runs
++
++bool Kernel::game_stands() const {
++  if (virtual_ || !running_) return true;
++  return fibers_ ? std::this_thread::get_id() == fibers_on_ : thread_here == running_;
++}
++
+ void Kernel::run_fiber(Thread* next) {
+ #if defined(_WIN32)
+   SwitchToFiber(next ? next->fiber : keeper_fiber_);
+@@ -1214,6 +1221,7 @@
+   }
+ #endif
+   auto lock = this->lock();
++  fibers_on_ = std::this_thread::get_id();
+   if (virtual_) return virtual_keeper(lock);
+ #if defined(__ANDROID__)
+   if (fibers_) game_thread().begin("game-thread", 8000000);
+@@ -1278,6 +1286,7 @@
+     self->running_since = Clock::now();
+     mutex_.unlock();
+   } else {
++    thread_here = self;
+     auto lock = this->lock();
+     self->baton.wait(lock, [&] { return running_ == self || stopped_; });
+     self->running_since = Clock::now();
+@@ -1334,7 +1343,7 @@
+     test_stall();
+     const bool sharing = core1_threads_ && core1_limit; // both cores' threads, a share to keep (share_cores)
+     if (c.exit == EXIT_BUDGET &&
+-        (preempt_ || virtual_ || sharing || (fibers_ && (poked_ || self->spins >= 15 || Clock::now() >= check_at_)))) {
++        (preempt_ || look_soon_ || virtual_ || sharing || (fibers_ && (poked_ || self->spins >= 15 || Clock::now() >= check_at_)))) {
+       auto lock = this->lock();
+       give_way(*self, lock);
+     }
+@@ -1370,9 +1379,12 @@
+     self.spun_since = Clock::now();
+   }
+   // fibers, real time: the timekeeper cannot look while this fiber has its thread; it looks itself
+-  if (fibers_ && !virtual_ && (poked_.exchange(false) || Clock::now() >= check_at_)) {
++  const bool asked = look_soon_.exchange(false); // (look_soon: with threads of their own too)
++  if (asked || (fibers_ && !virtual_ && (poked_ || Clock::now() >= check_at_))) {
++    if (fibers_) poked_ = false;
+     pass();
+-    look_ahead();
++    self.ctx.exclusive = 0; // the pass may have changed what it read for a strex
++    if (fibers_) look_ahead();
+     if (pick() != &self) preempt_ = true;
+   }
+   if (!preempt_) return;
+--- a/src/host/kernel.hpp
++++ b/src/host/kernel.hpp
+@@ -199,6 +199,11 @@
+   // called at each pass (with the lock): what another thread left for the kernel's own to do (Gsp's worker: the
+   // interrupts of the requests it ended; it calls wake(), which needs no lock)
+   std::function<void()> on_pass;
++  // with the lock: whether no game code runs now, so that what the game also changes (ldrex, strex) may be changed.
++  // The lock does not say it: a game thread holds it only inside the host. When one runs, look_soon() has it come to
++  // the host's next pass at its next budget check
++  bool game_stands() const;
++  void look_soon() { look_soon_ = true, wake(); }
+   // with the lock, from a host thread that just left something for on_pass: the pass and the choice of the thread
+   // to run made here, not by waking the timekeeper to make them (one thread woken less at each interrupt: the
+   // AYN Thor had seven command lists an image, three threads woken in turn after each)
+@@ -324,6 +329,8 @@
+   bool fibers_ = false;
+   void* keeper_fiber_ = nullptr;
+   std::vector<void*> dead_fibers_;          // ended threads' stacks, freed by the timekeeper
++  std::atomic<bool> look_soon_{false};      // look_soon()
++  std::thread::id fibers_on_;               // the timekeeper's thread
+   std::atomic<bool> poked_{false};          // the host changed something a waiting thread may be woken by
+   Clock::time_point check_at_{};            // real time: when the running fiber next looks for a more urgent one
+   void wait_for_core(Thread& self, std::unique_lock<std::mutex>& lock);
