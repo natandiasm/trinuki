@@ -1,8 +1,10 @@
 name: Build
 
 # Every push and pull request builds the APK. Only a push to main publishes it as a release.
+# The wiki's pages and the workflows are not in the APK: a change to them alone makes no release (this one can be run by hand).
 on:
   push:
+    paths-ignore: ['wiki/**', '.github/workflows/**']
   pull_request:
   workflow_dispatch:
 
