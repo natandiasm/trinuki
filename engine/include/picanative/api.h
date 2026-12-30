@@ -173,6 +173,12 @@ PN_API pn_window* pn_window_open(pn_engine* engine, const char* title, uint32_t 
 PN_API void pn_window_close(pn_window* window);
 /* shows the top and bottom screens; waits for the display (vsync) */
 PN_API void pn_window_present(pn_window* window, const pn_screen screens[2]);
+/* whether the window has anything new to show for these screens: others than
+   last time, or drawn or written into since. Without it, 1 some thirty times a
+   second for what the host draws over them, and 0 otherwise: handing the
+   display the same picture at each refresh fills its queue, and the next
+   waits for a place in it with the engine held. Does not wait for the engine */
+PN_API int pn_window_changed(pn_window* window, const pn_screen screens[2]);
 /* reads the inputs; 0 once the player closed the window (or pressed Escape) */
 PN_API int pn_window_poll(pn_window* window, pn_input* input);
 /* plays stereo samples at the DSP's 32728 Hz, interleaved left, right */

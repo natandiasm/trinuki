@@ -1,0 +1,24 @@
+--- a/src/host/main.cpp	2026-12-30 17:01:57.161967919 +0000
++++ b/src/host/main.cpp	2026-12-30 17:01:57.166889951 +0000
+@@ -453,6 +453,7 @@
+ #endif
+ 
+ #if !defined(_WIN32)
++extern "C" __attribute__((weak)) int pn_window_changed(pn_window*, const pn_screen*);
+ extern "C" __attribute__((weak)) void pn_set_ahead_hook(pn_engine*, void (*)(void*), void*);
+ #endif
+ 
+@@ -2287,7 +2288,12 @@
+     // the engine mode off again (the settings' rate back to Original): this loop shows the pictures, whatever the
+     // flag says. The game ended the step it was in after the change and set the flag again: nothing was shown any more.
+     } else if (window && !fixed_step && (!engine_presented.load(std::memory_order_relaxed) || !engine_interp.enabled())) {
+-      pn_window_present(window, shown_screens.data());
++      // CTRN_PRESENT_ALL=1: at every refresh, new or not, as before
++#if !defined(_WIN32)
++      static const bool all = !pn_window_changed || std::getenv("CTRN_PRESENT_ALL") != nullptr;
++      if (all || pn_window_changed(window, shown_screens.data()))
++#endif
++        pn_window_present(window, shown_screens.data());
+       if (new_picture) pictures_given.fetch_add(1, std::memory_order_relaxed);
+       // CTRN_ENGINE_PRESENT_LOG=1 in the game's own mode too, as the engine mode writes it: each new picture's age.
+       // The game's step began at the refresh that showed the picture before, reading the buttons that refresh wrote:

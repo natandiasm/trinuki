@@ -321,6 +321,10 @@ struct pn_window {
       *this = {}, since = now;
     }
   } spent;
+  pn_screen told[2] = {};                    // the screens pn_window_changed was asked about last, and when it said yes
+  double told_time = 0; std::atomic<double> entered{0};       // entered: how long the window took to give its last picture to draw into
+  double drop_rest = 1, drop_next = 0;        // one left out when that is long, the display's queue full: not again before
+  bool owed = false;                          // ...what was new with it still to show
   double rest = 2, resting_until = 0, asked_time = 0, shown_time = 0, own_time = -1; // own_time: the game's picture last shown as it is
   bool layout_chosen = false;
   // PN_LAYOUT_CUSTOM's, {x, y, width, height} in the console's pixels
@@ -762,7 +766,9 @@ bool wait_for_gpu(pn_window* w) {
       w->spent.tell(now);
       if (!w->sent.id || now - from > kLongest || w->engine->gpu.instance.WaitAny(w->sent, 0) == wgpu::WaitStatus::Success) {
         if (behind) ++w->spent.behind, w->spent.gpu += now - from, w->spent.locked += locked, w->spent.longest = std::max(w->spent.longest, now - from);
-        w->waited = behind ? now - from : 0;
+        // without what this thread waited for the engine: taken for the GPU's, a busy processor had objects left out
+        // (Renderer::spare_gpu) and more compilers at work
+        w->waited = behind ? std::max(now - from - locked, 0.0) : 0;
         return behind;
       }
     }
@@ -819,6 +825,21 @@ void show(pn_window* w, const wgpu::Texture& texture) {
 
 extern "C" {
 
+int pn_window_changed(pn_window* w, const pn_screen screens[2]) {
+  const uint32_t at[4] = {screens[0].address, screens[0].right, screens[1].address, screens[1].right};
+  const bool fresh = w->engine->written.take(at) | (std::memcmp(w->told, screens, sizeof w->told) != 0) | std::exchange(w->owed, false);
+  std::memcpy(w->told, screens, sizeof w->told);
+  const double now = seconds_now();
+  if (!fresh && now - w->told_time < 0.03 && now >= w->told_time) return 0;
+  if (w->entered.load(std::memory_order_relaxed) > 0.005 && now >= w->drop_next) {
+    w->entered = 0, w->owed = fresh, w->drop_next = now + w->drop_rest, w->drop_rest = std::min(w->drop_rest * 2, 64.0);
+    return 0;
+  }
+  if (now - w->drop_next > 30) w->drop_rest = 1;
+  w->told_time = now;
+  return 1;
+}
+
 void pn_window_present(pn_window* w, const pn_screen screens[2]) {
   const bool behind = wait_for_gpu(w);
   Hold hold(w->engine->lock);
@@ -838,6 +859,7 @@ void pn_window_present(pn_window* w, const pn_screen screens[2]) {
   wgpu::SurfaceTexture frame;
   if (!acquire(w, frame)) return;
   const double acquired = seconds_now();
+  w->entered = acquired - now;
   w->part = rests ? -1 : between(w);
   Renderer& renderer = *w->engine->renderer;
   if (w->part >= 0 && (w->stereo == 0 || !screens[0].right || screens[0].right == screens[0].address)) {

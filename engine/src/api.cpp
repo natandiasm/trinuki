@@ -44,18 +44,22 @@ void pn_command_list(pn_engine* e, uint32_t address, uint32_t size) { Hold hold(
 
 void pn_memory_fill(pn_engine* e, uint32_t start, uint32_t end, uint32_t value, uint32_t width) {
   Hold hold(e->lock);
+  e->written.add(start, end > start ? end - start : 0);
   e->renderer->memory_fill(start, end, value, width);
 }
 
 void pn_display_transfer(pn_engine* e, uint32_t input, uint32_t output, uint32_t input_dimensions,
                          uint32_t output_dimensions, uint32_t flags) {
   Hold hold(e->lock);
+  e->written.add(output, uint64_t{output_dimensions & 0xFFFF} * (output_dimensions >> 16) * 4);
   e->renderer->display_transfer(input, output, input_dimensions, output_dimensions, flags);
 }
 
 void pn_texture_copy(pn_engine* e, uint32_t input, uint32_t output, uint32_t size, uint32_t input_gap,
                      uint32_t output_gap) {
   Hold hold(e->lock);
+  const uint64_t width = output_gap & 0xFFFF, gap = output_gap >> 16; // in 16 bytes: lines and what is left between them
+  e->written.add(output, width ? size / width * (width + gap) + size % width : size);
   e->renderer->texture_copy(input, output, size, input_gap, output_gap);
 }
 
@@ -131,9 +135,9 @@ void pn_times(pn_engine* e, double out[7]) {
 void pn_print_stats(pn_engine* e) {
   Hold hold(e->lock);
   const auto& s = e->renderer->stats();
-  std::printf("[picanative] draws with the general pipeline %llu, left out %llu; pictures fetched for the CPU %llu "
+  std::printf("[picanative] draws with the general pipeline %llu, left out %llu (%llu for the GPU's sake); pictures fetched for the CPU %llu "
               "of %llu; textures dropped %llu, kept compressed %llu of %llu\n",
-              static_cast<unsigned long long>(s.general), static_cast<unsigned long long>(s.skipped),
+              static_cast<unsigned long long>(s.general), static_cast<unsigned long long>(s.skipped), static_cast<unsigned long long>(s.spared),
               static_cast<unsigned long long>(s.pictures_fetched), static_cast<unsigned long long>(s.gpu_transfers),
               static_cast<unsigned long long>(s.textures_dropped),
               static_cast<unsigned long long>(s.textures_compressed), static_cast<unsigned long long>(s.textures_decoded));
@@ -189,6 +193,7 @@ void pn_unlock(pn_engine* e) { e->lock.unlock(); }
 
 void pn_cpu_flushed(pn_engine* e, uint32_t address, uint32_t size) {
   Hold hold(e->lock);
+  e->written.add(address, size);
   e->renderer->cpu_flushed(address, size);
 }
 
