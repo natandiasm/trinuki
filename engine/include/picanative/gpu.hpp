@@ -64,6 +64,13 @@ public:
     settle(), queue_.WriteTexture(to, data, size, layout, extent);
   }
   template <typename Mode, typename F> wgpu::Future OnSubmittedWorkDone(Mode mode, F&& done) { return settle(), queue_.OnSubmittedWorkDone(mode, std::forward<F>(done)); }
+  // `ask` (true or false) while the thread does nothing with the device; false at once if it is at work. Dawn's events of the
+  // queue, asked after on one thread while the other's work came to them, were let go twice (a crash, v0.1.122)
+  template <typename F> bool between(F&& ask) {
+    if (!threads_) return ask();
+    const std::unique_lock alone(running_, std::try_to_lock);
+    return alone.owns_lock() && ask();
+  }
   // for what nothing handed over before can be using: new buffers, or parts of one never written yet
   const wgpu::Queue& unused() const { return queue_; }
   double aside() const { return aside_.load(std::memory_order_relaxed) * 1e-9; } // seconds of work done there
@@ -79,7 +86,7 @@ private:
   wgpu::Queue queue_;
   bool threads_ = false, end_ = false, kept_ = false;
   std::thread thread_;
-  std::mutex lock_;
+  std::mutex lock_, running_; // running_: held while it works
   std::condition_variable asked_, done_;
   std::deque<std::function<void(const wgpu::Queue&)>> work_;
   std::atomic<size_t> left_{0}; // asked for and not done

@@ -269,7 +269,10 @@ void Queue::run() {
     work_.pop_front();
     held.unlock();
     const auto from = std::chrono::steady_clock::now();
-    work(queue_), work = nullptr;
+    {
+      const std::lock_guard working(running_);
+      work(queue_), work = nullptr;
+    }
     aside_.fetch_add(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - from).count(), std::memory_order_relaxed);
     held.lock();
     --left_, ++done_so_far_;

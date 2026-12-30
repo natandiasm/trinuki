@@ -764,7 +764,7 @@ bool wait_for_gpu(pn_window* w) {
       locked += now - asked;
       handed(w);
       w->spent.tell(now);
-      if (!w->sent.id || now - from > kLongest || w->engine->gpu.instance.WaitAny(w->sent, 0) == wgpu::WaitStatus::Success) {
+      if (!w->sent.id || now - from > kLongest || w->engine->gpu.queue.between([&] { return w->engine->gpu.instance.WaitAny(w->sent, 0) == wgpu::WaitStatus::Success; })) {
         if (behind) ++w->spent.behind, w->spent.gpu += now - from, w->spent.locked += locked, w->spent.longest = std::max(w->spent.longest, now - from);
         // without what this thread waited for the engine: taken for the GPU's, a busy processor had objects left out
         // (Renderer::spare_gpu) and more compilers at work
