@@ -2284,6 +2284,7 @@ static uint64_t decided_hash(const pica::ShaderUnit& vs) {
 template <typename Arrays> bool Renderer::outside(Kept& kept, const pica::ShaderUnit& vs, const Arrays& arrays) {
   static const bool never = std::getenv("PN_KEEP_OUTSIDE") != nullptr;
   seen_shapes_.round = round_, std::fill(std::begin(seen_shapes_.known), std::end(seen_shapes_.known), false);
+  placed_.there = false;
   if (never) return false;
   if (!kept.placed) {
     kept.placed = true;
@@ -2311,13 +2312,14 @@ template <typename Arrays> bool Renderer::outside(Kept& kept, const pica::Shader
       if (!box) return false;
       if (std::memcmp(box->low, box->high, sizeof box->low) == 0) std::memcpy(values[f.input], box->low, sizeof box->low);
       else if (model) return false;
-      else model = *box, input = f.input;
+      else model = *box, input = f.input, placed_.of = of, placed_.field = f;
     }
   if (!model) return false;
   float largest[4];
   for (int k = 0; k < 4; ++k) largest[k] = std::max(std::fabs(model->low[k]), std::fabs(model->high[k]));
-  vertex_batch::Placed at[4];
+  auto& at = placed_.at;
   if (!vertex_batch::place(*kept.placing, reinterpret_cast<const float(*)[4]>(vs.float_uniforms.data()), values, input, largest, at)) return false;
+  placed_.there = true;
   // of `part` and so much of w, the most (or the least) that any place in the box comes to
   const auto beyond = [&](const vertex_batch::Placed& part, float w, bool most) {
     float sum = part.plus + w * at[3].plus;
@@ -2467,6 +2469,23 @@ void Renderer::record(const pica::State& state, bool indexed, const std::vector<
   if (kept && outside(*kept, vs, vertices_of)) {
     ++stats_.outside;
     return;
+  }
+  // (not while pictures are made between the game's: what is outside of this one may be in those)
+  if (kept && placed_.there && named && !between_ && corners >= kFitted && corners <= names_.size() && (config.topology == 0 || config.topology == 3)) {
+    static const bool never = std::getenv("PN_KEEP_TRIANGLES") != nullptr;
+    if (const uint8_t* bytes = never ? nullptr : memory_.map(placed_.of.address, placed_.of.size())) {
+      for (uint32_t i = 0; i < corners; ++i) names_[i] -= low;
+      const auto scale = static_cast<float>(scale_);
+      const uint32_t left_in = vertex_batch::fit({placed_.at, bytes + placed_.field.offset, placed_.of.stride, placed_.of.count, placed_.field.type, placed_.field.count,
+                                                 config.cull, vw * scale, vh * scale}, names_.data(), corners);
+      for (uint32_t i = 0; i < left_in; ++i) names_[i] += low;
+      stats_.triangles += corners / 3, stats_.triangles_outside += (corners - left_in) / 3;
+      if (!left_in) {
+        ++stats_.outside;
+        return;
+      }
+      corners = d.vertex_count = left_in;
+    }
   }
   // textures first: one drawn into in this command list writes the pending
   // draws back to memory, which starts the arenas over

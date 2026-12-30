@@ -2,6 +2,7 @@
 
 #include "picanative/draw.hpp"
 #include "picanative/shadergen.hpp"
+#include "picanative/vertex.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -581,6 +582,88 @@ void Making::add(const Work& work) {
 
 void Making::finish() {
   if (std::exchange(any_, false)) pool().finish(left_);
+}
+
+namespace {
+
+typedef float Place __attribute__((vector_size(16)));
+typedef int32_t Bits __attribute__((vector_size(16)));
+
+// where a vertex is, as the triangles need it
+struct Corner {
+  float x, y, w;    // x and y in pixels from the middle where w is good for it, else w is 0
+  uint32_t outside; // of which of the six edges, a bit each
+};
+
+template <uint32_t kType> float part(const uint8_t* at, uint32_t k) {
+  if constexpr (kType == vertex::Float) {
+    float v;
+    return std::memcpy(&v, at + k * 4, 4), v;
+  } else if constexpr (kType == vertex::Short) {
+    int16_t v;
+    return std::memcpy(&v, at + k * 2, 2), v;
+  } else {
+    return kType == vertex::Byte ? static_cast<float>(static_cast<int8_t>(at[k])) : static_cast<float>(at[k]);
+  }
+}
+
+template <uint32_t kType> void corners(const Model& m, float least, Corner* out) {
+  Place times[4], plus;
+  for (int k = 0; k < 4; ++k) {
+    plus[k] = m.position[k].plus;
+    for (int part = 0; part < 4; ++part) times[part][k] = m.position[k].times[part];
+  }
+  if (m.parts < 4) plus += times[3]; // a fourth part not there is 1, the others 0
+  const float w_size = m.position[3].size;
+  // the GPU's sums are rounded otherwise
+  const Place unsure = {(m.position[0].size + w_size) * 1e-5f, (m.position[1].size + w_size) * 1e-5f, (m.position[2].size + w_size) * 1e-5f, INFINITY};
+  const uint8_t* at = m.vertices;
+  for (uint32_t v = 0; v < m.count; ++v, at += m.stride) {
+    Place p = plus + times[0] * part<kType>(at, 0);
+    if (m.parts > 1) p += times[1] * part<kType>(at, 1);
+    if (m.parts > 2) p += times[2] * part<kType>(at, 2);
+    if (m.parts > 3) p += times[3] * part<kType>(at, 3);
+    const float w = p[3];
+    const Bits below = p + w < -unsure, above = p - Place{w, w, 0, 0} > unsure;
+    const Bits bits = (below & Bits{1, 2, 4, 0}) | (above & Bits{8, 16, 32, 0});
+    Corner& c = out[v];
+    c.outside = static_cast<uint32_t>(bits[0] | bits[1] | bits[2]);
+    const float one = w > least ? 1.0f / w : 0.0f;
+    c.x = p[0] * one * m.width * 0.5f, c.y = p[1] * one * m.height * 0.5f, c.w = one;
+  }
+}
+
+} // namespace
+
+uint32_t fit(const Model& m, uint32_t* names, uint32_t count) {
+  static thread_local std::vector<Corner> made;
+  if (made.size() < m.count) made.resize(m.count);
+  // how far from the camera a vertex has to be for its pixel to be known well
+  const float size = std::max({m.position[0].size, m.position[1].size, m.position[3].size}), least = size * 1e-3f;
+  switch (m.type) {
+  case vertex::Float: corners<vertex::Float>(m, least, made.data()); break;
+  case vertex::Short: corners<vertex::Short>(m, least, made.data()); break;
+  case vertex::Byte: corners<vertex::Byte>(m, least, made.data()); break;
+  default: corners<vertex::UnsignedByte>(m, least, made.data());
+  }
+  const Corner* const at = made.data();
+  const float way = m.cull == 1 ? 1.0f : m.cull == 2 ? -1.0f : 0.0f; // of the area of those dropped
+  const float off = size * 1e-5f * std::max(m.width, m.height);      // pixels, times 1/w: how far off one may be
+  uint32_t left = 0;
+  for (uint32_t i = 0; i + 2 < count; i += 3) {
+    const uint32_t n[3] = {names[i], names[i + 1], names[i + 2]};
+    const Corner &a = at[n[0]], &b = at[n[1]], &c = at[n[2]];
+    if (a.outside & b.outside & c.outside) continue;
+    if (way != 0 && a.w > 0 && b.w > 0 && c.w > 0) {
+      const float x1 = b.x - a.x, y1 = b.y - a.y, x2 = c.x - a.x, y2 = c.y - a.y;
+      const float area = (x1 * y2 - x2 * y1) * way;
+      // a GPU puts the corners on a grid of its own (1/16 of a pixel at the coarsest) first: a thin one may turn over
+      const float far = std::fabs(x1) + std::fabs(y1) + std::fabs(x2) + std::fabs(y2);
+      if (area > far * (0.125f + off * std::max({a.w, b.w, c.w}))) continue;
+    }
+    names[left] = n[0], names[left + 1] = n[1], names[left + 2] = n[2], left += 3;
+  }
+  return left;
 }
 
 } // namespace picanative::vertex_batch

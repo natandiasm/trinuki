@@ -49,6 +49,18 @@ uint32_t inputs_of(const Placing& of); // those with an array that it reads, a b
 // input: the one its amounts are of; largest: how far from 0 the parts of that get; values: the others', the same for every vertex
 bool place(const Placing& of, const float (*uniforms)[4], const float (*values)[4], uint32_t input, const float (&largest)[4], Placed (&position)[4]);
 
+// The triangles of a list that the GPU would drop anyway, taken out of it, those left in their order: a game may keep a whole
+// room in one model, of which a picture shows a tenth, and a phone's GPU runs the vertex program for all of it first
+struct Model {
+  const Placed* position;  // four
+  const uint8_t* vertices; // of the input its amounts are of, from the lowest vertex named
+  uint32_t stride, count, type, parts; // type: vertex::Type
+  uint32_t cull;           // 1 drops the triangles that go counter-clockwise with y up, 2 the others
+  float width, height;     // of the viewport, in the target's pixels
+};
+// the names left, in place, of so many (threes, all below count)
+uint32_t fit(const Model& model, uint32_t* names, uint32_t count);
+
 // What one draw's vertices are made of, laid out as the GPU's stages read it: the arrays, draw::DrawUniforms with
 // fill_general's part, and the vertex uniforms (96 vectors, 4 integers' bytes, the booleans)
 struct Work {

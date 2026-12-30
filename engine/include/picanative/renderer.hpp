@@ -173,7 +173,7 @@ public:
     uint64_t tex_calls = 0, textures_updated = 0; // updated: in part, in place
     double vertices_time = 0;     // of those: the vertices made on the processor
     uint64_t vertices_worked = 0;
-    uint64_t stores_dropped = 0, gpu_texture_copies = 0, chains_made = 0, unseen = 0, outside = 0, stores_late = 0, loads_late = 0, transfers_late = 0, copies_late = 0, pictures_late = 0; // waits for the GPU spared
+    uint64_t stores_dropped = 0, gpu_texture_copies = 0, chains_made = 0, unseen = 0, outside = 0, triangles = 0, triangles_outside = 0, stores_late = 0, loads_late = 0, transfers_late = 0, copies_late = 0, pictures_late = 0; // waits for the GPU spared
     double submit_buffers = 0, submit_draws = 0; // of encoding: the buffers made, the draws encoded
     uint64_t submit_bytes = 0, arena_bytes = 0, lut_bytes = 0;
     uint64_t pipelines_warmed = 0;
@@ -368,6 +368,8 @@ private:
   // where the arrays asked for there are, for the rest of the draw
   struct { uint32_t round = 0, at[12]; bool known[12]; } seen_shapes_;
   template <typename Arrays> bool outside(Kept& kept, const pica::ShaderUnit& vs, const Arrays& arrays);
+  // of the draw outside() last looked at, if not outside: where its model's vertices are, and what places them
+  struct { bool there = false; vertex_batch::Placed at[4]; Vertices of; vertex::Field field; } placed_;
   const vertex_batch::Straight& written(const draw::Config& config, const pica::ShaderUnit& vs);
   void make_vertices(PendingDraw& d);
   void send_vertices(const float* vertices, uint32_t bytes);
@@ -657,6 +659,7 @@ private:
   uint64_t pipelines_made_ = 1; // moves when one is ready, or is not waited for any more (compiling_)
   double compile_time_ = 0; // seconds, from when each was asked for to when it was there
   static constexpr size_t kKept = 2048;
+  static constexpr uint32_t kFitted = 300; // corners: from so many on, vertex_batch::fit costs less than what it spares
   static constexpr uint64_t kKeptTicks = 16;
   std::unordered_map<uint64_t, Kept> kept_;
   uint32_t last_vs_offset_ = UINT32_MAX, last_draw_offset_ = UINT32_MAX; // the last draw's blocks in it
