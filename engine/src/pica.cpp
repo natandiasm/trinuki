@@ -83,11 +83,19 @@ void CommandProcessor::run(uint32_t address, uint32_t size) {
   std::vector<uint32_t> words;
   words.swap(words_);
   auto load = [&](uint32_t at, uint32_t bytes) {
-    words.resize(bytes / 4);
-    if (const uint8_t* data = memory_.map(at, bytes / 4 * 4)) std::memcpy(words.data(), data, bytes / 4 * 4);
-    else std::fill(words.begin(), words.end(), 0);
+    if (const auto* data = reinterpret_cast<const uint32_t*>(memory_.map(at, bytes / 4 * 4))) words.assign(data, data + bytes / 4);
+    else words.assign(bytes / 4, 0);
   };
   load(address, size);
+  auto& regs = state_.regs;
+  // a write() to a register that only holds its value, most of a list's: here, without the call
+  const auto put = [&](uint32_t r, uint32_t value, uint32_t mask, uint32_t bits) {
+    if (r >= kRegisterCount || kActs[r] || !immediate_.empty()) return write(r, value, mask);
+    const uint32_t was = regs[r], merged = (was & ~bits) | (value & bits);
+    if (was == merged) return;
+    if (kShapes[r]) shape ^= part(r, was) ^ part(r, merged);
+    regs[r] = merged;
+  };
   uint32_t base = address; // the list the words come from, for the statistics
   uint32_t jumps = 0;
   jump_ = false;
@@ -117,9 +125,10 @@ void CommandProcessor::run(uint32_t address, uint32_t size) {
         reg != kRegNativeOperation)
       std::fprintf(stderr, "[dump] %08x +%04zx  %03x mask %x x%zu  %08x\n", base, (i - 2) * 4, reg, mask,
                    available + 1, first);
-    write(reg, first, mask);
+    const uint32_t bits = byte_mask(mask);
+    put(reg, first, mask, bits);
     if (available < 4 || mask != 0xF || !write_many(consecutive ? reg + 1 : reg, words.data() + i, static_cast<uint32_t>(available), consecutive))
-      for (size_t k = 0; k < available; ++k) write(consecutive ? reg + 1 + static_cast<uint32_t>(k) : reg, words[i + k], mask);
+      for (size_t k = 0; k < available; ++k) put(consecutive ? reg + 1 + static_cast<uint32_t>(k) : reg, words[i + k], mask, bits);
     i += available;
     if (extra % 2) ++i; // commands are padded to an even number of words
     i = std::min(i, words.size());
