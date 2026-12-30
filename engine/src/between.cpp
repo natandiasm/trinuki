@@ -27,7 +27,8 @@ void Renderer::keep_draws(const DrawBuffers& buffers) {
   Between& b = *between_;
   if (b.now.size() >= 64) b.now.clear(), b.cut = true; // nothing shown on the top screen for long
   const size_t draws = pending_.size(), bytes = uniforms_.size();
-  b.now.emplace_back(std::move(pending_), buffers, std::move(uniforms_));
+  const bool made = std::any_of(pending_.begin(), pending_.end(), [](const PendingDraw& d) { return d.program != nullptr; });
+  b.now.emplace_back(std::move(pending_), buffers, std::move(uniforms_), made ? arena_ : std::vector<uint8_t>());
   // given away with their room: as much again at once, or each grows from nothing, copied every time
   pending_ = {}, uniforms_ = {};
   pending_.reserve(draws + draws / 8), uniforms_.reserve(bytes + bytes / 8);
@@ -231,6 +232,7 @@ bool Renderer::stand_in(uint32_t address, float part) {
     }
     DrawBuffers buffers = batch.buffers;
     buffers.uniforms = make_buffer(gpu_, uniforms.data(), uniforms.size(), wgpu::BufferUsage::Uniform);
+    buffers.arena_data = batch.arena.data(), buffers.uniform_data = uniforms.data();
     encode_draws(encoder, draws, buffers);
   }
   const wgpu::Buffer out = transferred(encoder, f.from->texture, f.shown);

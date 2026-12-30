@@ -1,3 +1,4 @@
+#include <optional>
 #include "picanative/renderer.hpp"
 
 #include "renderer_parts.hpp"
@@ -253,18 +254,6 @@ Renderer::Renderer(gpu::Context& gpu, Memory& memory, bool cache_surfaces, bool 
   ld.entryCount = 4;
   ld.entries = entries;
   layout_ = gpu_.device.CreateBindGroupLayout(&ld);
-  // a vertex program's by itself (a layout of its own: another number of the first one's would undo the disk's cache)
-  wgpu::BindGroupLayoutEntry we[4] = {};
-  for (int i = 0; i < 4; ++i) {
-    we[i].binding = i, we[i].visibility = wgpu::ShaderStage::Compute;
-    we[i].buffer.type = i < 2 ? wgpu::BufferBindingType::Uniform : i == 2 ? wgpu::BufferBindingType::ReadOnlyStorage : wgpu::BufferBindingType::Storage;
-    we[i].buffer.hasDynamicOffset = i != 2;
-  }
-  ld.entries = we;
-  worker_layout_ = gpu_.device.CreateBindGroupLayout(&ld);
-  wgpu::PipelineLayoutDescriptor wld{};
-  wld.bindGroupLayoutCount = 1, wld.bindGroupLayouts = &worker_layout_;
-  worker_pipeline_layout_ = gpu_.device.CreatePipelineLayout(&wld);
   // the textures and their samplers, a group shared by the draws that use the same ones
   wgpu::BindGroupLayoutEntry te[6] = {};
   for (int i = 0; i < 3; ++i) {
@@ -832,6 +821,8 @@ wgpu::TextureView Renderer::texture(const pica::State& state, int unit, uint32_t
           return depth_as_color(*s);
         }
   }
+  if (rtt && cached_ && levels > 1 && format <= 4)
+    if (const wgpu::TextureView view = chain_texture(state, address, width, height, format, levels)) return view;
   uint32_t bytes = 0;
   for (uint32_t l = 0; l < levels; ++l) bytes += texture::size(format, std::max(width >> l, 1u), std::max(height >> l, 1u));
   // PN_RTT_LOG=1: textures over a drawn color buffer the fast way above did not take (the first 40 kinds)
@@ -850,7 +841,7 @@ wgpu::TextureView Renderer::texture(const pica::State& state, int unit, uint32_t
   // drawn into in this command list: memory has to get it first
   {
     Timed t{stats_.tex_writeback};
-    why_ = "texture";
+    doing_ = {"texture", {address, width, height, format, levels}};
     write_back(address, bytes, false);
   }
   {
@@ -1041,6 +1032,81 @@ wgpu::TextureView Renderer::texture(const pica::State& state, int unit, uint32_t
   known_[{address, format, width | height << 16, levels}] = {address, bytes, slot.get()};
   if (bytes >= kPartial && levels == 1) previous_[place] = {key, std::vector<uint8_t>(data, data + bytes), tick_};
   return slot->view;
+}
+
+wgpu::TextureView Renderer::chain_texture(const pica::State& state, uint32_t address, uint32_t width, uint32_t height, uint32_t format, uint32_t levels) {
+  static constexpr ColorFormat kAsBuffer[5] = {ColorFormat::RGBA8, ColorFormat::RGB8, ColorFormat::RGB5A1, ColorFormat::RGB565, ColorFormat::RGBA4};
+  const uint32_t drawn_into = (state.regs[0x11D] & 0x0FFFFFFF) << 3;
+  std::vector<Surface*> of(levels, nullptr);
+  std::vector<std::pair<const Surface*, uint64_t>> made_of;
+  uint32_t bytes = 0;
+  bool any = false;
+  for (uint32_t l = 0; l < levels; ++l) {
+    const uint32_t w = std::max(width >> l, 1u), h = std::max(height >> l, 1u), at = address + bytes, size = texture::size(format, w, h);
+    if (drawn_into >= at && drawn_into < at + size) return nullptr;
+    bool other = false;
+    for (auto& [key, s] : surfaces_) {
+      if (!s->drawn || at >= s->address + s->bytes() || s->address >= at + size) continue;
+      if (!s->depth && s->address == at && s->width == w && s->height == h && s->format == kAsBuffer[format]) of[l] = s.get(), any = true;
+      else other = true;
+    }
+    if (other) return nullptr;
+    made_of.push_back({of[l], of[l] ? of[l]->version : 0});
+    bytes += size;
+  }
+  if (!any) return nullptr;
+  auto& chain = chains_[{address, format, width | height << 16, levels}];
+  chain.used = tick_, chain.bytes = bytes;
+  for (Surface* s : of)
+    if (s) s->used = tick_;
+  if (chain.texture && chain.made_of == made_of) return chain.view;
+  deliver(address, bytes);
+  submit({}); // the draws into the levels first, and those that read the texture as it was
+  if (!chain.texture) {
+    std::erase_if(chains_, [&](const auto& c) { return c.second.used + 600 < tick_; });
+    wgpu::TextureDescriptor td{};
+    td.size = {width * scale_, height * scale_, 1};
+    td.mipLevelCount = levels;
+    td.format = wgpu::TextureFormat::RGBA8Unorm;
+    td.usage = wgpu::TextureUsage::TextureBinding | wgpu::TextureUsage::CopyDst;
+    chain.texture = gpu_.device.CreateTexture(&td);
+    chain.view = chain.texture.CreateView();
+  }
+  std::vector<wgpu::Texture> from(levels);
+  for (uint32_t l = 0; l < levels; ++l)
+    if (of[l]) from[l] = format == 0 ? of[l]->texture : (color_as_memory(*of[l]), of[l]->as_color);
+  const wgpu::CommandEncoder encoder = gpu_.device.CreateCommandEncoder();
+  std::vector<uint8_t> rgba;
+  for (uint32_t l = 0, at = address; l < levels; ++l) {
+    const uint32_t w = std::max(width >> l, 1u), h = std::max(height >> l, 1u), size = texture::size(format, w, h);
+    wgpu::TexelCopyTextureInfo to{};
+    to.texture = chain.texture, to.mipLevel = l;
+    const wgpu::Extent3D extent{w * scale_, h * scale_, 1};
+    if (from[l]) {
+      wgpu::TexelCopyTextureInfo source{};
+      source.texture = from[l];
+      encoder.CopyTextureToTexture(&source, &to, &extent);
+    } else {
+      const uint8_t* data = memory_.map(at, size);
+      const std::vector<uint8_t> none(data ? 0 : size, 0);
+      texture::decode(format, data ? data : none.data(), size, w, h, rgba);
+      if (scale_ > 1) { // each texel as many times as the buffers' pixels
+        std::vector<uint8_t> big(rgba.size() * scale_ * scale_);
+        for (size_t y = 0, k = 0; y < extent.height; ++y)
+          for (size_t x = 0; x < extent.width; ++x, k += 4) std::memcpy(&big[k], &rgba[(y / scale_ * w + x / scale_) * 4], 4);
+        rgba.swap(big);
+      }
+      wgpu::TexelCopyBufferLayout layout{};
+      layout.bytesPerRow = extent.width * 4, layout.rowsPerImage = extent.height;
+      gpu_.queue.WriteTexture(&to, rgba.data(), rgba.size(), &layout, &extent);
+    }
+    at += size;
+  }
+  const wgpu::CommandBuffer commands = encoder.Finish();
+  gpu_.queue.Submit(1, &commands);
+  chain.made_of = std::move(made_of);
+  ++stats_.chains_made;
+  return chain.view;
 }
 
 // Texture unit 0 as a cube: six faces, each a texture like the others, in the layers of one
@@ -1317,7 +1383,7 @@ void Renderer::gpu_took(double seconds) {
 // own resolution, a quarter of the pixels at twice it, until nothing is drawn with the general shader any more. Where not even
 // that is, only the first of the draws that wait for their own shaders, half as many each time, then more again as the
 // GPU has the time: some objects missing for some seconds rather than a game that stands still. PN_KEEP_SCALE=1: neither
-// A scene the GPU takes most of the time over, everything compiled: the vertex programs in a compute pass and the draws
+// A scene the GPU takes most of the time over, everything compiled: the vertex programs on the processor and the draws
 // with their fragment stages alone, against the whole pipelines, each for some seconds. A driver may make far slower code
 // of one than of the other, and which is not told by the device's name. The faster stays, for the next runs too
 void Renderer::weigh() {
@@ -1330,14 +1396,14 @@ void Renderer::weigh() {
     weighed_at_ = now, weighed_wait_ = stats_.wait, weighed_draws_ = stats_.draws;
     return;
   }
-  if (lasted < 6) return;
+  if (lasted < 4) return;
   const double share = (stats_.wait - weighed_wait_) / lasted;
   const double rate = static_cast<double>(stats_.draws - weighed_draws_) / lasted;
   weighed_at_ = now, weighed_wait_ = stats_.wait, weighed_draws_ = stats_.draws;
   const bool log = std::getenv("PN_LOG_SLOW") != nullptr;
   if (weighed_ == Weighed::Not) {
     static const char* asked = std::getenv("PN_WEIGH"); // from that share of the time on, for tests
-    if (share < (asked ? std::atof(asked) : 0.5) || rate < 1) return;
+    if (share < (asked ? std::atof(asked) : 0.3) || rate < 1) return;
     weighed_rate_ = rate, weighed_ = Weighed::Halves, weighed_made_ = pipelines_made_;
     kept_.clear();
     if (log) std::fprintf(stderr, "[picanative] the GPU waited for %.0f%% of the time, %.0f draws a second: in two halves, to compare\n", share * 100, rate);
@@ -1460,7 +1526,7 @@ void Renderer::set_async_pipelines(bool on, bool wait) {
     std::fprintf(stderr, "[picanative] %zu pipelines that an earlier run did not finish compiling are not tried again\n", refused_.size());
 }
 
-// One that its two halves can do the work of: the vertex program in a compute pass, and its own fragment stage
+// One that its two halves can do the work of: the vertex program on the processor, and its own fragment stage
 bool Renderer::can_be_halved(const std::string& id, uint32_t first_word) {
   return !first_needed(id) && !soon_made(id) && !(first_word >> 8 & kShadowMap);
 }
@@ -1529,20 +1595,6 @@ void Renderer::start_pipeline(const Recipe& recipe, bool quiet) {
   };
   const gpu::LowPriorityThreads low;
   settled_ = false;
-  if (recipe.fragment.empty()) { // a vertex program by itself
-    ask(id, [this, id, finished, text = recipe.vertex] {
-      wgpu::ComputePipelineDescriptor cd{};
-      cd.layout = worker_pipeline_layout_;
-      cd.compute.module = module(gpu_, text);
-      cd.compute.entryPoint = "cs";
-      return gpu_.device.CreateComputePipelineAsync(
-          &cd, wgpu::CallbackMode::WaitAnyOnly, [this, id, finished](wgpu::CreatePipelineAsyncStatus status, wgpu::ComputePipeline ready, wgpu::StringView message) {
-            finished(status == wgpu::CreatePipelineAsyncStatus::Success, message);
-            pipelines_[id] = {nullptr, std::move(ready), tick_};
-          });
-    });
-    return;
-  }
   pipeline_layout(recipe.state[0] >> 8 & 3); // made here: the threads only read it
   ask(id, [this, id, finished, recipe] {
     Described d;
@@ -1550,7 +1602,7 @@ void Renderer::start_pipeline(const Recipe& recipe, bool quiet) {
         describe(recipe, d), wgpu::CallbackMode::WaitAnyOnly,
         [this, id, finished](wgpu::CreatePipelineAsyncStatus status, wgpu::RenderPipeline ready, wgpu::StringView message) {
           finished(status == wgpu::CreatePipelineAsyncStatus::Success, message);
-          pipelines_[id] = {std::move(ready), nullptr, tick_};
+          pipelines_[id] = {std::move(ready), tick_};
         });
   });
 }
@@ -1761,41 +1813,11 @@ std::string Renderer::id_of(const draw::Config& c) {
 
 constexpr uint64_t kLongestWait = 5000; // milliseconds a draw holds the game for its pipeline, when asked to wait
 
-// what it takes from the draw's configuration: the rest is in the uniforms (fill_general)
-draw::Config Renderer::worker_config(const draw::Config& c) {
-  draw::Config all = c;
-  all.shadow_map = true; // (the general one whose vertex stage is its own)
-  const draw::Config g = all.as_general();
-  draw::Config w;
-  w.program = c.program, w.general = true, w.apart = g.apart, w.clip_plane = c.clip_plane;
-  return w;
-}
-
-Renderer::Recipe Renderer::worker_recipe(const draw::Config& c, const std::string& program) {
-  const std::vector<uint32_t> state(19, 0);
-  std::vector<uint32_t> key = c.general_key(state);
-  key[21] |= 1u << 12;
-  return {std::string(reinterpret_cast<const char*>(key.data()), key.size() * 4), draw::worked_wgsl(c, program), {}, state};
-}
-
-wgpu::ComputePipeline Renderer::worker_for(const draw::Config& c, const pica::ShaderUnit& vs) {
-  const draw::Config w = worker_config(c);
-  std::vector<uint32_t> key = w.general_key(std::vector<uint32_t>(19, 0));
-  key[21] |= 1u << 12;
-  const std::string id(reinterpret_cast<const char*>(key.data()), key.size() * 4);
-  if (const auto found = pipelines_.find(id); found != pipelines_.end()) return use(id, found->second), found->second.worker;
-  if (compiling_.count(id)) return nullptr;
-  ++stats_.pipelines;
-  const Recipe recipe = worker_recipe(w, translated(c.program, vs));
-  keep_recipe(recipe);
-  if (!async_) {
-    wgpu::ComputePipelineDescriptor cd{};
-    cd.layout = worker_pipeline_layout_, cd.compute.module = module(gpu_, recipe.vertex), cd.compute.entryPoint = "cs";
-    return (pipelines_[id] = {nullptr, gpu_.device.CreateComputePipeline(&cd), tick_}).worker;
-  }
-  compiling_.emplace(id, 0);
-  queued_.push_front(recipe);
-  return nullptr;
+// the draw's vertex program, for the processor to run
+const vertex_batch::Program* Renderer::program_for(uint64_t program, const pica::ShaderUnit& vs) {
+  std::shared_ptr<const vertex_batch::Program>& known = programs_[program];
+  if (!known) known = vertex_batch::decode(vs);
+  return known.get();
 }
 
 // a whole pipeline under way that will tell how long they take here
@@ -1804,8 +1826,8 @@ bool Renderer::probing() const {
 }
 
 // the draw's own pipeline; until it is there its own fragment stage, or the general one (its state then goes in the
-// uniforms), with the vertices made before the pass by `worker`
-wgpu::RenderPipeline Renderer::pipeline_for(const draw::Config& c, const pica::ShaderUnit& vs, draw::DrawUniforms& uniforms, wgpu::ComputePipeline& worker) {
+// uniforms), with the vertices made before the pass by `program`, on the processor
+wgpu::RenderPipeline Renderer::pipeline_for(const draw::Config& c, const pica::ShaderUnit& vs, draw::DrawUniforms& uniforms, const vertex_batch::Program*& program) {
   // PN_GENERIC_ONLY=1: the general one only, for a driver that cannot compile the others; PN_NO_GENERIC=1: never;
   // PN_WORKED_ONLY=1: its own fragment stage, never the whole
   static const auto set = [](const char* name) { const char* v = std::getenv(name); return v && *v && *v != '0'; };
@@ -1818,10 +1840,9 @@ wgpu::RenderPipeline Renderer::pipeline_for(const draw::Config& c, const pica::S
     // the halves drawn with though the whole is there (weigh)
     const draw::Config half = c.as_worked();
     const std::string half_id = id_of(half);
-    const wgpu::ComputePipeline made = worker_for(c, vs);
     if (const auto at = pipelines_.find(half_id); at == pipelines_.end()) pipeline(half, vs, 0);
-    else if (made && at->second.pipeline) {
-      worker = made, ++stats_.worked;
+    else if (at->second.pipeline) {
+      program = program_for(c.program, vs), ++stats_.worked;
       draw::fill_general(c, uniforms);
       return use(half_id, at->second);
     }
@@ -1842,15 +1863,14 @@ wgpu::RenderPipeline Renderer::pipeline_for(const draw::Config& c, const pica::S
   };
   // the best there is, asking for nothing
   const auto stand_in = [&]() -> wgpu::RenderPipeline {
-    wgpu::ComputePipeline made = can ? worker_for(c, vs) : nullptr;
-    if (can && !made) return nullptr;
     if (const wgpu::RenderPipeline p = worked_id.empty() ? nullptr : there(worked_id)) {
-      worker = made, ++stats_.worked;
+      program = program_for(c.program, vs), ++stats_.worked;
       draw::fill_general(c, uniforms);
       return p;
     }
     if (const wgpu::RenderPipeline p = there(general_id)) {
-      worker = made, ++stats_.general;
+      if (can) program = program_for(c.program, vs);
+      ++stats_.general;
       draw::fill_general(c, uniforms);
       return p;
     }
@@ -1864,8 +1884,7 @@ wgpu::RenderPipeline Renderer::pipeline_for(const draw::Config& c, const pica::S
     ++stats_.waiting;
     if (const wgpu::RenderPipeline p = stand_in()) return p;
   }
-  // asked for in the order they serve: the vertex program, the general one, which are many draws', then its own
-  if (can) worker_for(c, vs);
+  // asked for in the order they serve: the general one, which is many draws', then its own
   if (!pipelines_.count(general_id)) pipeline(g, vs, 0);
   if (!only && found == pipelines_.end()) {
     if (can && !pipelines_.count(worked_id)) pipeline(w, vs, 0);
@@ -1874,7 +1893,7 @@ wgpu::RenderPipeline Renderer::pipeline_for(const draw::Config& c, const pica::S
       if (const wgpu::RenderPipeline own = pipeline(c, vs, 0)) return own;
     // a short halt rather than an object missing, or drawn with the general one for a picture or two (a third of the
     // time at most, whatever the number of draws: a new scene has a hundred, and the game would stop)
-    const bool general = there(general_id) && (!can || worker_for(c, vs));
+    const bool general = there(general_id) != nullptr;
     const auto now = std::chrono::steady_clock::now();
     patience_ = std::min(50.0, patience_ + 0.33 * std::chrono::duration<double, std::milli>(now - patience_at_).count());
     patience_at_ = now;
@@ -2285,21 +2304,21 @@ void Renderer::record(const pica::State& state, bool indexed, const std::vector<
     d.pipeline = kept->pipeline;
   } else if (kept && kept->stand_in && kept->made == pipelines_made_ && kept->tick + kKeptTicks > tick_ && kept->aligned == config.aligned) {
     // nothing has finished since: its own still compiles, and asking for it again costs more than the draw
-    d.pipeline = kept->stand_in, d.worker = kept->worker;
+    d.pipeline = kept->stand_in, d.program = kept->program;
     if (kept->asked) ++*kept->asked;
     ++(kept->stand_in_general ? stats_.general : stats_.worked), ++stats_.waiting;
     draw::fill_general(config, du);
   } else {
     const uint64_t general = stats_.general, worked = stats_.worked;
-    d.pipeline = pipeline_for(config, vs, du, d.worker);
+    d.pipeline = pipeline_for(config, vs, du, d.program);
     if (kept) { // (the general one goes with settings of the draw's, and until its own is there only)
       const bool own = general == stats_.general && worked == stats_.worked;
       kept->pipeline = own ? d.pipeline : nullptr, kept->tick = tick_, kept->aligned = config.aligned;
       kept->stand_in = nullptr;
       if (const auto under_way = own || !d.pipeline ? compiling_.end() : compiling_.find(id_of(config)); under_way != compiling_.end())
-        kept->stand_in = d.pipeline, kept->worker = d.worker, kept->stand_in_general = general != stats_.general, kept->made = pipelines_made_, kept->asked = &under_way->second;
+        kept->stand_in = d.pipeline, kept->program = d.program, kept->stand_in_general = general != stats_.general, kept->made = pipelines_made_, kept->asked = &under_way->second;
       else if (!own && d.pipeline && general == stats_.general) // the halves, for good
-        kept->stand_in = d.pipeline, kept->worker = d.worker, kept->stand_in_general = false, kept->made = pipelines_made_, kept->asked = nullptr;
+        kept->stand_in = d.pipeline, kept->program = d.program, kept->stand_in_general = false, kept->made = pipelines_made_, kept->asked = nullptr;
     }
   }
   if (!d.pipeline || (with_general != stats_.general && general_drawn_++ >= general_most_)) { // (spare_gpu)
@@ -2307,7 +2326,7 @@ void Renderer::record(const pica::State& state, bool indexed, const std::vector<
     return;
   }
 
-  if (d.worker) du.loaders[11][2] = d.vertices = named ? high - low + 1 : count;
+  if (d.program) d.vertices = named ? high - low + 1 : count;
   if (between_) d.reads = &reads_of(config.program, vs);
   // the uniform blocks; one the same as the last draw's is that one again (consecutive draws often share
   // all their constants): less to copy and to send
@@ -2407,7 +2426,8 @@ void Renderer::start_clock(size_t draws) {
                       p.width ? "drawing" : "vertices", p.width, p.height, p.draws, p.halves, p.vertices, p.longest);
         said += text;
       }
-      std::fprintf(stderr, "[picanative] the GPU took %.1f ms for %zu passes:%s\n", static_cast<double>(all) / 1e6, c.passes.size(), said.c_str());
+      std::fprintf(stderr, "[picanative] the GPU took %.1f ms for %zu passes:%s; the processor so far %.1f ms for %llu thousand vertices\n", static_cast<double>(all) / 1e6, c.passes.size(),
+                   said.c_str(), stats_.vertices_time * 1e3, static_cast<unsigned long long>(stats_.vertices_worked / 1000));
     }
     c.read.Unmap();
   }
@@ -2427,54 +2447,44 @@ void Renderer::start_clock(size_t draws) {
   clock_->passes.clear(), clock_->recording = true;
 }
 
-// The vertices of the draws whose pipelines take them from a buffer, all before the first pass: a GPU that draws by
-// tiles would have to leave one for them. places: where each draw's are
-void Renderer::work_vertices(const wgpu::CommandEncoder& encoder, const std::vector<PendingDraw>& draws, const DrawBuffers& with, std::vector<uint32_t>& places) {
-  uint32_t total = 0, largest = 0;
-  for (size_t i = 0; i < draws.size(); ++i) {
-    if (!draws[i].worker) continue;
-    if (places.empty()) places.resize(draws.size());
-    const uint32_t bytes = align_up(draws[i].vertices * draw::kWorkedVectors * 16, 256);
-    places[i] = total, total += bytes, largest = std::max(largest, bytes);
-  }
-  if (!total) return;
-  // (the same part of it bound for each draw, from its place on)
-  if (!worked_ || worked_.GetSize() < uint64_t{total} + largest) {
-    wgpu::BufferDescriptor bd{};
-    bd.size = align_up(total + largest + total / 4, 1u << 16);
-    bd.usage = wgpu::BufferUsage::Storage | wgpu::BufferUsage::Vertex;
-    worked_ = gpu_.device.CreateBuffer(&bd);
-  }
-  wgpu::BindGroupEntry e[4] = {};
-  e[0].binding = 0, e[0].buffer = with.uniforms, e[0].size = kVsUniformsSize;
-  e[1].binding = 1, e[1].buffer = with.uniforms, e[1].size = sizeof(draw::DrawUniforms);
-  e[2].binding = 2, e[2].buffer = with.arena, e[2].size = align_up(static_cast<uint32_t>(std::max<size_t>(with.arena_bytes, 16)), 16);
-  e[3].binding = 3, e[3].buffer = worked_, e[3].size = largest;
-  wgpu::BindGroupDescriptor bd{};
-  bd.layout = worker_layout_, bd.entryCount = 4, bd.entries = e;
-  const wgpu::BindGroup group = gpu_.device.CreateBindGroup(&bd);
-  wgpu::ComputePassDescriptor cp{};
-  uint32_t vertices = 0, dispatches = 0;
-  for (const PendingDraw& d : draws)
-    if (d.worker) vertices += d.vertices, ++dispatches;
-  cp.timestampWrites = clock_pass(0, 0);
-  if (cp.timestampWrites) clock_->passes.back().draws = dispatches, clock_->passes.back().vertices = vertices;
-  const wgpu::ComputePassEncoder pass = encoder.BeginComputePass(&cp);
-  void* set = nullptr;
+// The vertices of the draws whose pipelines take them from a buffer, made by the processor and sent before the first
+// pass. places: where each draw's are
+void Renderer::work_vertices(const std::vector<PendingDraw>& draws, const DrawBuffers& with, std::vector<uint32_t>& places) {
+  std::vector<vertex_batch::Work> work;
+  std::vector<uint32_t> starts;
+  uint32_t total = 0;
+  const PendingDraw* last = nullptr;
   for (size_t i = 0; i < draws.size(); ++i) {
     const PendingDraw& d = draws[i];
-    if (!d.worker) continue;
-    if (set != d.worker.Get()) pass.SetPipeline(d.worker), set = d.worker.Get();
-    const uint32_t offsets[3] = {d.vs_offset, d.draw_offset, places[i]};
-    pass.SetBindGroup(0, group, 3, offsets);
-    pass.DispatchWorkgroups((d.vertices + 63) / 64);
+    if (!d.program) continue;
+    if (places.empty()) places.resize(draws.size());
+    if (last && last->program == d.program && last->vs_offset == d.vs_offset && last->draw_offset == d.draw_offset && last->vertices == d.vertices) {
+      places[i] = starts.back(); // the parts around a scissor, or an object drawn again
+      continue;
+    }
+    last = &d;
+    places[i] = total;
+    starts.push_back(total), work.push_back({d.program, with.arena_data, with.arena_bytes, with.uniform_data + d.draw_offset, with.uniform_data + d.vs_offset, d.vertices, nullptr});
+    total += d.vertices * draw::kWorkedVectors * 16;
   }
-  pass.End();
+  if (!total) return;
+  Timed timed{stats_.vertices_time};
+  stats_.vertices_worked += total / (draw::kWorkedVectors * 16);
+  if (made_vertices_.size() < total / 4) made_vertices_.resize(total / 4 + total / 16);
+  for (size_t i = 0; i < work.size(); ++i) work[i].out = made_vertices_.data() + starts[i] / 4;
+  vertex_batch::run(work);
+  if (!worked_ || worked_.GetSize() < total) {
+    wgpu::BufferDescriptor bd{};
+    bd.size = align_up(total + total / 4, 1u << 16);
+    bd.usage = wgpu::BufferUsage::CopyDst | wgpu::BufferUsage::Vertex;
+    worked_ = gpu_.device.CreateBuffer(&bd);
+  }
+  gpu_.queue.WriteBuffer(worked_, 0, made_vertices_.data(), total);
 }
 
 void Renderer::encode_draws(const wgpu::CommandEncoder& encoder, const std::vector<PendingDraw>& draws, const DrawBuffers& with) {
   std::vector<uint32_t> places;
-  work_vertices(encoder, draws, with, places);
+  work_vertices(draws, with, places);
   wgpu::RenderPassEncoder pass;
   Surface *pass_color = nullptr, *pass_depth = nullptr;
   bool pass_depth_only = false, clocked = false;
@@ -2630,9 +2640,9 @@ void Renderer::encode_draws(const wgpu::CommandEncoder& encoder, const std::vect
       pass.SetScissorRect(d.scissor[0], d.scissor[1], d.scissor[2], d.scissor[3]);
     if (clocked) {
       Clock::Pass& p = clock_->passes.back();
-      ++p.draws, p.vertices += d.vertex_count, p.halves += d.worker != nullptr, p.longest = std::max(p.longest, d.vertex_count);
+      ++p.draws, p.vertices += d.vertex_count, p.halves += d.program != nullptr, p.longest = std::max(p.longest, d.vertex_count);
     }
-    if (d.worker) pass.SetVertexBuffer(0, worked_, places[static_cast<size_t>(&d - draws.data())], d.vertices * draw::kWorkedVectors * 16);
+    if (d.program) pass.SetVertexBuffer(0, worked_, places[static_cast<size_t>(&d - draws.data())], d.vertices * draw::kWorkedVectors * 16);
     if (!last || last->stencil_reference != d.stencil_reference) pass.SetStencilReference(d.stencil_reference);
     if (!last || std::memcmp(last->blend_constant, d.blend_constant, sizeof d.blend_constant)) {
       const wgpu::Color constant{d.blend_constant[0], d.blend_constant[1], d.blend_constant[2], d.blend_constant[3]};
@@ -2691,7 +2701,7 @@ void Renderer::submit(const std::vector<Surface*>& back) {
   const wgpu::CommandEncoder encoder = gpu_.device.CreateCommandEncoder();
 
   start_clock(pending_.size());
-  encode_draws(encoder, pending_, {arena, luts, uniforms, arena_.size(), luts_held() * 4});
+  encode_draws(encoder, pending_, {arena, luts, uniforms, arena_.size(), luts_held() * 4, arena_.data(), uniforms_.data()});
   const bool timed = clock_ && std::exchange(clock_->recording, false) && !clock_->passes.empty();
   if (timed) {
     encoder.ResolveQuerySet(clock_->times, 0, static_cast<uint32_t>(clock_->passes.size()) * 2, clock_->resolved, 0);
@@ -2755,7 +2765,7 @@ void Renderer::submit(const std::vector<Surface*>& back) {
     if (rb.surface->pending && on_pending) rb.surface->pending = false, on_pending(rb.surface->address, rb.surface->bytes(), false);
   }
 
-  if (between_ && !pending_.empty()) keep_draws({arena, luts, uniforms, arena_.size(), luts_held() * 4});
+  if (between_ && !pending_.empty()) keep_draws({arena, luts, uniforms, arena_.size(), luts_held() * 4, nullptr, nullptr});
   pending_.clear();
   arena_most_ = std::max(arena_most_, arena_.size());
   arena_.clear();
@@ -2768,7 +2778,27 @@ void Renderer::submit(const std::vector<Surface*>& back) {
   arena_known_.clear();
 }
 
-void Renderer::write_back(uint32_t address, uint32_t size, bool forget) {
+void Renderer::waited_for(uint32_t address, double seconds) {
+  static const bool log = std::getenv("PN_LOG_SLOW") != nullptr;
+  if (!log) return;
+  char text[120];
+  std::snprintf(text, sizeof text, "%08x for a %s %08x %08x %08x %08x %08x", address, doing_.what, doing_.with[0], doing_.with[1], doing_.with[2], doing_.with[3], doing_.with[4]);
+  auto& [times, all] = waits_[text];
+  ++times, all += seconds;
+}
+
+void Renderer::write_back(uint32_t address, uint32_t size, bool forget, bool covered) {
+  if (covered) {
+    if (drop(address, size) && on_pending) on_pending(address, size, false);
+    bool dropped = false;
+    for (auto& [key, s] : surfaces_) {
+      if (!s->drawn || s->address < address || s->address + s->bytes() > address + size) continue;
+      s->drawn = s->loaded = false, dropped = true;
+      ++stats_.stores_dropped;
+      if (s->pending && on_pending) s->pending = false, on_pending(s->address, s->bytes(), false);
+    }
+    if (dropped) submit({}); // drawn before the surface is filled from memory again
+  }
   deliver(address, size);
   std::vector<Surface*> back;
   for (auto& [key, s] : surfaces_) {
@@ -2781,13 +2811,10 @@ void Renderer::write_back(uint32_t address, uint32_t size, bool forget) {
     }
   }
   // nothing drawn there: the pending work can wait
-  if (!back.empty()) {
-    const double before = stats_.wait;
-    submit(back);
-    auto& [times, seconds] = waits_[{why_, back.front()->address}];
-    ++times, seconds += stats_.wait - before;
-  }
-  why_ = "other";
+  if (back.empty()) return;
+  const double before = stats_.wait;
+  submit(back);
+  waited_for(back.front()->address, stats_.wait - before);
 }
 
 void Renderer::set_scale(uint32_t scale) {
@@ -2807,7 +2834,7 @@ void Renderer::rescale(uint32_t scale) {
       if (s->pending && on_pending) s->pending = false, on_pending(s->address, s->bytes(), false);
     surfaces_.clear(), pictures_.clear();
     if (between_) keep_frames(false), keep_frames(true);
-    texture_groups_.clear(), known_.clear(); // render to texture: views of them. The others stay, under their content
+    texture_groups_.clear(), known_.clear(), chains_.clear(); // render to texture: views of them. The others stay, under their content
   }
   scale_ = scale;
 }
@@ -2864,6 +2891,8 @@ void Renderer::forget_textures(uint32_t address, uint32_t size) {
   for (auto it = known_.begin(); it != known_.end();)
     if (address < it->second.address + it->second.bytes && it->second.address < address + size) it = known_.erase(it);
     else ++it;
+  for (auto& [key, chain] : chains_)
+    if (address < std::get<0>(key) + chain.bytes && std::get<0>(key) < address + size) chain.made_of.clear();
 }
 
 namespace {
@@ -2893,6 +2922,8 @@ uint32_t copy_span(uint32_t size, uint32_t gap) {
 
 void Renderer::memory_fill(uint32_t start, uint32_t end, uint32_t value, uint32_t width) {
   if (end <= start) return;
+  doing_ = {"fill", {start, end, value, width}};
+  if (drop(start, end - start) && on_pending) on_pending(start, end - start, false);
   deliver(start, end - start);
   if (cached_) {
     // a whole surface filled with pixels of its own size: cleared on the GPU, memory gets it if anything reads it
@@ -2919,7 +2950,7 @@ void Renderer::memory_fill(uint32_t start, uint32_t end, uint32_t value, uint32_
       return;
     }
   }
-  if (cached_) write_back(start, end - start, true);
+  if (cached_) write_back(start, end - start, true, true);
   picanative::memory_fill(memory_, start, end, value, width);
   forget_textures(start, end - start);
 }
@@ -2954,6 +2985,7 @@ void Renderer::display_transfer(uint32_t input, uint32_t output, uint32_t input_
   spare_gpu();
   uint32_t input_bytes, output_bytes;
   transfer_ranges(input_dimensions, output_dimensions, flags, input_bytes, output_bytes);
+  doing_ = {"transfer", {input, output, input_dimensions, output_dimensions, flags}};
   // tiled to tiled (a picture made smaller for an effect, then read as a texture): done on the GPU into a color
   // buffer there, its memory written only if the CPU reads it (PN_NO_TILED_TRANSFER=1: not)
   static const bool tiled_on_gpu = std::getenv("PN_NO_TILED_TRANSFER") == nullptr;
@@ -2985,8 +3017,12 @@ void Renderer::display_transfer(uint32_t input, uint32_t output, uint32_t input_
     if (log && told.size() < 24 && told.insert({input, output, input_dimensions, output_dimensions, flags}).second)
       std::fprintf(stderr, "[picanative] transfer %08x %ux%u to %08x %ux%u, flags %08x, by the processor\n", input, input_dimensions & 0xFFFF,
                    input_dimensions >> 16, output, output_dimensions & 0xFFFF, output_dimensions >> 16, flags);
-    why_ = "transfer";
-    write_back(output, output_bytes, true);
+    // all of the output written, and none of it read
+    const uint32_t downscale = flags >> 24 & 3, sx = downscale == 1 || downscale == 2 ? 2 : 1, sy = downscale == 2 ? 2 : 1;
+    const bool covered = !((flags & 1) && (flags & 4)) && (output_dimensions & 0xFFFF) / sx <= (input_dimensions & 0xFFFF) / sx &&
+                         (output_dimensions >> 16) / sy <= (input_dimensions >> 16) / sy &&
+                         (output + output_bytes <= input || input + input_bytes <= output);
+    write_back(output, output_bytes, true, covered);
     forget_textures(output, output_bytes);
     write_back(input, input_bytes, false);
   }
@@ -3021,7 +3057,7 @@ fn e5(v: u32) -> u32 { return ((v >> 3u) << 3u) | (v >> 5u); }
     wgpu::TextureDescriptor td{};
     td.size = {s.width * scale_, s.height * scale_, 1};
     td.format = wgpu::TextureFormat::RGBA8Unorm;
-    td.usage = wgpu::TextureUsage::TextureBinding | wgpu::TextureUsage::StorageBinding;
+    td.usage = wgpu::TextureUsage::TextureBinding | wgpu::TextureUsage::StorageBinding | wgpu::TextureUsage::CopySrc;
     s.as_color = gpu_.device.CreateTexture(&td);
     s.as_color_view = s.as_color.CreateView();
   }
@@ -3072,7 +3108,7 @@ wgpu::TextureView Renderer::depth_as_color(Surface& s) {
     wgpu::TextureDescriptor td{};
     td.size = {s.width * scale_, s.height * scale_, 1};
     td.format = wgpu::TextureFormat::RGBA8Unorm;
-    td.usage = wgpu::TextureUsage::TextureBinding | wgpu::TextureUsage::StorageBinding;
+    td.usage = wgpu::TextureUsage::TextureBinding | wgpu::TextureUsage::StorageBinding | wgpu::TextureUsage::CopySrc;
     s.as_color = gpu_.device.CreateTexture(&td);
     s.as_color_view = s.as_color.CreateView();
   }
@@ -3179,6 +3215,7 @@ struct P { w: u32, h: u32, sx: u32, sy: u32 };
   gpu_.queue.Submit(1, &commands);
   ++stats_.gpu_tiled_transfers;
   if (between_) keep_loaded(out);
+  ++out.version;
   // the whole output is the GPU's now: memory gets it when read
   if (!out.drawn) remember(out);
   out.loaded = out.drawn = true;
@@ -3284,7 +3321,7 @@ bool Renderer::gpu_transfer(uint32_t input, uint32_t output, uint32_t input_dime
   if (output < s.address + s.bytes() && s.address < output + output_bytes) return false; // onto itself
   // the picture before, still on the GPU and about to be written over whole: memory never gets it
   const bool kept = drop(output, bytes);
-  write_back(output, output_bytes, true);
+  write_back(output, output_bytes, true, output_bytes == bytes);
   forget_textures(output, output_bytes);
 
   submit({}); // the draws into the surface first
@@ -3372,7 +3409,8 @@ void Renderer::deliver(uint32_t address, uint32_t size) {
       ++i;
       continue;
     }
-    Timed waited{stats_.wait};
+    const double before = stats_.wait;
+    std::optional<Timed> waited{std::in_place, stats_.wait};
     if (!d.buffer) {
       pictures_read_.insert(d.address);
       ++stats_.pictures_fetched;
@@ -3384,6 +3422,8 @@ void Renderer::deliver(uint32_t address, uint32_t size) {
       d.mapped = start_reading(d.buffer, whole);
     }
     gpu_.instance.WaitAny(d.mapped, UINT64_MAX);
+    waited.reset();
+    waited_for(d.address, stats_.wait - before);
     if (const auto* bytes = static_cast<const uint8_t*>(d.buffer.GetConstMappedRange(0, (d.size + 3) & ~3u))) {
       if (uint8_t* to = memory_.map(d.address, d.size)) {
         // the console's engine wrote when the transfer ran: what the game wrote there since is newer, kept
@@ -3404,8 +3444,50 @@ void Renderer::deliver(uint32_t address, uint32_t size) {
   }
 }
 
+// Whole lines of tiles of a color buffer the GPU holds, or a part of each, to a place of their own: a color buffer there
+// too, of the same pixels
+bool Renderer::gpu_texture_copy(uint32_t input, uint32_t output, uint32_t size, uint32_t input_gap, uint32_t output_gap) {
+  const uint32_t in_line = (input_gap & 0xFFFF) * 16, in_skip = (input_gap >> 16) * 16;
+  const uint32_t out_line = (output_gap & 0xFFFF) * 16, out_skip = (output_gap >> 16) * 16;
+  const bool parts = in_line && out_line && in_skip;
+  if (in_line && out_line && out_skip) return false; // into a part of something
+  for (auto& [key, s] : surfaces_) {
+    if (s->depth || !s->drawn || input < s->address || input >= s->address + s->bytes()) continue;
+    const uint32_t bpp = s->pixel_bytes(), tile = 64 * bpp, line = s->width * 8 * bpp, from = input - s->address;
+    const uint32_t run = parts ? in_line : line;
+    if (parts ? in_line + in_skip != line : from % line != 0) continue;
+    if (run % tile || from % tile || size % run || from % line + run > line) continue;
+    const uint32_t rows = size / run, first = from / line;
+    if (!rows || (first + rows) * 8 > s->height) continue;
+    if (output < s->address + s->bytes() && s->address < output + size) return false;
+    const uint32_t width = run / (8 * bpp), height = rows * 8, left = from % line / (8 * bpp);
+    Surface& in = *s;
+    write_back(output, size, true, true);
+    submit({}); // the draws into it first
+    Surface& out = surface(output, width, height, false, static_cast<uint32_t>(in.format));
+    in.used = tick_;
+    wgpu::TexelCopyTextureInfo src{}, dst{};
+    src.texture = in.texture, src.origin = {left * scale_, first * 8 * scale_, 0};
+    dst.texture = out.texture;
+    const wgpu::Extent3D extent{width * scale_, height * scale_, 1};
+    const wgpu::CommandEncoder encoder = gpu_.device.CreateCommandEncoder();
+    encoder.CopyTextureToTexture(&src, &dst, &extent);
+    const wgpu::CommandBuffer commands = encoder.Finish();
+    gpu_.queue.Submit(1, &commands);
+    ++stats_.gpu_texture_copies;
+    ++out.version;
+    if (between_) keep_loaded(out);
+    if (!out.drawn) remember(out);
+    out.loaded = out.drawn = true;
+    return true;
+  }
+  return false;
+}
+
 void Renderer::texture_copy(uint32_t input, uint32_t output, uint32_t size, uint32_t input_gap, uint32_t output_gap) {
-  if (cached_) {
+  doing_ = {"copy", {input, output, size, input_gap, output_gap}};
+  if (cached_ && size) {
+    if (gpu_texture_copy(input, output, size, input_gap, output_gap)) return forget_textures(output, size);
     write_back(input, copy_span(size, input_gap), false);
     write_back(output, copy_span(size, output_gap), true);
   }
@@ -3414,11 +3496,13 @@ void Renderer::texture_copy(uint32_t input, uint32_t output, uint32_t size, uint
 }
 
 void Renderer::sync(uint32_t address, uint32_t size) {
+  doing_ = {"read", {address, size}};
   if (cached_) write_back(address, size, false);
 }
 
 void Renderer::before_cpu_write(uint32_t address, uint32_t size) {
   if (!cached_) return;
+  doing_ = {"write", {address, size}};
   write_back(address, size, true);
   forget_textures(address, size);
 }

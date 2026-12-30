@@ -139,7 +139,8 @@ commits. I am a developer, and I review the changes before publishing them.
   [CPython](https://www.python.org) (PSF License), as built by Chaquopy (MIT), [SDL](https://libsdl.org) (zlib),
   [Dawn](https://dawn.googlesource.com/dawn) (BSD 3-Clause), headers of the Android NDK, and the font Noto Sans JP (SIL
   Open Font License 1.1).
-- [Pocket Native](https://github.com/whovian64/pocket-native), by whovian64 and contributors (MIT): the ideas of keeping
+- [Pocket Native](https://github.com/whovian64/pocket-native), by whovian64 and contributors (MIT): the ideas of running
+  the games' vertex programs on the processor, many vertices at a time, of keeping
   textures compressed for the GPU, and what earlier draws came to.
 - [Mars3DS](https://github.com/BotRandomness/Mars3DS), by BotRandomness (MIT), in the screenshots.
 

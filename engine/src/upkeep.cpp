@@ -197,7 +197,7 @@ void Renderer::tell_memory() {
   told_stats_ = stats_;
   for (const auto& [of, spent] : waits_)
     if (spent.second > 0.05)
-      std::fprintf(stderr, "[picanative] pixels read back for a %s: %08x, %u times, %.0f ms\n", of.first.c_str(), of.second, spent.first, spent.second * 1000);
+      std::fprintf(stderr, "[picanative] pixels read back: %s, %u times, %.0f ms\n", of.c_str(), spent.first, spent.second * 1000);
   waits_.clear();
   uint64_t surfaces = 0, shadows = 0, textures = 0, copies = 0;
   for (const auto& [key, s] : surfaces_) surfaces += s->held();
@@ -300,7 +300,7 @@ void Renderer::forget_old_pipelines() {
   if (const size_t kept = pipelines_kept(device_memory()); pipelines_.size() > kept) {
     std::vector<std::tuple<bool, uint64_t, const std::string*>> old; // general, last used
     for (const auto& [id, made] : pipelines_)
-      if ((made.pipeline || made.worker) && made.used + 2 * patience() < tick_) old.push_back({first_needed(id), made.used, &id});
+      if (made.pipeline && made.used + 2 * patience() < tick_) old.push_back({first_needed(id), made.used, &id});
     std::sort(old.begin(), old.end());
     old.resize(std::min(old.size(), pipelines_.size() - kept));
     for (const auto& [general, used, id] : old) pipelines_.erase(pipelines_.find(*id));
@@ -311,12 +311,12 @@ void Renderer::forget_old_pipelines() {
   settled_ = false;
   // the draws met earlier hold theirs as well: with these there, nothing above would be freed
   for (auto& [shape, k] : kept_)
-    if (k.tick + kKeptTicks <= tick_) k.pipeline = k.stand_in = nullptr, k.worker = nullptr;
+    if (k.tick + kKeptTicks <= tick_) k.pipeline = k.stand_in = nullptr;
 }
 
 const wgpu::RenderPipeline& Renderer::use(const std::string& id, Made& made) {
   made.used = tick_;
-  if (!made.drawn && (made.pipeline || made.worker)) made.drawn = true, needed(id);
+  if (!made.drawn && made.pipeline) made.drawn = true, needed(id);
   return made.pipeline;
 }
 
@@ -394,6 +394,7 @@ size_t Renderer::warm_pipelines(const std::string& path) {
       if (r.id.size() > kGeneralId) continue; // an earlier version's general ones, one for each layout
       uint32_t flags = 0;
       std::memcpy(&flags, r.id.data() + 21 * 4, 4);
+      if (flags >> 12 & 1) continue; // an earlier version's vertex programs: the processor runs them
       if (flags >> 24 != draw::kGeneralVersion) { // another's text: the same draws with today's
         if ((flags & 0xFFFFFF) == 1) older.push_back(r);
         continue;
@@ -478,7 +479,6 @@ size_t Renderer::warm_pipelines(const std::string& path) {
 size_t Renderer::warm_known(const std::vector<Recipe>& older) {
   if (std::getenv("PN_NO_KNOWN")) return 0; // the app's, after a start that did not get through them
   std::ifstream in(recipes_path_.substr(0, recipes_path_.size() - 4) + ".generic", std::ios::binary);
-  std::map<uint64_t, uint32_t> met;
   std::vector<std::pair<uint32_t, Recipe>> known;
   uint64_t program = 0;
   std::vector<uint32_t> state(19);
@@ -493,11 +493,6 @@ size_t Renderer::warm_known(const std::vector<Recipe>& older) {
   const auto add = [&](uint32_t nth, Recipe r) {
     if (pipelines_.count(r.id) || compiling_.count(r.id) || recipes_known_.count(r.id) || !recipes_new.insert(r.id).second) return;
     known.push_back({nth, std::move(r)});
-  };
-  const auto add_worker = [&](uint32_t nth, uint64_t of, const std::string& text) {
-    draw::Config w;
-    w.program = of, w.general = true;
-    add(nth, worker_recipe(w, text));
   };
   const auto add_general = [&](uint32_t nth) {
     plain_blend(state);
@@ -518,11 +513,8 @@ size_t Renderer::warm_known(const std::vector<Recipe>& older) {
     }
     if (state[0] >> 8 & ~kWorked) continue; // (a shadow map or a cube: made when a draw asks)
     add_general(1); // (its program may be one the game makes as it runs, not found in its files: the state is no less used)
-    if (const auto text = translations_.find(program); text != translations_.end() && met[program]++ == 0) add_worker(0, program, text->second);
   }
-  // Then what any game may draw with: all the vertex programs found in this one, and the usual ways to put a triangle
-  // on the screen (either side of it or both; over what was there, blended, added; against the depth or not)
-  for (const auto& [of, text] : translations_) add_worker(3, of, text);
+  // Then what any game may draw with: the usual ways to put a triangle on the screen (either side of it or both; over what was there, blended, added; against the depth or not)
   constexpr uint32_t kBlends[][3] = {{0, 0, 0}, {5, 6, 1}, {5, 2, 1}}; // source, destination, on: none, by alpha, added by alpha
   constexpr uint32_t kDepths[][2] = {{1, 2}, {0, 2}, {0, 8}};          // written; less, or always
   for (const auto& blend : kBlends)

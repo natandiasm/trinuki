@@ -74,7 +74,7 @@ struct Renderer::Texture {
 
 struct Renderer::PendingDraw {
   wgpu::RenderPipeline pipeline;
-  wgpu::ComputePipeline worker; // what makes its vertices before the pass, if the pipeline does not
+  const vertex_batch::Program* program = nullptr; // what makes its vertices before the pass, if the pipeline does not
   uint32_t vertices = 0;        // how many
   Surface* color;
   Surface* depth;
@@ -101,8 +101,9 @@ struct Renderer::Between {
   struct Batch { // a submit's draws and what they read
     std::vector<PendingDraw> draws;
     DrawBuffers buffers;
-    std::vector<uint8_t> uniforms;
-    Batch(std::vector<PendingDraw> d, const DrawBuffers& b, std::vector<uint8_t> u) : draws(std::move(d)), buffers(b), uniforms(std::move(u)) {}
+    std::vector<uint8_t> uniforms, arena; // the arena where the processor makes vertices from it
+    Batch(std::vector<PendingDraw> d, const DrawBuffers& b, std::vector<uint8_t> u, std::vector<uint8_t> a)
+        : draws(std::move(d)), buffers(b), uniforms(std::move(u)), arena(std::move(a)) {}
     Batch(Batch&&) noexcept = default; // (or a growing vector copies them)
     Batch& operator=(Batch&&) = default;
     std::vector<int64_t> before; // each draw's vertex uniforms in the frame before (batch << 32 | offset), or -1

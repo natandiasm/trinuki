@@ -7,6 +7,7 @@
 #include "picanative/pica.hpp"
 #include "picanative/program_keys.hpp"
 #include "picanative/shadergen.hpp"
+#include "picanative/vertex_batch.hpp"
 
 #include <chrono>
 #include <algorithm>
@@ -117,6 +118,9 @@ public:
     // of textures: making memory current (write_back), finding a known one, hashing, decoding; texture() calls
     double tex_writeback = 0, tex_known = 0, tex_hash = 0, tex_decode = 0;
     uint64_t tex_calls = 0, textures_updated = 0; // updated: in part, in place
+    double vertices_time = 0;     // of those: the vertices made on the processor
+    uint64_t vertices_worked = 0;
+    uint64_t stores_dropped = 0, gpu_texture_copies = 0, chains_made = 0; // waits for the GPU spared
     double submit_buffers = 0, submit_draws = 0; // of encoding: the buffers made, the draws encoded
     uint64_t submit_bytes = 0, arena_bytes = 0, lut_bytes = 0;
     uint64_t pipelines_warmed = 0;
@@ -193,11 +197,24 @@ private:
   struct DrawBuffers {
     wgpu::Buffer arena, luts, uniforms;
     size_t arena_bytes, lut_bytes;
+    const uint8_t *arena_data, *uniform_data; // the same, for the processor
   };
   void encode_draws(const wgpu::CommandEncoder& encoder, const std::vector<PendingDraw>& draws, const DrawBuffers& with);
   // what the GPU drew over a range goes to memory; with forget, the surfaces
   // over it also stop holding it (memory is about to change there)
-  void write_back(uint32_t address, uint32_t size, bool forget);
+  // covered: all of the range is about to be written, so what lies wholly in it need not go to memory at all
+  void write_back(uint32_t address, uint32_t size, bool forget, bool covered = false);
+  bool gpu_texture_copy(uint32_t input, uint32_t output, uint32_t size, uint32_t input_gap, uint32_t output_gap);
+  // a texture whose larger or smaller levels are color buffers the GPU holds; null: from memory
+  wgpu::TextureView chain_texture(const pica::State& state, uint32_t address, uint32_t width, uint32_t height, uint32_t format, uint32_t levels);
+  struct Chain {
+    wgpu::Texture texture;
+    wgpu::TextureView view;
+    std::vector<std::pair<const Surface*, uint64_t>> made_of; // each level's buffer and its version, or memory (null)
+    uint32_t bytes = 0;
+    uint64_t used = 0;
+  };
+  std::map<std::tuple<uint32_t, uint32_t, uint32_t, uint32_t>, Chain> chains_;
   void forget_textures(uint32_t address, uint32_t size);
   // a display transfer done on the GPU, when its input is a surface it holds
   bool gpu_tiled_transfer(uint32_t input, uint32_t output, uint32_t input_dimensions, uint32_t output_dimensions,
@@ -254,12 +271,11 @@ private:
   uint32_t linear_fog(const pica::State& state);
   wgpu::Sampler sampler(uint32_t config);
   wgpu::BindGroup texture_group(const wgpu::TextureView views[3], const wgpu::Sampler samplers[3], bool layered = false);
-  wgpu::RenderPipeline pipeline_for(const draw::Config& config, const pica::ShaderUnit& vs, draw::DrawUniforms& uniforms, wgpu::ComputePipeline& worker);
-  // the vertex program by itself (Config::worked), null while it compiles
-  static draw::Config worker_config(const draw::Config& config);
-  static Recipe worker_recipe(const draw::Config& worker, const std::string& program);
-  wgpu::ComputePipeline worker_for(const draw::Config& config, const pica::ShaderUnit& vs);
-  void work_vertices(const wgpu::CommandEncoder& encoder, const std::vector<PendingDraw>& draws, const DrawBuffers& with, std::vector<uint32_t>& places);
+  wgpu::RenderPipeline pipeline_for(const draw::Config& config, const pica::ShaderUnit& vs, draw::DrawUniforms& uniforms, const vertex_batch::Program*& program);
+  // what makes the vertices of the draws whose pipelines take them from a buffer (Config::worked)
+  std::unordered_map<uint64_t, std::shared_ptr<const vertex_batch::Program>> programs_;
+  const vertex_batch::Program* program_for(uint64_t program, const pica::ShaderUnit& vs);
+  void work_vertices(const std::vector<PendingDraw>& draws, const DrawBuffers& with, std::vector<uint32_t>& places);
   void keep_recipe(const Recipe& recipe);
   enum class Pace { Unknown, Fast, Slow } pace_ = Pace::Unknown; // whole pipelines on this device (learn_pace)
   std::unordered_set<uint64_t> wholes_made_; // on the disk, as far as is known
@@ -276,16 +292,16 @@ private:
   uint64_t weighed_made_ = 0;
   void weigh();
   // PN_LOG_SLOW: who waited for the GPU's pixels, and for how long
-  const char* why_ = "other";
-  std::map<std::pair<std::string, uint32_t>, std::pair<uint32_t, double>> waits_;
+  struct Asked { const char* what; uint32_t with[5]; } doing_{"start", {}}; // what the game asked for last
+  std::map<std::string, std::pair<uint32_t, double>> waits_;
+  void waited_for(uint32_t address, double seconds);
   // PN_LOG_SLOW: what the GPU takes for each pass of a submit now and then
   struct Clock;
   const wgpu::PassTimestampWrites* clock_pass(uint32_t width, uint32_t height);
   void start_clock(size_t draws);
   std::shared_ptr<Clock> clock_;
   std::chrono::steady_clock::time_point clocked_at_{};
-  wgpu::BindGroupLayout worker_layout_;
-  wgpu::PipelineLayout worker_pipeline_layout_;
+  std::vector<float> made_vertices_;
   wgpu::Buffer worked_; // the vertices they made for the submit under way
   wgpu::RenderPipeline pipeline(const draw::Config& config, const pica::ShaderUnit& vs, uint64_t milliseconds);
   uint32_t arena_copy(uint32_t address, uint32_t size);
@@ -409,7 +425,6 @@ private:
   std::unordered_map<uint32_t, wgpu::Sampler> samplers_;
   struct Made {
     wgpu::RenderPipeline pipeline; // null: it failed, or is refused
-    wgpu::ComputePipeline worker;  // or this, for a vertex program by itself
     uint64_t used = 0;             // tick_ of its last draw
     bool drawn = false;            // in this run
   };
@@ -470,7 +485,7 @@ private:
     wgpu::RenderPipeline pipeline;
     // the general one that stands in for it while it compiles, as long as pipelines_made_ is that; where its draws count
     wgpu::RenderPipeline stand_in;
-    wgpu::ComputePipeline worker;
+    const vertex_batch::Program* program = nullptr;
     bool stand_in_general = false; // rather than the draw's own fragment stage
     uint64_t made = 0;
     uint32_t* asked = nullptr;

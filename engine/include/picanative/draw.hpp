@@ -73,8 +73,8 @@ struct Config {
   bool general = false;
   bool apart = false; // of a general one: outputs that go together lie in different registers
   // The vertex program takes a phone's compiler ten times as long as the rest, for every pipeline it is in. So that a
-  // new draw is there soon, it can run by itself before the pass (worked_wgsl: one for all that a program draws), and
-  // the pipeline then reads what it made: the same picture, for a little more work each time than in one piece
+  // new draw is there soon, the processor can run it before the pass (vertex_batch.hpp), and the pipeline then reads
+  // what it made: the same picture
   bool worked = false;
 
   uint32_t features() const {
@@ -100,9 +100,7 @@ Config configure(const pica::State& state, const vertex::Layout& layout);
 // program: shadergen::vertex_function of the draw's unit, with the uniforms named "vsu"
 std::string vertex_wgsl(const Config& config, const std::string& program);
 std::string fragment_wgsl(const Config& config);
-// The vertex program by itself, entry point `cs`: what the vertex stage would give for each of the draw's vertices (as
-// many as DrawUniforms::loaders[11].z says), six vectors each, for the pipelines with `worked`
-std::string worked_wgsl(const Config& general, const std::string& program);
+// what the processor makes of each of a draw's vertices for the pipelines with `worked`, in vectors (vertex_batch.hpp)
 constexpr uint32_t kWorkedVectors = 6;
 
 // Uniform block of a draw, as the WGSL `Draw` struct lays it out: everything

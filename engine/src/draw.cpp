@@ -1064,19 +1064,6 @@ bool apart(const Config& c) {
 
 } // namespace
 
-std::string worked_wgsl(const Config& c, const std::string& program) {
-  std::string text = vertex_wgsl(c, program);
-  const std::string stage = "@vertex fn vs(@builtin(vertex_index) vi: u32) -> VOut {";
-  text.replace(text.find(stage), stage.size(), "fn vs(vi: u32) -> VOut {");
-  return text + "@group(0) @binding(3) var<storage, read_write> worked: array<vec4f>;\n"
-                "@compute @workgroup_size(64) fn cs(@builtin(global_invocation_id) id: vec3u) {\n"
-                "  if (id.x >= dr.loaders[11].z) { return; }\n"
-                "  let o = vs(id.x);\n  let at = id.x * 6u;\n"
-                "  worked[at] = o.position;\n  worked[at + 1u] = o.color;\n  worked[at + 2u] = o.uv01;\n"
-                "  worked[at + 3u] = o.quaternion;\n  worked[at + 4u] = vec4f(o.view, o.uv0w);\n"
-                "  worked[at + 5u] = vec4f(o.uv2, " + (c.clip_plane ? "o.clip" : "0.0") + ", 0.0);\n}\n";
-}
-
 std::string vertex_wgsl(const Config& c, const std::string& program) {
   std::ostringstream w;
   if (c.worked) {
