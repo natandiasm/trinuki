@@ -3,7 +3,8 @@
 // picanative's author describes the idea in ctrnative's docs/PLAN-ZERO-EMULATION.md; its code was not published.
 //
 // A frame is what the GPU was sent between two transfers to the top screen, less what that screen does not show. It is
-// drawn again into surfaces of its own, never the game's. One that starts from what a surface held before, rather than
+// drawn again into surfaces of its own, never the game's. A game that puts its picture together from parts (drawn twice as
+// wide in two halves, passed through effects) has what moved them kept as well, and its frame ends with the last part. One that starts from what a surface held before, rather than
 // from a clear, cannot be, nor one whose draws are mostly not found in the frame before (another scene): the game's own
 // picture is shown then. What the game moves by writing vertices rather than uniforms (2D, particles) moves at its pace.
 #include "renderer_parts.hpp"
@@ -36,10 +37,72 @@ void Renderer::keep_draws(const DrawBuffers& buffers) {
 
 void Renderer::keep_loaded(Surface& s) { between_->loaded.insert(&s); }
 
-void Renderer::keep_frame(uint32_t address, uint32_t bytes, Surface& from, const Shown& shown) {
+void Renderer::keep_move(void* what) {
+  Between& b = *between_;
+  if (b.now.empty()) b.now.emplace_back(std::vector<PendingDraw>(), DrawBuffers{}, std::vector<uint8_t>(), std::vector<uint8_t>());
+  auto& moves = b.now.back().moves;
+  if (moves.size() >= 256) moves.clear(), b.cut = true; // nothing shown on the top screen for long
+  moves.push_back(std::move(*static_cast<Between::Move*>(what)));
+}
+
+void Renderer::keep_stored(Surface& s, const Shown& shown, const wgpu::Buffer& to) {
+  Between::Move m{Between::Move::Stored};
+  m.surface = &s, m.shown = shown, m.to = to;
+  keep_move(&m);
+}
+
+void Renderer::keep_bytes(int what, const wgpu::Buffer& from, const wgpu::Buffer& to, const uint32_t (&parameters)[12], uint32_t across, uint32_t down) {
+  Between::Move m{Between::Move::Bytes};
+  m.from = from, m.to = to, m.what = what, m.across = across, m.down = down;
+  std::copy(parameters, parameters + 12, m.parameters.begin());
+  keep_move(&m);
+}
+
+void Renderer::keep_copied(const wgpu::Buffer& from, uint64_t from_at, const wgpu::Buffer& to, uint64_t to_at, uint64_t size) {
+  Between::Move m{Between::Move::Copied};
+  m.from = from, m.to = to, m.from_at = from_at, m.to_at = to_at, m.size = size;
+  keep_move(&m);
+}
+
+void Renderer::keep_loaded_late(Surface& s, const wgpu::Buffer& from, uint32_t at) {
+  Between::Move m{Between::Move::Loaded};
+  m.surface = &s, m.from = from, m.from_at = at;
+  keep_move(&m);
+}
+
+void Renderer::shows(uint32_t address, uint32_t stride, uint32_t format) {
+  if (!between_) return;
+  auto& tops = between_->tops;
+  const uint32_t line = 240 * (format == 0 ? 4 : format == 1 ? 3 : 2);
+  const auto known = std::find_if(tops.begin(), tops.end(), [&](const Between::Top& t) { return t.address == address && t.stride == stride && t.line == line; });
+  if (known != tops.end()) return std::rotate(known, known + 1, tops.end()), void();
+  std::erase_if(tops, [&](const Between::Top& t) { return t.address == address; });
+  if (tops.size() >= 4) tops.erase(tops.begin());
+  tops.push_back({address, stride, line, {}, 0});
+}
+
+void Renderer::keep_written(uint32_t address, uint32_t span, uint32_t bytes) {
+  for (Between::Top& t : between_->tops) {
+    const uint32_t size = t.stride * 400, from = std::max(address, t.address), to = std::min(address + span, t.address + size);
+    if (from >= to) continue;
+    if (!t.parts.insert({address, span, bytes}).second) t.parts = {{address, span, bytes}}, t.written = 0; // the next picture already
+    t.written += uint64_t{bytes} * (to - from) / span;
+    if (t.written * 16 < uint64_t{t.line} * 400 * 15) continue; // more of it is to come
+    t.parts.clear(), t.written = 0;
+    const uint32_t at = t.address;
+    if (const wgpu::Buffer made = picture_late(at, size)) {
+      std::erase_if(pictures_, [&](const Picture& p) { return p.address == at; });
+      pictures_.push_back({at, size, made, nullptr, false}); // to be shown from there
+      keep_frame(at, size, nullptr, {}, made);
+    }
+    return;
+  }
+}
+
+void Renderer::keep_frame(uint32_t address, uint32_t bytes, Surface* from, const Shown& shown, const wgpu::Buffer& made) {
   Between& b = *between_;
   Between::Frame f;
-  f.address = address, f.bytes = bytes, f.shown = shown;
+  f.address = address, f.bytes = bytes, f.shown = shown, f.made = made;
   f.batches = std::move(b.now);
   f.whole = !b.cut;
   b.now.clear(), b.cut = false;
@@ -58,10 +121,25 @@ void Renderer::keep_frame(uint32_t address, uint32_t bytes, Surface& from, const
       if (d.color) written.insert(d.color);
       if (d.depth && (d.depth_used || d.clear)) written.insert(d.depth);
     }
+  for (const Between::Batch& batch : f.batches)
+    for (const Between::Move& m : batch.moves)
+      if (m.kind == Between::Move::Loaded) written.insert(m.surface);
   // from the picture back to the clears it starts from: what does not lead to it is left out
-  std::set<Surface*> needed{&from};
+  std::set<Surface*> needed;
+  std::set<void*> bytes_needed; // buffers: each is made once, so that one of an earlier frame is as it was
+  if (from) needed.insert(from);
+  else bytes_needed.insert(made.Get());
   size_t draws = 0;
   for (auto batch = f.batches.rbegin(); batch != f.batches.rend(); ++batch) {
+    std::vector<Between::Move> moved;
+    for (auto m = batch->moves.rbegin(); m != batch->moves.rend(); ++m) {
+      if (m->kind == Between::Move::Loaded ? !needed.erase(m->surface) : !bytes_needed.count(m->to.Get())) continue;
+      if (m->kind == Between::Move::Stored) needed.insert(m->surface);
+      else bytes_needed.insert(m->from.Get());
+      moved.push_back(std::move(*m));
+    }
+    std::reverse(moved.begin(), moved.end());
+    batch->moves = std::move(moved);
     std::vector<PendingDraw> kept;
     for (auto d = batch->draws.rbegin(); d != batch->draws.rend(); ++d) {
       if (d->clear) {
@@ -81,7 +159,7 @@ void Renderer::keep_frame(uint32_t address, uint32_t bytes, Surface& from, const
     std::reverse(kept.begin(), kept.end());
     batch->draws = std::move(kept);
   }
-  std::erase_if(f.batches, [](const Between::Batch& batch) { return batch.draws.empty(); });
+  std::erase_if(f.batches, [](const Between::Batch& batch) { return batch.draws.empty() && batch.moves.empty(); });
   for (Surface* s : needed)
     if (written.count(s)) f.whole = false; // not cleared first (one only read, drawn by an earlier frame, is as it was)
   for (Surface* s : written)
@@ -107,7 +185,7 @@ void Renderer::keep_frame(uint32_t address, uint32_t bytes, Surface& from, const
       slot->used = tick_;
       return slot.get();
     };
-    f.from = shadow(&from);
+    if (from) f.from = shadow(from);
     // each draw's counterpart: the same pipeline, vertex count and target, in the same order
     using Key = std::tuple<void*, uint32_t, Surface*>;
     std::map<Key, std::vector<int64_t>> places;
@@ -118,7 +196,9 @@ void Renderer::keep_frame(uint32_t address, uint32_t bytes, Surface& from, const
         for (const PendingDraw& d : before->batches[i].draws)
           if (!d.clear) places[{d.pipeline.Get(), d.vertex_count, d.color}].push_back(static_cast<int64_t>(i) << 32 | d.vs_offset);
     size_t found = 0;
-    for (Between::Batch& batch : f.batches)
+    for (Between::Batch& batch : f.batches) {
+      for (Between::Move& m : batch.moves)
+        if (m.surface) m.surface = shadow(m.surface);
       for (PendingDraw& d : batch.draws) {
         if (d.color) d.color = shadow(d.color);
         if (d.depth) d.depth = shadow(d.depth);
@@ -132,6 +212,7 @@ void Renderer::keep_frame(uint32_t address, uint32_t bytes, Surface& from, const
         }
         batch.before.push_back(place);
       }
+    }
     f.moves = before && before->from == f.from && std::memcmp(&before->shown, &shown, sizeof shown) == 0 && found * 2 >= draws;
   }
   b.frames.push_back(std::move(f));
@@ -211,7 +292,38 @@ bool Renderer::stand_in(uint32_t address, float part) {
   const Between::Frame &f = frames[at - 1], &before = frames[at - 2];
 
   const wgpu::CommandEncoder encoder = gpu_.device.CreateCommandEncoder();
+  std::unordered_map<void*, wgpu::Buffer> again; // this picture's own of each buffer the frame made
+  const auto read = [&](const wgpu::Buffer& b) {
+    const auto own = again.find(b.Get());
+    return own == again.end() ? b : own->second;
+  };
+  const auto write = [&](const wgpu::Buffer& b) {
+    wgpu::Buffer& own = again[b.Get()];
+    if (!own) {
+      wgpu::BufferDescriptor bd{};
+      bd.size = b.GetSize(), bd.usage = b.GetUsage();
+      own = gpu_.device.CreateBuffer(&bd);
+    }
+    return own;
+  };
+  const auto move = [&](const Between::Move& m) {
+    switch (m.kind) {
+      case Between::Move::Stored: again[m.to.Get()] = m.surface->depth ? depth_bytes(encoder, *m.surface) : transferred(encoder, m.surface->texture, m.shown); break;
+      case Between::Move::Bytes: {
+        uint32_t parameters[12];
+        std::copy(m.parameters.begin(), m.parameters.end(), parameters);
+        move_bytes(encoder, m.what, read(m.from), write(m.to), parameters, m.across, m.down);
+        break;
+      }
+      case Between::Move::Copied: encoder.CopyBufferToBuffer(read(m.from), m.from_at, write(m.to), m.to_at, m.size); break;
+      case Between::Move::Loaded: color_from(encoder, *m.surface, read(m.from), static_cast<uint32_t>(m.from_at)); break;
+    }
+  };
   for (const Between::Batch& batch : f.batches) {
+    if (batch.draws.empty()) {
+      for (const Between::Move& m : batch.moves) move(m);
+      continue;
+    }
     std::vector<PendingDraw> draws = batch.draws;
     std::vector<uint8_t> uniforms = batch.uniforms;
     std::map<std::pair<uint32_t, int64_t>, uint32_t> mixed; // draws that share both blocks share theirs
@@ -234,11 +346,12 @@ bool Renderer::stand_in(uint32_t address, float part) {
     buffers.uniforms = make_buffer(gpu_, uniforms.data(), uniforms.size(), wgpu::BufferUsage::Uniform);
     buffers.arena_data = batch.arena.data(), buffers.uniform_data = uniforms.data();
     encode_draws(encoder, draws, buffers);
+    for (const Between::Move& m : batch.moves) move(m);
   }
-  const wgpu::Buffer out = transferred(encoder, f.from->texture, f.shown);
+  const wgpu::Buffer out = f.from ? transferred(encoder, f.from->texture, f.shown) : read(f.made);
   const wgpu::CommandBuffer commands = encoder.Finish();
   gpu_.queue.Submit(1, &commands);
-  stand_in_ = {f.address, f.bytes, out, scale_ > 1 ? transferred_scaled(f.from->texture, f.shown) : nullptr, (f.shown.how >> 8 & 1) != 0};
+  stand_in_ = {f.address, f.bytes, out, scale_ > 1 && f.from ? transferred_scaled(f.from->texture, f.shown) : nullptr, (f.shown.how >> 8 & 1) != 0};
   ++stats_.between;
   return true;
 }

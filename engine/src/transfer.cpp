@@ -38,7 +38,10 @@ void memory_fill(Memory& memory, uint32_t start, uint32_t end, uint32_t value, u
     filled.resize(size);
     bytes = filled.data();
   }
-  for (uint32_t i = 0; i < size; ++i) bytes[i] = pattern[i % period];
+  // the first ones, then as many again as there are: a game clears whole buffers several times a picture
+  uint32_t done = std::min(size, period);
+  std::memcpy(bytes, pattern, done);
+  for (; done < size; done += std::min(done, size - done)) std::memcpy(bytes + done, bytes, std::min(done, size - done));
   if (!filled.empty()) write(memory, start, bytes, size);
 }
 

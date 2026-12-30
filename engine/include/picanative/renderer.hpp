@@ -87,6 +87,7 @@ public:
   void keep_frames(bool on);
   bool stand_in(uint32_t address, float part);
   void stand_down() { stand_in_ = {}; }
+  void shows(uint32_t address, uint32_t stride, uint32_t format); // the top screen's picture, told at each one shown
   uint64_t frame_at(uint32_t address) const; // the number of the last frame kept that went there, 0: none
 
   // draws at this many times the console's resolution (1, the default:
@@ -418,6 +419,7 @@ private:
   bool store_late(Surface& s);
   bool load_late(Surface& s);
   void depth_from(Surface& s, const wgpu::Buffer& from, uint32_t at);
+  void color_from(const wgpu::CommandEncoder& encoder, Surface& s, const wgpu::Buffer& from, uint32_t at);
   wgpu::Buffer depth_bytes(const wgpu::CommandEncoder& encoder, Surface& s);
   wgpu::ComputePipeline depth_pipeline_;
   wgpu::Buffer gathered(uint32_t address, uint32_t size, uint32_t& at, bool own);
@@ -442,7 +444,15 @@ private:
   Picture stand_in_{};
   void keep_draws(const DrawBuffers& buffers); // the pending ones, as they are sent
   void keep_loaded(Surface& s);                // filled from memory
-  void keep_frame(uint32_t address, uint32_t bytes, Surface& from, const Shown& shown); // the top screen's transfer
+  void keep_move(void* move); // a Between::Move
+  void keep_stored(Surface& s, const Shown& shown, const wgpu::Buffer& to);
+  void keep_bytes(int what, const wgpu::Buffer& from, const wgpu::Buffer& to, const uint32_t (&parameters)[12], uint32_t across, uint32_t down);
+  void keep_copied(const wgpu::Buffer& from, uint64_t from_at, const wgpu::Buffer& to, uint64_t to_at, uint64_t size);
+  void keep_loaded_late(Surface& s, const wgpu::Buffer& from, uint32_t at);
+  // bytes written where the top screen shows them, by something else than its transfer; the last of them make a frame
+  void keep_written(uint32_t address, uint32_t span, uint32_t bytes);
+  // the top screen's transfer from a surface, or its picture put together in a buffer
+  void keep_frame(uint32_t address, uint32_t bytes, Surface* from, const Shown& shown, const wgpu::Buffer& made = nullptr);
   void restart_luts();
   using Reads = std::array<uint8_t, 96>;
   std::unordered_map<uint64_t, Reads> reads_; // by program

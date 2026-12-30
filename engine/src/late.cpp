@@ -150,7 +150,7 @@ constexpr const char* kDepthWgsl = R"(
 
 wgpu::Buffer room(gpu::Context& gpu, uint64_t bytes) {
   wgpu::BufferDescriptor bd{};
-  bd.size = bytes, bd.usage = wgpu::BufferUsage::Storage | wgpu::BufferUsage::CopySrc;
+  bd.size = bytes, bd.usage = wgpu::BufferUsage::Storage | wgpu::BufferUsage::CopySrc | wgpu::BufferUsage::CopyDst;
   return gpu.device.CreateBuffer(&bd);
 }
 
@@ -217,12 +217,11 @@ bool Renderer::store_late(Surface& s) {
   submit({}); // the draws into it first
   const wgpu::CommandEncoder encoder = gpu_.device.CreateCommandEncoder();
   wgpu::Buffer out;
-  if (s.depth) {
-    out = depth_bytes(encoder, s);
-  } else {
-    const auto format = static_cast<uint32_t>(s.format);
-    out = transferred(encoder, s.texture, Shown{s.width, s.height, format | format << 9 | 1u << 14 | scale_ << 26, bytes / 4});
-  }
+  const auto format = static_cast<uint32_t>(s.format);
+  const Shown shown{s.width, s.height, format | format << 9 | 1u << 14 | scale_ << 26, bytes / 4};
+  if (s.depth) out = depth_bytes(encoder, s);
+  else out = transferred(encoder, s.texture, shown);
+  if (between_) keep_stored(s, shown, out);
   const wgpu::CommandBuffer commands = encoder.Finish();
   gpu_.queue.Submit(1, &commands);
   s.drawn = false;
@@ -257,12 +256,23 @@ wgpu::Buffer Renderer::gathered(uint32_t address, uint32_t size, uint32_t& at, b
     if (!all && !own) return d.picture;
   }
   at = 0;
-  const wgpu::Buffer out = make_buffer(gpu_, now, size, wgpu::BufferUsage::Storage | wgpu::BufferUsage::CopySrc);
   const wgpu::CommandEncoder encoder = gpu_.device.CreateCommandEncoder();
+  wgpu::Buffer out;
+  if (all && !between_) {
+    out = make_buffer(gpu_, now, size, wgpu::BufferUsage::Storage | wgpu::BufferUsage::CopySrc);
+  } else {
+    out = room(gpu_, size);
+    if (all) { // memory's part kept as it was, for the same to be done again
+      const wgpu::Buffer first = make_buffer(gpu_, now, size, wgpu::BufferUsage::CopySrc);
+      encoder.CopyBufferToBuffer(first, 0, out, 0, size);
+      keep_copied(first, 0, out, 0, size);
+    }
+  }
   for (const Delivery& d : deliveries_) {
     if (!overlap(address, size, d.address, d.size)) continue;
     const uint32_t from = std::max(address, d.address), to = std::min(address + size, d.address + d.size);
     encoder.CopyBufferToBuffer(d.picture, d.at + (from - d.address), out, from - address, (to - from + 3) & ~3u);
+    if (between_) keep_copied(d.picture, d.at + (from - d.address), out, from - address, (to - from + 3) & ~3u);
   }
   const wgpu::CommandBuffer commands = encoder.Finish();
   gpu_.queue.Submit(1, &commands);
@@ -361,6 +371,18 @@ void Renderer::depth_from(Surface& s, const wgpu::Buffer& from, uint32_t at) {
   gpu_.queue.Submit(1, &commands);
 }
 
+void Renderer::color_from(const wgpu::CommandEncoder& encoder, Surface& s, const wgpu::Buffer& from, uint32_t at) {
+  const uint32_t w = s.width * scale_, h = s.height * scale_, row = align_up(w * 4, 256);
+  const wgpu::Buffer texels = room(gpu_, uint64_t{row} * h);
+  move_bytes(encoder, 0, from, texels, {at, s.width, s.height, static_cast<uint32_t>(s.format), row / 4, scale_}, (w + 7) / 8, (h + 7) / 8);
+  wgpu::TexelCopyBufferInfo source{};
+  source.buffer = texels, source.layout.bytesPerRow = row, source.layout.rowsPerImage = h;
+  wgpu::TexelCopyTextureInfo to{};
+  to.texture = s.texture;
+  const wgpu::Extent3D extent{w, h, 1};
+  encoder.CopyBufferToTexture(&source, &to, &extent);
+}
+
 // a buffer from what its memory will hold
 bool Renderer::load_late(Surface& s) {
   if (!late_can() || s.width % 8 || s.height % 8 || !late_in(s.address, s.bytes())) return false;
@@ -375,20 +397,12 @@ bool Renderer::load_late(Surface& s) {
     ++stats_.loads_late;
     return true;
   }
-  const uint32_t w = s.width * scale_, h = s.height * scale_, row = align_up(w * 4, 256);
-  const wgpu::Buffer texels = room(gpu_, uint64_t{row} * h);
   const wgpu::CommandEncoder encoder = gpu_.device.CreateCommandEncoder();
-  move_bytes(encoder, 0, from, texels, {at, s.width, s.height, static_cast<uint32_t>(s.format), row / 4, scale_}, (w + 7) / 8, (h + 7) / 8);
-  wgpu::TexelCopyBufferInfo source{};
-  source.buffer = texels, source.layout.bytesPerRow = row, source.layout.rowsPerImage = h;
-  wgpu::TexelCopyTextureInfo to{};
-  to.texture = s.texture;
-  const wgpu::Extent3D extent{w, h, 1};
-  encoder.CopyBufferToTexture(&source, &to, &extent);
+  color_from(encoder, s, from, at);
   const wgpu::CommandBuffer commands = encoder.Finish();
   gpu_.queue.Submit(1, &commands);
   s.loaded = true;
-  if (between_) keep_loaded(s);
+  if (between_) keep_loaded_late(s, from, at);
   ++s.version;
   ++stats_.loads_late;
   return true;
@@ -411,13 +425,14 @@ bool Renderer::transfer_late(uint32_t input, uint32_t output, uint32_t input_dim
   const wgpu::Buffer out = room(gpu_, output_bytes);
   const uint32_t words = output_bytes / 4, groups = (words + 63) / 64;
   const wgpu::CommandEncoder encoder = gpu_.device.CreateCommandEncoder();
-  move_bytes(encoder, 1, from, out,
-             {at, in_width, static_cast<uint32_t>(transfer_format(flags >> 8)), in_tiles, width, height, static_cast<uint32_t>(transfer_format(flags >> 12)), out_tiles, sx, sy, flags & 1, words},
-             std::min(groups, 65535u), (groups + 65534) / 65535);
+  const uint32_t parameters[12] = {at, in_width, static_cast<uint32_t>(transfer_format(flags >> 8)), in_tiles, width, height, static_cast<uint32_t>(transfer_format(flags >> 12)), out_tiles, sx, sy, flags & 1, words};
+  move_bytes(encoder, 1, from, out, parameters, std::min(groups, 65535u), (groups + 65534) / 65535);
+  if (between_) keep_bytes(1, from, out, parameters, std::min(groups, 65535u), (groups + 65534) / 65535);
   const wgpu::CommandBuffer commands = encoder.Finish();
   gpu_.queue.Submit(1, &commands);
   deliver_later(output, output_bytes, out, {now, now + output_bytes});
   if (!out_tiles) pictures_.push_back({output, output_bytes, out, nullptr, false}); // to be shown from there
+  if (between_) keep_written(output, output_bytes, output_bytes);
   ++stats_.transfers_late;
   return true;
 }
@@ -441,10 +456,13 @@ bool Renderer::copy_late(uint32_t input, uint32_t output, uint32_t size, uint32_
   forget_textures(output, out_span);
   const uint32_t words = size / 4, groups = (words + 63) / 64;
   const wgpu::CommandEncoder encoder = gpu_.device.CreateCommandEncoder();
-  move_bytes(encoder, 2, from, out, {at, in_line, in_skip, words, out_line, out_skip}, std::min(groups, 65535u), (groups + 65534) / 65535);
+  const uint32_t parameters[12] = {at, in_line, in_skip, words, out_line, out_skip};
+  move_bytes(encoder, 2, from, out, parameters, std::min(groups, 65535u), (groups + 65534) / 65535);
+  if (between_) keep_bytes(2, from, out, parameters, std::min(groups, 65535u), (groups + 65534) / 65535);
   const wgpu::CommandBuffer commands = encoder.Finish();
   gpu_.queue.Submit(1, &commands);
   deliver_later(output, out_span, out, {now, now + out_span});
+  if (between_) keep_written(output, out_span, size);
   ++stats_.copies_late;
   return true;
 }

@@ -104,6 +104,17 @@ struct Renderer::PendingDraw {
 
 // between.cpp's
 struct Renderer::Between {
+  // what the GPU made moved on by it, outside of any draw (late.cpp)
+  struct Move {
+    enum Kind { Stored, Bytes, Copied, Loaded } kind; // a surface to bytes, bytes through a shader, as they are, to a surface
+    Surface* surface = nullptr;
+    wgpu::Buffer from, to;
+    Shown shown{}; // Stored, a color one
+    int what = 0;  // Bytes: move_bytes'
+    std::array<uint32_t, 12> parameters{};
+    uint32_t across = 0, down = 0;
+    uint64_t from_at = 0, to_at = 0, size = 0;
+  };
   struct Batch { // a submit's draws and what they read
     std::vector<PendingDraw> draws;
     DrawBuffers buffers;
@@ -112,13 +123,15 @@ struct Renderer::Between {
         : draws(std::move(d)), buffers(b), uniforms(std::move(u)), arena(std::move(a)) {}
     Batch(Batch&&) noexcept = default; // (or a growing vector copies them)
     Batch& operator=(Batch&&) = default;
+    std::vector<Move> moves;     // after the draws
     std::vector<int64_t> before; // each draw's vertex uniforms in the frame before (batch << 32 | offset), or -1
   };
   struct Frame {
     uint64_t number = 0;
     uint32_t address = 0, bytes = 0;
     Shown shown{};
-    Surface* from = nullptr; // among the shadows
+    Surface* from = nullptr; // among the shadows; null: the picture was put together, in `made`
+    wgpu::Buffer made;
     std::vector<Batch> batches;
     bool whole = false, moves = false; // can be drawn again; its draws are found in the frame before
   };
@@ -126,6 +139,13 @@ struct Renderer::Between {
   std::set<Surface*> loaded;
   bool cut = false;
   std::deque<Frame> frames; // the newest last
+  // where the top screen's pictures were seen, and what has been written of the one on its way there
+  struct Top {
+    uint32_t address, stride, line;
+    std::set<std::array<uint32_t, 3>> parts;
+    uint64_t written;
+  };
+  std::vector<Top> tops; // the last one seen last
   std::map<Surface*, std::unique_ptr<Surface>> shadows;
 };
 

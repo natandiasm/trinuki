@@ -235,14 +235,17 @@ void Renderer::forget_old_surfaces() {
   const auto drawn_by = [&](const std::vector<PendingDraw>& draws) {
     for (const PendingDraw& d : draws) busy.insert(d.color), busy.insert(d.depth);
   };
+  const auto moved_by = [&](const std::vector<Between::Move>& moves) {
+    for (const Between::Move& m : moves) busy.insert(m.surface);
+  };
   if (between_) {
     // the shadows are drawn whole each time: only the kept frames still need theirs
     for (const Between::Frame& f : between_->frames) {
       busy.insert(f.from);
-      for (const Between::Batch& batch : f.batches) drawn_by(batch.draws);
+      for (const Between::Batch& batch : f.batches) drawn_by(batch.draws), moved_by(batch.moves);
     }
     std::erase_if(between_->shadows, [&](const auto& s) { return s.second->used + patience() < tick_ && !busy.count(s.second.get()); });
-    for (const Between::Batch& batch : between_->now) drawn_by(batch.draws);
+    for (const Between::Batch& batch : between_->now) drawn_by(batch.draws), moved_by(batch.moves);
   }
   if (old.empty()) return;
   drawn_by(pending_);

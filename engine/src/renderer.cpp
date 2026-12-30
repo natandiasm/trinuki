@@ -3495,7 +3495,8 @@ bool Renderer::gpu_transfer(uint32_t input, uint32_t output, uint32_t input_dime
   wgpu::TextureView scaled;
   if (scale_ > 1) scaled = transferred_scaled(s.texture, shown);
   pictures_.push_back({output, bytes, out, scaled, flip});
-  if (between_ && copy_width == 240 && copy_height == 400) keep_frame(output, bytes, s, shown); // the top screen's
+  if (between_ && copy_width == 240 && copy_height == 400) keep_frame(output, bytes, &s, shown); // the top screen's
+  else if (between_) keep_stored(s, shown, out);
   std::vector<uint8_t> before;
   if (const uint8_t* now = memory_.map(output, bytes)) before.assign(now, now + bytes);
   Delivery delivery{output, bytes, out, 0, back, {}, std::move(before)};

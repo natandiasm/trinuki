@@ -307,15 +307,15 @@ struct pn_window {
   // where showing the pictures spends its time, in seconds
   struct Spent {
     int pictures = 0, behind = 0;
-    double since = 0, gpu = 0, longest = 0, window = 0, drawing = 0, handing = 0;
+    double since = 0, gpu = 0, longest = 0, window = 0, drawing = 0, handing = 0; double locked = 0; // of gpu: for the engine, held by the game's thread
     void tell(double now) {
       if (now - since < 10) return;
       static const bool log = std::getenv("PN_LOG_SLOW") != nullptr;
       const double waited = Hold::waited.exchange(0) / 1e6, held = Hold::longest.exchange(0) / 1e6;
       if (log && since > 0 && pictures > 0)
-        std::fprintf(stderr, "[picanative] %.0f s, %d pictures shown: the GPU late for %d (%.0f ms, longest %.0f), window %.0f ms, drawing %.0f ms, "
+        std::fprintf(stderr, "[picanative] %.0f s, %d pictures shown: the GPU late for %d (%.0f ms, longest %.0f; %.0f of them for the engine), window %.0f ms, drawing %.0f ms, "
                      "handing over %.0f ms; the others waited %.0f ms for the engine (longest %.0f); processor at %s\n", now - since, pictures, behind,
-                     gpu * 1e3, longest * 1e3, window * 1e3, drawing * 1e3, handing * 1e3, waited, held, processor_speed().c_str());
+                     gpu * 1e3, longest * 1e3, locked * 1e3, window * 1e3, drawing * 1e3, handing * 1e3, waited, held, processor_speed().c_str());
       *this = {}, since = now;
     }
   } spent;
@@ -743,13 +743,16 @@ bool wait_for_gpu(pn_window* w) {
   constexpr double kLongest = 0.25; // seconds: past it something is wrong, and the window is asked all the same
   Hold::showing = true;
   const double from = seconds_now();
+  double locked = 0;
   for (bool behind = false;; behind = true) {
     {
+      const double asked = seconds_now();
       Hold hold(w->engine->lock);
       const double now = seconds_now();
+      locked += now - asked;
       w->spent.tell(now);
       if (!w->sent.id || now - from > kLongest || w->engine->gpu.instance.WaitAny(w->sent, 0) == wgpu::WaitStatus::Success) {
-        if (behind) ++w->spent.behind, w->spent.gpu += now - from, w->spent.longest = std::max(w->spent.longest, now - from);
+        if (behind) ++w->spent.behind, w->spent.gpu += now - from, w->spent.locked += locked, w->spent.longest = std::max(w->spent.longest, now - from);
         w->waited = behind ? now - from : 0;
         return behind;
       }
@@ -889,6 +892,7 @@ static void compose(pn_window* w, const pn_screen screens[2], const wgpu::Textur
     const uint32_t format = s.format & 7, bpp = format == 0 ? 4 : format == 1 ? 3 : 2;
     const uint32_t stride = s.stride ? s.stride : 240 * bpp, bytes = stride * lcd_width;
     if (s.address == 0) return; // the LCD is off: the margins' grey
+    if (i == 0 && !right) renderer.shows(s.address, stride, format);
     // drawn above the console's resolution: that picture, straight
     bool flipped = false;
     if (const wgpu::TextureView picture = renderer.picture_view(s.address, flipped)) {
