@@ -6,10 +6,14 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <cstddef>
+#include <cstdlib>
 #include <condition_variable>
 #include <cstring>
+#include <map>
 #include <mutex>
 #include <thread>
+#include <utility>
 
 #if defined(__linux__)
 #include <sched.h>
@@ -52,9 +56,25 @@ struct Instruction {
 
 } // namespace
 
+namespace {
+struct Uniforms {
+  float vectors[96][4];
+  uint8_t integers[4][4];
+  uint32_t booleans;
+};
+} // namespace
+} // namespace picanative::vertex_batch
+
+#include "vertex_native.hpp"
+
+namespace picanative::vertex_batch {
+
 struct Program {
   std::vector<Instruction> code; // up to the last one it can come to
   uint32_t entry = 0;
+#if defined(__aarch64__) && defined(__linux__)
+  mutable Natives natives; // made as draws ask, by run()
+#endif
 };
 
 namespace {
@@ -64,12 +84,6 @@ inline uint32_t bits(I where) {
   for (uint32_t l = 0; l < kLanes; ++l) out |= (where[l] ? 1u : 0u) << l;
   return out;
 }
-
-struct Uniforms {
-  float vectors[96][4];
-  uint8_t integers[4][4];
-  uint32_t booleans;
-};
 
 struct Block {
   uint32_t end, back, repeats, start;
@@ -343,11 +357,19 @@ void fetch(const Work& w, const draw::DrawUniforms& du, uint32_t first, uint32_t
   }
 }
 
-void shade(const Work& w, uint32_t first, uint32_t end) {
+struct Native;
+void shade(const Work& w, uint32_t first, uint32_t end, const Native* native) {
   draw::DrawUniforms du;
   std::memcpy(&du, w.draw, sizeof du);
   Uniforms u;
   std::memcpy(&u, w.uniforms, sizeof u);
+#if defined(__aarch64__) && defined(__linux__)
+  if (native && native->one.run) {
+    first = shade_native(w, *native, du, u, first, end, [&](uint32_t from, uint32_t to) { shade(w, from, to, nullptr); });
+    if (first >= end) return;
+  }
+#endif
+  (void)native;
   Batch s;
   Wide none{};
   none.c[3] = all(1);
@@ -377,9 +399,22 @@ void shade(const Work& w, uint32_t first, uint32_t end) {
   }
 }
 
+const Native* native_of(const Work& w) {
+#if defined(__aarch64__) && defined(__linux__)
+  draw::DrawUniforms du;
+  std::memcpy(&du, w.draw, sizeof du);
+  Uniforms u;
+  std::memcpy(&u, w.uniforms, sizeof u);
+  return w.program->natives.of(w.program->code, w.program->entry, du, u);
+#else
+  (void)w;
+  return nullptr;
+#endif
+}
+
 // a few threads that wait for work, beside the one that asks
 struct Pool {
-  struct Part { const Work* work; uint32_t first, end; };
+  struct Part { const Work* work; const Native* native; uint32_t first, end; };
   std::vector<Part> parts;
   std::atomic<size_t> next{0};
   size_t inside = 0; // threads at work
@@ -399,7 +434,7 @@ struct Pool {
     for (std::thread& t : threads) t.join();
   }
   void take() {
-    for (size_t i; (i = next.fetch_add(1)) < parts.size();) shade(*parts[i].work, parts[i].first, parts[i].end);
+    for (size_t i; (i = next.fetch_add(1)) < parts.size();) shade(*parts[i].work, parts[i].first, parts[i].end, parts[i].native);
   }
   void serve() {
 #if defined(__linux__)
@@ -423,8 +458,10 @@ struct Pool {
     constexpr uint32_t kPart = 256, kAlone = 1024; // vertices
     parts.clear(), next = 0;
     uint32_t all = 0;
-    for (const Work& w : work)
-      for (uint32_t at = 0; at < w.vertices; at += kPart) parts.push_back({&w, at, std::min(at + kPart, w.vertices)}), all += parts.back().end - at;
+    for (const Work& w : work) {
+      const Native* native = native_of(w);
+      for (uint32_t at = 0; at < w.vertices; at += kPart) parts.push_back({&w, native, at, std::min(at + kPart, w.vertices)}), all += parts.back().end - at;
+    }
     if (all <= kAlone || threads.empty()) return take();
     {
       const std::lock_guard held(lock);
@@ -499,6 +536,9 @@ std::shared_ptr<const Program> decode(const pica::ShaderUnit& given) {
     i.exact = risky(i.a) || risky(i.b);
     i.to = i.to < 16 ? i.to + 32 : i.to; // the outputs last
   }
+#if defined(__aarch64__) && defined(__linux__)
+  out->natives.look(out->code);
+#endif
   return out;
 }
 
