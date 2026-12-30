@@ -419,13 +419,13 @@ abstract class Import {
       if (!aboutClear) {
         place(0x200, 0xA00, 1, first);
         about = chunk(0x200, 0x400).array();
-        if (!same(about, 0x160)) throw wrong();
+        if (!same(about, 0x160)) throw wrong("its description");
       }
       if (!tableClear) {
         place(exefs, exefs + 0x200, 2, first);
         ByteBuffer t = chunk(exefs, 0x200);
         System.arraycopy(t.array(), 0, table.array(), 0, 0x200);
-        if (!plausible(table)) throw wrong();
+        if (!plausible(table)) throw wrong("its list of files");
       }
       List<long[]> parts = new ArrayList<>();
       for (int i = 0; i < 10; ++i)
@@ -449,13 +449,15 @@ abstract class Import {
       int c = file(table, ".code");
       boolean code = codeClear || Arrays.equals(new View().sha256(exefs + 0x200 + Source.u32(table, c * 16 + 8), Source.u32(table, c * 16 + 12)), hash(table, c));
       boolean files = filesClear || Source.magic(chunk(romfs, 4), 0, "IVFC");
-      if (!code && (!files || filesClear)) throw wrong();
+      if (!code && (!files || filesClear)) throw wrong("its code");
       if (!code || !files) throw new Refused(Refused.DAMAGED); // the same key opened the other
       return true;
     }
 
-    private static Refused.Keys wrong() {
-      return new Refused.Keys("The keys you added do not open this game: they are not the right ones, or the file is damaged. Choose the aes_keys.txt of your own console.");
+    // what was read wrong, and how the file is encrypted: for a report, nothing of the keys
+    private Refused.Keys wrong(String what) {
+      return new Refused.Keys("The keys you added do not open this game: they are not the right ones, or the file is damaged. Choose the aes_keys.txt of your own console."
+          + String.format(Locale.ROOT, " (%s read wrong; encryption %d, flags %02X, version %d)", what, h.get(0x18B) & 0xFF, h.get(0x18F) & 0xFF, h.getShort(0x112)));
     }
 
     // a game sold online before its release: its key Y mixed with a seed
