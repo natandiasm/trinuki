@@ -3086,6 +3086,43 @@ uint32_t copy_span(uint32_t size, uint32_t gap) {
 
 } // namespace
 
+// The draws waiting that only went into surfaces cleared whole after them, with nothing reading those in between: nobody
+// can see them. A game draws the right eye's picture with the 3D off too (Super Mario 3D Land), as many draws as the
+// left's; its copy to the screen is left out (the host does), and then the next picture starts with a clear over it
+void Renderer::drop_unseen() {
+  static const bool never = std::getenv("PN_KEEP_UNSEEN") != nullptr;
+  if (never) return;
+  std::vector<Surface*> over; // cleared later on, not read before that
+  const auto is_over = [&](const Surface* s) { return std::find(over.begin(), over.end(), s) != over.end(); };
+  bool any = false;
+  std::vector<char> unseen(pending_.size(), 0);
+  for (size_t i = pending_.size(); i-- > 0;) {
+    const PendingDraw& d = pending_[i];
+    Surface* const depth = d.clear || d.depth_upload || d.depth_used ? d.depth : nullptr;
+    if ((d.color || depth) && (!d.color || is_over(d.color)) && (!depth || is_over(depth))) {
+      unseen[i] = 1, any = true;
+      stats_.unseen += !d.clear && !d.depth_upload;
+      continue;
+    }
+    if (d.clear) {
+      over.push_back(d.color ? d.color : d.depth);
+      continue;
+    }
+    std::erase_if(over, [&](const Surface* s) {
+      return s == d.color || s == depth || (s->view && std::any_of(std::begin(d.views), std::end(d.views), [&](const wgpu::TextureView& v) { return v.Get() == s->view.Get(); }));
+    });
+    if (over.empty()) break;
+  }
+  if (!any) return;
+  size_t to = 0;
+  for (size_t i = 0; i < pending_.size(); ++i)
+    if (!unseen[i]) {
+      if (to != i) pending_[to] = std::move(pending_[i]);
+      ++to;
+    }
+  pending_.erase(pending_.begin() + static_cast<std::ptrdiff_t>(to), pending_.end());
+}
+
 void Renderer::memory_fill(uint32_t start, uint32_t end, uint32_t value, uint32_t width) {
   if (end <= start) return;
   doing_ = {"fill", {start, end, value, width}};
@@ -3108,6 +3145,7 @@ void Renderer::memory_fill(uint32_t start, uint32_t end, uint32_t value, uint32_
         for (int k = 0; k < 4; ++k) clear.clear_color[k] = c[k] / 255.0;
       }
       pending_.push_back(clear);
+      drop_unseen();
       if (!s->drawn) remember(*s);
       s->loaded = s->drawn = true;
       s->used = tick_;

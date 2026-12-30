@@ -123,7 +123,7 @@ public:
     uint64_t tex_calls = 0, textures_updated = 0; // updated: in part, in place
     double vertices_time = 0;     // of those: the vertices made on the processor
     uint64_t vertices_worked = 0;
-    uint64_t stores_dropped = 0, gpu_texture_copies = 0, chains_made = 0, stores_late = 0, loads_late = 0, transfers_late = 0, copies_late = 0, pictures_late = 0; // waits for the GPU spared
+    uint64_t stores_dropped = 0, gpu_texture_copies = 0, chains_made = 0, unseen = 0, stores_late = 0, loads_late = 0, transfers_late = 0, copies_late = 0, pictures_late = 0; // waits for the GPU spared
     double submit_buffers = 0, submit_draws = 0; // of encoding: the buffers made, the draws encoded
     uint64_t submit_bytes = 0, arena_bytes = 0, lut_bytes = 0;
     uint64_t pipelines_warmed = 0;
@@ -454,6 +454,7 @@ private:
   void keep_written(uint32_t address, uint32_t span, uint32_t bytes);
   // the top screen's transfer from a surface, or its picture put together in a buffer
   void keep_frame(uint32_t address, uint32_t bytes, Surface* from, const Shown& shown, const wgpu::Buffer& made = nullptr);
+  void drop_unseen();
   void restart_luts();
   using Reads = std::array<uint8_t, 96>;
   std::unordered_map<uint64_t, Reads> reads_; // by program
