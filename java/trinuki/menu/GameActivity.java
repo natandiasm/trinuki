@@ -13,6 +13,7 @@ import android.os.Process;
 import android.os.SystemClock;
 import android.system.ErrnoException;
 import android.system.Os;
+import android.util.Log;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.KeyEvent;
@@ -318,7 +319,11 @@ public final class GameActivity extends fr.portnatif.sm3dl.MainActivity {
     Handler h = new Handler(reader.getLooper());
     h.post(new Runnable() {
       @Override public void run() {
-        look(written(log));
+        try {
+          look(written(log));
+        } catch (RuntimeException e) { // a line of the log that is not as expected: never the end of the game
+          Log.w("trinuki", "host.log", e);
+        }
         h.postDelayed(this, LOOK);
       }
     });

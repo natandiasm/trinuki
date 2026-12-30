@@ -1773,7 +1773,10 @@ void Renderer::pump_pipelines() {
 void Renderer::tell_left() {
   static const bool log = std::getenv("PN_LOG_SLOW") != nullptr;
   if (!log || ahead_) return;
-  const size_t left = std::max(compiling_.size() - compiling_.count(leaning_), warming_.size() - warming_.count(lightening_) - warming_.count(leaning_)) + later_.size();
+  const auto waited = [&](const auto& these) { // but for the one nobody waits for: made again from the disk, or leaner (the same one, at times)
+    return static_cast<size_t>(std::count_if(these.begin(), these.end(), [&](const auto& t) { return t.first != lightening_ && t.first != leaning_; }));
+  };
+  const size_t left = std::max(waited(compiling_), waited(warming_)) + later_.size();
   const auto now = std::chrono::steady_clock::now();
   if (left == left_told_ && (left == 0 || now - left_at_ < std::chrono::seconds(1))) return;
   if (left != 0 && now - left_at_ < std::chrono::milliseconds(250)) return;
