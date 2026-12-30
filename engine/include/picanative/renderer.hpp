@@ -337,6 +337,7 @@ private:
   std::unordered_set<std::string> halved_;   // whole ones asked for by draws whose halves are as well
   static bool can_be_halved(const std::string& id);
   void learn_pace(const std::string& id, double seconds);
+  uint32_t slow_wholes_ = 0, quick_wholes_ = 0; // in this run
   void read_pace();
   bool probing() const;
   enum class Weighed { Not, Halves, Again, Done } weighed_ = Weighed::Not; // which draws faster (weigh)

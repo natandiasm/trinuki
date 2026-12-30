@@ -1617,7 +1617,7 @@ void Renderer::set_async_pipelines(bool on, bool wait) {
   read_pace();
   std::error_code error;
   std::filesystem::create_directories(gpu::cache_dir(), error);
-  for (const char* earlier : {"pace-aside", "pace", "halves", "halves-straight"}) std::filesystem::remove(gpu::cache_dir() / earlier, error); // versions'
+  for (const char* earlier : {"pace-aside", "pace", "pace-straight", "halves", "halves-straight"}) std::filesystem::remove(gpu::cache_dir() / earlier, error); // versions'
   for (const auto& entry : std::filesystem::directory_iterator(gpu::cache_dir(), error))
     if (const std::string name = entry.path().filename().string(); name.starts_with("suspect-")) suspects_.insert(name.substr(8));
     else if (name.starts_with("making-")) refused_.insert(name);
@@ -1636,8 +1636,9 @@ void Renderer::set_async_pipelines(bool on, bool wait) {
 bool Renderer::can_be_halved(const std::string& id) { return !first_needed(id) && !soon_made(id); }
 
 // Some drivers take 20 s for a vertex program and a fragment stage as one pipeline, and a second for each by itself
-// (an Adreno 619). Found out from the first one compiled, whatever the device, and kept in the cache's folder: the
-// halves then are what the game draws with. The whole ones the disk has already are there in no time, and stay in use
+// (an Adreno 619). Found out from those compiled, whatever the device: the halves then are what the game draws with. The
+// whole ones the disk has already are there in no time, and stay in use. Slow is most of several, and for this run only:
+// a phone busy or hot for one compilation had a game drawn in halves ever after, all its vertices made by the processor
 void Renderer::learn_pace(const std::string& id, double seconds) {
   constexpr double kRead = 0.1, kSlow = 4; // from the disk; compiled, others beside it or not
   if (wholes_made_.insert(hash_of(id)).second) {
@@ -1645,9 +1646,13 @@ void Renderer::learn_pace(const std::string& id, double seconds) {
     const uint64_t of = hash_of(id);
     out.write(reinterpret_cast<const char*>(&of), 8);
   }
-  if (pace_ == Pace::Slow || seconds < kRead || (pace_ == Pace::Fast && seconds < kSlow)) return; // (one easy one says little)
-  pace_ = seconds >= kSlow ? Pace::Slow : Pace::Fast;
-  std::ofstream(gpu::cache_dir() / "pace-straight") << (pace_ == Pace::Slow ? "slow\n" : "fast\n");
+  if (pace_ == Pace::Slow || seconds < kRead) return; // (one easy one says little)
+  ++(seconds >= kSlow ? slow_wholes_ : quick_wholes_);
+  const Pace was = pace_;
+  if (slow_wholes_ >= 3 && slow_wholes_ > quick_wholes_) pace_ = Pace::Slow;
+  else if (quick_wholes_ >= slow_wholes_) pace_ = Pace::Fast;
+  if (pace_ == was) return;
+  if (pace_ == Pace::Fast) std::ofstream(gpu::cache_dir() / "pace-quick") << "fast\n";
   std::fprintf(stderr, "[picanative] a whole pipeline took %.1f s here: %s\n", seconds, pace_ == Pace::Slow ? "drawn with in two halves" : "made whole");
   if (pace_ != Pace::Slow) return;
   std::erase_if(queued_, [&](const Recipe& r) {
@@ -1659,7 +1664,7 @@ void Renderer::learn_pace(const std::string& id, double seconds) {
 
 void Renderer::read_pace() {
   std::string said;
-  std::ifstream(gpu::cache_dir() / "pace-straight") >> said;
+  std::ifstream(gpu::cache_dir() / "pace-quick") >> said;
   static const char* asked = std::getenv("PN_PACE"); // slow, fast: as if it had been found so
   if (asked && *asked) said = asked;
   pace_ = said == "slow" ? Pace::Slow : said == "fast" ? Pace::Fast : Pace::Unknown;
