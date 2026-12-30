@@ -4,6 +4,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <string>
 #include <vector>
 
 // A game's vertex programs on the processor, sixteen vertices at a time, for the draws whose pipelines take their vertices
@@ -16,6 +17,23 @@ namespace picanative::vertex_batch {
 
 struct Program;
 std::shared_ptr<const Program> decode(const pica::ShaderUnit& unit);
+
+// the draw's booleans and integers (count, first, step) that the program looks at, the others 0
+struct Decided {
+  uint32_t booleans = 0;
+  uint8_t integers[4][4] = {};
+};
+Decided decides(const Program& program, const pica::ShaderUnit& unit);
+
+// The program written out for the GPU, for those alone: WGSL statements that read the inputs v0 to v15 (those of `inputs`)
+// and the uniforms (vsu), with pmul1, pmax1, pmin1 and cu, and leave the outputs asked for in o0x to o15w.
+// outputs: a bit for each part of the 16. Not there: a program that cannot be followed
+struct Straight {
+  bool there = false;
+  std::string text;
+  uint32_t inputs = 0;
+};
+Straight straight(const Program& program, const Decided& decided, uint64_t outputs);
 
 // What one draw's vertices are made of, laid out as the GPU's stages read it: the arrays, draw::DrawUniforms with
 // fill_general's part, and the vertex uniforms (96 vectors, 4 integers' bytes, the booleans)

@@ -23,6 +23,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -303,6 +304,10 @@ private:
   void start_clock(size_t draws);
   std::shared_ptr<Clock> clock_;
   std::chrono::steady_clock::time_point clocked_at_{};
+  // the programs written out for the kinds of draws met, and which a draw is (draw::Config::straight)
+  std::map<std::tuple<uint64_t, uint32_t, std::array<uint32_t, 4>, uint64_t>, vertex_batch::Straight> written_;
+  void go_straight(draw::Config& config, const pica::ShaderUnit& vs);
+  const vertex_batch::Straight& written(const draw::Config& config, const pica::ShaderUnit& vs);
   void make_vertices(PendingDraw& d);
   void send_vertices(const float* vertices, uint32_t bytes);
   wgpu::Buffer worked_; // the vertices they made for the submit under way

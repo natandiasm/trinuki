@@ -1393,6 +1393,12 @@ bool soon_made(const std::string& id) {
   return end == 2;
 }
 
+bool all_of_it(const std::string& id) {
+  uint32_t end = 0;
+  if (id.size() >= 4) std::memcpy(&end, id.data() + id.size() - 4, 4);
+  return end == 0;
+}
+
 // with no other beside it: should this run die too, it is the one
 bool Renderer::alone(const Recipe& recipe) const {
   return !suspects_.empty() && suspects_.count(making_file(recipe).filename().string());
@@ -1457,7 +1463,7 @@ void Renderer::weigh() {
   const bool better = rate > weighed_rate_ * 1.1;
   if (log) std::fprintf(stderr, "[picanative] in two halves %.0f draws a second, whole %.0f: %s\n", rate, weighed_rate_, better ? "halves" : "whole");
   if (better) {
-    std::ofstream(gpu::cache_dir() / "halves") << "faster\n";
+    std::ofstream(gpu::cache_dir() / "halves-straight") << "faster\n";
     weighed_kept_ = true;
   } else {
     weighed_ = Weighed::Done, kept_.clear();
@@ -1556,7 +1562,7 @@ void Renderer::set_async_pipelines(bool on, bool wait) {
   read_pace();
   std::error_code error;
   std::filesystem::create_directories(gpu::cache_dir(), error);
-  std::filesystem::remove(gpu::cache_dir() / "pace-aside", error); // an earlier version's
+  for (const char* earlier : {"pace-aside", "pace", "halves"}) std::filesystem::remove(gpu::cache_dir() / earlier, error); // versions'
   for (const auto& entry : std::filesystem::directory_iterator(gpu::cache_dir(), error))
     if (const std::string name = entry.path().filename().string(); name.starts_with("suspect-")) suspects_.insert(name.substr(8));
     else if (name.starts_with("making-")) refused_.insert(name);
@@ -1586,7 +1592,7 @@ void Renderer::learn_pace(const std::string& id, double seconds) {
   }
   if (pace_ == Pace::Slow || seconds < kRead || (pace_ == Pace::Fast && seconds < kSlow)) return; // (one easy one says little)
   pace_ = seconds >= kSlow ? Pace::Slow : Pace::Fast;
-  std::ofstream(gpu::cache_dir() / "pace") << (pace_ == Pace::Slow ? "slow\n" : "fast\n");
+  std::ofstream(gpu::cache_dir() / "pace-straight") << (pace_ == Pace::Slow ? "slow\n" : "fast\n");
   std::fprintf(stderr, "[picanative] a whole pipeline took %.1f s here: %s\n", seconds, pace_ == Pace::Slow ? "drawn with in two halves" : "made whole");
   if (pace_ != Pace::Slow) return;
   std::erase_if(queued_, [&](const Recipe& r) {
@@ -1598,10 +1604,10 @@ void Renderer::learn_pace(const std::string& id, double seconds) {
 
 void Renderer::read_pace() {
   std::string said;
-  std::ifstream(gpu::cache_dir() / "pace") >> said;
+  std::ifstream(gpu::cache_dir() / "pace-straight") >> said;
   static const char* asked = std::getenv("PN_PACE"); // slow, fast: as if it had been found so
   if (asked && *asked) said = asked;
-  if (std::filesystem::exists(gpu::cache_dir() / "halves")) weighed_ = Weighed::Halves, weighed_kept_ = true;
+  if (std::filesystem::exists(gpu::cache_dir() / "halves-straight")) weighed_ = Weighed::Halves, weighed_kept_ = true;
   pace_ = said == "slow" ? Pace::Slow : said == "fast" ? Pace::Fast : Pace::Unknown;
   std::ifstream in(gpu::cache_dir() / "wholes", std::ios::binary);
   for (uint64_t of; in.read(reinterpret_cast<char*>(&of), 8);) wholes_made_.insert(of);
@@ -1863,6 +1869,27 @@ const vertex_batch::Program* Renderer::program_for(uint64_t program, const pica:
   return known.get();
 }
 
+const vertex_batch::Straight& Renderer::written(const draw::Config& c, const pica::ShaderUnit& vs) {
+  const auto [at, added] = written_.try_emplace({c.program, c.booleans, std::to_array(c.integers), c.outputs()});
+  if (!added) return at->second;
+  Timed translating{stats_.translating};
+  vertex_batch::Decided decided;
+  decided.booleans = c.booleans, std::memcpy(decided.integers, c.integers, sizeof decided.integers);
+  return at->second = vertex_batch::straight(*program_for(c.program, vs), decided, c.outputs());
+}
+
+// PN_NO_STRAIGHT=1: the whole of the vertex program in every pipeline, as before
+void Renderer::go_straight(draw::Config& c, const pica::ShaderUnit& vs) {
+  static const bool never = std::getenv("PN_NO_STRAIGHT") != nullptr;
+  if (never) return;
+  const vertex_batch::Decided decided = vertex_batch::decides(*program_for(c.program, vs), vs);
+  c.booleans = decided.booleans, std::memcpy(c.integers, decided.integers, sizeof c.integers);
+  const vertex_batch::Straight& s = written(c, vs);
+  c.straight = s.there;
+  if (s.there) c.forget_inputs(s.inputs);
+  else c.booleans = 0, std::fill(std::begin(c.integers), std::end(c.integers), 0u);
+}
+
 // a whole pipeline under way that will tell how long they take here
 bool Renderer::probing() const {
   return std::any_of(compiling_.begin(), compiling_.end(), [&](const auto& c) { return halved_.count(c.first) != 0; });
@@ -1892,9 +1919,10 @@ wgpu::RenderPipeline Renderer::pipeline_for(const draw::Config& c, const pica::S
     }
     return use(own_id, found->second);
   }
-  // two halves where the whole takes long to compile; until that is known, one whole at a time tells
+  // two halves where the whole takes long to compile; until that is known, one whole at a time tells. With all of the vertex
+  // program in it, it does anywhere
   const bool halves = always || (async_ && !only && !compiling_.count(own_id) &&
-                                 (pace_ == Pace::Slow ? !wholes_made_.count(hash_of(own_id)) : pace_ == Pace::Unknown && probing()));
+                                 (pace_ == Pace::Slow || !c.straight ? !wholes_made_.count(hash_of(own_id)) : pace_ == Pace::Unknown && probing()));
   if (!only && !halves && found == pipelines_.end() && wait_)
     if (const wgpu::RenderPipeline own = pipeline(c, vs, kLongestWait)) return own;
 
@@ -1930,7 +1958,9 @@ wgpu::RenderPipeline Renderer::pipeline_for(const draw::Config& c, const pica::S
   // asked for in the order they serve: the general one, which is many draws', then its own
   if (general_can && !pipelines_.count(general_id)) pipeline(g, vs, 0);
   if (!only && found == pipelines_.end()) {
-    if (!pipelines_.count(worked_id)) pipeline(w, vs, 0);
+    // the half first, but where the whole is there about as soon: then only if the disk has it
+    const bool half = halves || pace_ != Pace::Fast || !general_can || recipes_known_.count(worked_id) != 0;
+    if (half && !pipelines_.count(worked_id)) pipeline(w, vs, 0);
     if (!halves) halved_.insert(own_id);
     if (!halves)
       if (const wgpu::RenderPipeline own = pipeline(c, vs, 0)) return own;
@@ -1941,7 +1971,7 @@ wgpu::RenderPipeline Renderer::pipeline_for(const draw::Config& c, const pica::S
     patience_ = std::min(50.0, patience_ + 0.33 * std::chrono::duration<double, std::milli>(now - patience_at_).count());
     patience_at_ = now;
     if (const double most = std::min(patience_, general ? 5.0 : 50.0); (!general || !started) && most >= 1.0) {
-      wait_pipeline(worked_id, static_cast<uint64_t>(most * 1e6), general || !general_can ? nullptr : &general_id);
+      wait_pipeline(half ? worked_id : own_id, static_cast<uint64_t>(most * 1e6), general || !general_can ? nullptr : &general_id);
       patience_at_ = std::chrono::steady_clock::now();
       patience_ -= std::chrono::duration<double, std::milli>(patience_at_ - now).count();
     }
@@ -2014,7 +2044,9 @@ wgpu::RenderPipeline Renderer::pipeline(const draw::Config& c, const pica::Shade
       for (const auto& [name, text] : {std::pair{"ahead", program->second}, std::pair{"whole", whole}})
         std::ofstream(std::to_string(c.program) + "-" + name + ".wgsl") << text;
   }
-  const std::string vertex_source = draw::vertex_wgsl(c, c.worked ? std::string() : translated(c.program, vs)), fragment_source = draw::fragment_wgsl(c);
+  const vertex_batch::Straight* straight = c.straight ? &written(c, vs) : nullptr;
+  const std::string vertex_source = straight ? draw::vertex_wgsl(c, straight->text, straight->inputs)
+                                             : draw::vertex_wgsl(c, c.worked ? std::string() : translated(c.program, vs)), fragment_source = draw::fragment_wgsl(c);
   const std::string source = vertex_source + fragment_source; // for error reports
   wgpu::RenderPipeline result;
   Recipe recipe{id, vertex_source, fragment_source, state_words(c)};
@@ -2076,6 +2108,14 @@ void Renderer::record_geometry(const pica::State& state, bool indexed, const std
   else record(state, false, &made, true);
 }
 
+// a program's booleans and integers, which its pipeline is made for (go_straight)
+static uint64_t decided_hash(const pica::ShaderUnit& vs) {
+  uint64_t words[2];
+  std::memcpy(words, vs.int_uniforms.data(), sizeof words);
+  const uint64_t h = (words[0] ^ words[1] * 0xC2B2AE3D27D4EB4Full ^ vs.bool_uniforms) * 0x9E3779B97F4A7C15ull;
+  return h ^ h >> 29;
+}
+
 void Renderer::record(const pica::State& state, bool indexed, const std::vector<pica::CommandProcessor::Vertex>* immediate, bool handed_on) {
   if (!handed_on && (state.regs[0x229] & 3) == 2) return record_geometry(state, indexed, immediate);
   const pica::ShaderUnit& vs = handed_on ? hand_on() : state.vs;
@@ -2120,7 +2160,7 @@ void Renderer::record(const pica::State& state, bool indexed, const std::vector<
   bool alike = false;
   if (!immediate) {
     if (kept_.size() >= kKept) kept_.clear();
-    const auto [at, added] = kept_.try_emplace(processor_.shape ^ state.vs.key * 0x9E3779B97F4A7C15ull);
+    const auto [at, added] = kept_.try_emplace(processor_.shape ^ state.vs.key * 0x9E3779B97F4A7C15ull ^ decided_hash(state.vs));
     kept = &at->second, alike = !added;
     if (alike) {
       ++stats_.draws_alike;
@@ -2132,6 +2172,7 @@ void Renderer::record(const pica::State& state, bool indexed, const std::vector<
       kept->layout = vertex::decode(state);
       kept->config = draw::configure(state, kept->layout);
       kept->config.forget_inputs(inputs_of(kept->config.program, vs));
+      go_straight(kept->config, vs);
     }
   }
   const vertex::Layout& layout = kept ? kept->layout : made;
@@ -2142,7 +2183,10 @@ void Renderer::record(const pica::State& state, bool indexed, const std::vector<
     config.program = shadergen::program_key(vs), config.entry = vs.entry_point;
     config.output_mask = (1u << geometry::kOutputs) - 1, config.topology = 0;
   }
-  if (!kept) config.forget_inputs(inputs_of(config.program, vs));
+  if (!kept) {
+    config.forget_inputs(inputs_of(config.program, vs));
+    go_straight(config, vs);
+  }
   config.aligned = 0;
   const uint32_t count = immediate ? static_cast<uint32_t>(immediate->size()) : r[0x228];
   uint32_t corners = 0;

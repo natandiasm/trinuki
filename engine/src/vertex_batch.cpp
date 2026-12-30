@@ -67,6 +67,7 @@ struct Uniforms {
 } // namespace picanative::vertex_batch
 
 #include "vertex_native.hpp"
+#include "vertex_straight.hpp"
 
 namespace picanative::vertex_batch {
 
@@ -544,6 +545,27 @@ std::shared_ptr<const Program> decode(const pica::ShaderUnit& given) {
 #if defined(__aarch64__) && defined(__linux__)
   out->natives.look(out->code);
 #endif
+  return out;
+}
+
+Straight straight(const Program& program, const Decided& decided, uint64_t outputs) {
+  Straight out;
+  Path path;
+  if (!path.follow(program.code, program.entry, decided.booleans, decided.integers, outputs, true)) return out;
+  Writer writer(path, outputs);
+  out.text = writer.make();
+  out.inputs = writer.inputs, out.there = true;
+  return out;
+}
+
+Decided decides(const Program& program, const pica::ShaderUnit& unit) {
+  Decided out;
+  for (const Instruction& i : program.code) {
+    if (i.what != Do::Flow) continue;
+    const uint32_t op = i.word >> 26;
+    if (op == 0x26 || op == 0x27 || op == 0x2D) out.booleans |= unit.bool_uniforms & 1u << (i.word >> 22 & 0xF);
+    if (op == 0x29) std::memcpy(out.integers[i.word >> 22 & 3], unit.int_uniforms[i.word >> 22 & 3].data(), 3);
+  }
   return out;
 }
 

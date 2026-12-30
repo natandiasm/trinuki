@@ -612,8 +612,9 @@ std::vector<uint32_t> Config::key() const {
                      stencil, stencil_test, stencil_op, cull});
   // two words more, where no other key has the same length (a field is four)
   if (const uint32_t more = features()) k.insert(k.end(), {0x4D4F5245u, more});
+  if (straight) k.insert(k.end(), {booleans, integers[0], integers[1], integers[2], integers[3]});
   k.insert(k.end(), {proctex, proctex_coord, proctex_mode, proctex_lut,
-                     proctex_offset, general ? 1u : worked ? 2u : 0u});
+                     proctex_offset, general ? 1u : worked ? 2u : straight ? 3u : 0u});
   return k;
 }
 
@@ -919,7 +920,21 @@ fn cast_shadow(place: vec2u, d: u32, green: u32) {
 
 } // namespace
 
-std::string vertex_wgsl(const Config& c, const std::string& program) {
+// what vertex_batch::straight's text calls: shadergen_vertex.cpp's, with nothing to branch over
+const char* kStraight =
+    "fn cu(i: i32) -> vec4f { let k = clamp(i, 0, 95); return select(vec4f(0.0), vsu.c[k], i == k); }\n"
+    "fn pmul1(a: f32, b: f32) -> f32 { let p = a * b; return select(p, 0.0, (p != p) & (a == a) & (b == b)); }\n"
+    "fn pmax1(a: f32, b: f32) -> f32 { return select(b, a, a > b); }\n"
+    "fn pmin1(a: f32, b: f32) -> f32 { return select(b, a, a < b); }\n";
+
+uint64_t Config::outputs() const {
+  uint64_t out = 0;
+  for (const Slot& slot : semantics(*this).slots)
+    if (slot.reg >= 0) out |= uint64_t{1} << (slot.reg * 4 + slot.component);
+  return out;
+}
+
+std::string vertex_wgsl(const Config& c, const std::string& program, uint32_t inputs) {
   std::ostringstream w;
   if (c.worked) {
     w << vout_struct(c) << "@vertex fn vs(@location(0) position: vec4f, @location(1) color: vec4f, @location(2) uv01: vec4f,\n"
@@ -933,16 +948,21 @@ std::string vertex_wgsl(const Config& c, const std::string& program) {
   w << draw_struct(c);
   w << "@group(0) @binding(0) var<uniform> vsu: PicaVsUniforms;\n"
        "@group(0) @binding(2) var<storage, read> arena: array<u32>;\n";
-  w << program;
-  w << vout_struct(c);
+  w << (c.straight ? kStraight : program.c_str());
+  std::string out = vout_struct(c);
+  // the same place for the same vertex in every pipeline: a scene drawn twice, the second time where the depth is equal
+  if (c.straight) out.insert(out.find("@builtin(position)"), "@invariant ");
+  w << out;
   // the four bytes from any address
   w << "fn word(a: u32) -> u32 {\n  let s = (a & 3u) * 8u;\n  let low = arena[a >> 2u];\n"
        "  if (s == 0u) { return low; }\n  return (low >> s) | (arena[(a >> 2u) + 1u] << (32u - s));\n}\n";
 
   // vertex stage
   w << "@vertex fn vs(@builtin(vertex_index) vi: u32) -> VOut {\n";
-  w << "  var v: array<vec4f, 16>;\n";
-  for (int i = 0; i < 16; ++i) w << "  v[" << i << "] = dr.defaults[" << i << "];\n";
+  if (!c.straight) w << "  var v: array<vec4f, 16>;\n";
+  for (int i = 0; i < 16; ++i)
+    if (!c.straight) w << "  v[" << i << "] = dr.defaults[" << i << "];\n";
+    else if (inputs >> i & 1) w << "  var v" << i << " = dr.defaults[" << i << "];\n";
   size_t field_index = 0;
   for (uint32_t l = 0; l < c.loader_count; ++l) {
     w << "  {\n    let base = dr.loaders[" << l << "].x + vi * dr.loaders[" << l << "].y;\n";
@@ -971,13 +991,16 @@ std::string vertex_wgsl(const Config& c, const std::string& program) {
         default: comps[k] = "bitcast<f32>(" + value + ")"; break;
         }
       }
-      w << "    v[" << fd.input << "] = vec4f(" << comps[0] << ", " << comps[1] << ", " << comps[2] << ", "
+      w << "    v" << (c.straight ? "" : "[") << fd.input << (c.straight ? "" : "]") << " = vec4f(" << comps[0] << ", " << comps[1] << ", " << comps[2] << ", "
         << comps[3] << ");\n";
     }
     w << "  }\n";
   }
-  w << "  let o = pica_vs(v);\n";
+  w << (c.straight ? program : "  let o = pica_vs(v);\n");
   const Semantics s = semantics(c);
+  const auto pick = [&](const Slot& slot) {
+    return !c.straight || slot.reg < 0 ? draw::pick(slot) : "o" + std::to_string(slot.reg) + "xyzw"[slot.component];
+  };
   w << "  let pos = vec4f(" << pick(s.slots[0]) << ", " << pick(s.slots[1]) << ", " << pick(s.slots[2]) << ", "
     << pick(s.slots[3]) << ");\n";
   w << "  var vout: VOut;\n";
@@ -1254,6 +1277,7 @@ Config Config::as_worked() const {
   std::fill(std::begin(w.output_map), std::end(w.output_map), 0u);
   std::fill(std::begin(w.loader_fields), std::end(w.loader_fields), 0u);
   w.fields.clear();
+  w.straight = false, w.booleans = 0, std::fill(std::begin(w.integers), std::end(w.integers), 0u);
   w.worked = true;
   return w;
 }

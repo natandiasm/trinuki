@@ -29,6 +29,7 @@ uint64_t hash_of(const std::string& id); // upkeep.cpp
 bool general_one(const std::string& id);
 bool first_needed(const std::string& id);
 bool soon_made(const std::string& id); // renderer.cpp: a draw's own fragment stage, vertices from a buffer
+bool all_of_it(const std::string& id); // with all of the vertex program in it
 wgpu::ShaderModule shader_module(gpu::Context& g, const std::string& source);
 wgpu::Buffer make_buffer(gpu::Context& g, const void* data, size_t size, wgpu::BufferUsage usage);
 

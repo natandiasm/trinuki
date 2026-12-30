@@ -75,6 +75,10 @@ struct Config {
   // new draw is there soon, the processor can run it before the pass (vertex_batch.hpp), and the pipeline then reads
   // what it made: the same picture
   bool worked = false;
+  // the vertex program written out for the booleans and integers its draws have (vertex_batch::straight), a tenth of what
+  // the whole of it is to compile and to run
+  bool straight = false;
+  uint32_t booleans = 0, integers[4] = {};
 
   uint32_t features() const {
     return (clip_plane ? 1u : 0u) | texture0_type << 1 | (shadow_map ? 16u : 0u) | (premultiplied ? 32u : 0u) | (flat ? 64u : 0u);
@@ -84,6 +88,7 @@ struct Config {
   // a shadow map's draw that can only put its depth there, whatever its textures hold: the constants of its stages say so,
   // or they and (dark) vertices without green
   bool only_depth(const float (*constants)[4], bool dark) const;
+  uint64_t outputs() const; // the parts of the program's 16 outputs that the draw takes, a bit each
   Config as_worked() const;  // its own fragment stage, whatever the program and the vertices' layout
   Config as_general() const; // the draws the same general pipeline can do have the same one
   std::vector<uint32_t> key() const;
@@ -98,8 +103,9 @@ Config configure(const pica::State& state, const vertex::Layout& layout);
 // The WGSL modules of a pipeline, entry points `vs` and `fs`, with the
 // bindings documented in draw.cpp. Separate, so that a vertex shader shared by
 // many pipelines compiles once.
-// program: shadergen::vertex_function of the draw's unit, with the uniforms named "vsu"
-std::string vertex_wgsl(const Config& config, const std::string& program);
+// program: shadergen::vertex_function of the draw's unit, with the uniforms named "vsu"; or vertex_batch::straight's text
+// with the inputs it reads
+std::string vertex_wgsl(const Config& config, const std::string& program, uint32_t inputs = 0xFFFF);
 std::string fragment_wgsl(const Config& config);
 // what the processor makes of each of a draw's vertices for the pipelines with `worked`, in vectors (vertex_batch.hpp)
 constexpr uint32_t kWorkedVectors = 6;

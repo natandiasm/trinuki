@@ -400,6 +400,10 @@ size_t Renderer::warm_pipelines(const std::string& path) {
         continue;
       }
     }
+    if (all_of_it(r.id)) { // an earlier version's, or a program that cannot be written out: its halves are drawn with
+      recipes_known_.insert(r.id);
+      continue;
+    }
     // the halves where whole ones are slow to make, but for those made already; the whole ones elsewhere (learn_pace)
     if (pace_ == Pace::Slow ? can_be_halved(r.id) && !wholes_made_.count(hash_of(r.id)) : soon_made(r.id) && weighed_ != Weighed::Halves) {
       recipes_known_.insert(r.id);
