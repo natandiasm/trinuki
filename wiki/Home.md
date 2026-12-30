@@ -5,10 +5,11 @@ a PC.
 
 - [[Games]]: which games were tried, on which version, and how fast they ran
 - [[Ponpoko]]: the graphics engine, and what it does to keep games smooth
+- [[Add your test|Contributing]]: how to tell us about a game you tried
 - [Download the latest version](https://github.com/natandiasm/trinuki/releases/latest)
 
 A game that is not on the list may well work: it only means nobody has reported it yet.
-[How to report one](Games#add-a-game).
+[Add your test](Contributing).
 
 ---
 

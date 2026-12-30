@@ -4,7 +4,7 @@
 
 The [wiki](https://github.com/natandiasm/trinuki/wiki) says which games were tried, on which version, and how fast they
 ran. Its pages are the files of `wiki/`: edit them there, never on the site. A push to `main` publishes them
-(`.github/workflows/wiki.yml`), and makes no release when nothing else but the wiki, a workflow or this file changed.
+(`.github/workflows/wiki.yml`), and makes no release when nothing else but the wiki, a workflow, the README or this file changed.
 
 ### When to update it
 

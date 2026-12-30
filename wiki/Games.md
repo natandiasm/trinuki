@@ -27,7 +27,4 @@ So far everything was tested on one mid-range phone: Snapdragon 695 (Adreno 619)
 
 ## Add a game
 
-1. Play for a few minutes, then open the game's page in the app: **More > Save problem report**.
-2. [Open an issue](https://github.com/natandiasm/trinuki/issues) with that file, your phone's model, and how it went.
-
-Never attach the game, its saves or keys.
+Anyone can: play, save a report, send it. [How to add your test](Contributing).

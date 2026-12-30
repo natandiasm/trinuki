@@ -13,6 +13,8 @@ ctrnative does the hard part: it is the project that turns 3DS games into native
 process to the phone, with a menu, touch controls and controller support.
 
 > **Experimental.** Expect bugs, and not every game works.
+> The [wiki](https://github.com/natandiasm/trinuki/wiki) lists the games tried and how they ran. You can
+> [add your test](https://github.com/natandiasm/trinuki/wiki/Contributing) too.
 
 ## Screenshots
 
