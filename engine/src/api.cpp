@@ -68,6 +68,12 @@ void pn_set_pending_hook(pn_engine* e, pn_pending_fn hook, void* user) {
   else e->renderer->on_pending = nullptr;
 }
 
+void pn_set_watch_hook(pn_engine* e, pn_watch_fn hook, void* user) {
+  Hold hold(e->lock);
+  if (hook) e->renderer->on_watch = [hook, user](uint32_t address, uint32_t size) { return hook(user, address, size); };
+  else e->renderer->on_watch = nullptr;
+}
+
 void pn_set_native_operations(pn_engine* e, pn_native_fn run, void* user) {
   Hold hold(e->lock);
   if (run) e->renderer->processor().on_native = [run, user](uint32_t operation) { run(user, operation); };

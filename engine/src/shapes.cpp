@@ -63,10 +63,17 @@ uint32_t Renderer::shape_at(const Vertices& of) {
   const uint8_t* bytes = memory_.map(aligned, total);
   if (!bytes) return UINT32_MAX;
   const bool first = s.round == 0;
+  // the memory of one that stays the same is watched, not read again
+  const Stamp now = first || s.changes ? Stamp{} : stamp(aligned, total);
+  if (now && now == s.stamp && s.at != UINT32_MAX) {
+    if (Was::checked() && hash_shape(bytes, total) != s.hash) Was::missed("vertices");
+    return s.round = round_, s.at;
+  }
+  s.stamp = now;
   s.round = round_;
   const uint64_t hash = hash_shape(bytes, total);
   if (first || hash != s.hash) {
-    s.hash = hash, s.at = UINT32_MAX, s.boxes.clear();
+    s.stamp = {}, s.hash = hash, s.at = UINT32_MAX, s.boxes.clear();
     if (!first && ++s.changes >= 4) s.changes = 3, s.wait = round_ + 200;
     return UINT32_MAX;
   }

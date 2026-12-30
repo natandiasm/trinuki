@@ -1,0 +1,456 @@
+diff -u -r a/src/host/aac.cpp b/src/host/aac.cpp
+--- a/src/host/aac.cpp
++++ b/src/host/aac.cpp
+@@ -289,6 +289,7 @@
+   const uint32_t targets[2] = {left, right};
+   for (uint32_t ch = 0; ch < std::min(channels, 2u); ++ch) {
+     if (targets[ch] < kFcram) continue;
++    memory.touch(targets[ch], static_cast<uint32_t>(samples * 2));
+     if (auto* out = reinterpret_cast<int16_t*>(memory.physical(targets[ch], static_cast<uint32_t>(samples * 2))))
+       for (size_t i = 0; i < samples; ++i) out[i] = pcm[i * channels + ch];
+   }
+diff -u -r a/src/host/engine_interp.cpp b/src/host/engine_interp.cpp
+--- a/src/host/engine_interp.cpp
++++ b/src/host/engine_interp.cpp
+@@ -2025,6 +2025,7 @@
+   auto save_and_write_phys = [&](uint32_t paddr, const void* data, uint32_t nbytes) {
+     uint8_t* ptr = memory_.physical(paddr, nbytes);
+     if (!ptr) return;
++    memory_.touch(paddr, nbytes);
+     const uint32_t off = static_cast<uint32_t>(saved_cmdlist_blob_.size());
+     saved_cmdlist_blob_.resize(off + nbytes);
+     std::memcpy(saved_cmdlist_blob_.data() + off, ptr, nbytes);
+@@ -2889,7 +2890,7 @@
+ void EngineInterp::cmdlist_end() {
+   for (auto it = saved_cmdlist_spans_.rbegin(); it != saved_cmdlist_spans_.rend(); ++it) {
+     if (uint8_t* ptr = memory_.physical(it->phys, it->size))
+-      std::memcpy(ptr, saved_cmdlist_blob_.data() + it->offset, it->size);
++      memory_.touch(it->phys, it->size), std::memcpy(ptr, saved_cmdlist_blob_.data() + it->offset, it->size);
+   }
+   saved_cmdlist_spans_.clear();
+   saved_cmdlist_blob_.clear();
+@@ -2906,7 +2907,7 @@
+ 
+ void EngineInterp::cmdlist_restore(const Restore& r) {
+   for (auto it = r.spans.rbegin(); it != r.spans.rend(); ++it)
+-    if (uint8_t* ptr = memory_.physical((*it)[0], (*it)[2])) std::memcpy(ptr, r.blob.data() + (*it)[1], (*it)[2]);
++    if (uint8_t* ptr = memory_.physical((*it)[0], (*it)[2])) memory_.touch((*it)[0], (*it)[2]), std::memcpy(ptr, r.blob.data() + (*it)[1], (*it)[2]);
+ }
+ 
+ void EngineInterp::report() const {
+diff -u -r a/src/host/kernel.cpp b/src/host/kernel.cpp
+--- a/src/host/kernel.cpp
++++ b/src/host/kernel.cpp
+@@ -330,6 +330,7 @@
+     for (uint32_t p = 0; p < pages && free; ++p) free = !region.used[first + p];
+     if (!free) continue;
+     for (uint32_t p = 0; p < pages; ++p) region.used[first + p] = true;
++    memory_.touch(region.base + first * 0x1000, pages * 0x1000); // about to be filled, or zeroed
+     return region.base + first * 0x1000;
+   }
+   return 0;
+diff -u -r a/src/host/main.cpp b/src/host/main.cpp
+--- a/src/host/main.cpp
++++ b/src/host/main.cpp
+@@ -248,83 +248,213 @@
+ // (a render target freed, its bytes given to other data) and the late write would wipe what it put there. So
+ // pages with a drawing pending are read-only in the game's view; its first write there has the drawing written
+ // first (pn_cpu_wrote), as on the console, then goes on. CTRN_NO_GUARD=1 turns it off.
++//
++// The same pages answer another question of the engine's: whether anything was written in a range since it last asked
++// (guard_watch). It had kept copies of its pictures' memory to compare with, and read again the vertices and textures
++// of every image: 50 MB of memory an image in a rich scene, most of a phone's time for it, and nothing had changed.
+ struct Guard {
++  static constexpr double kSoon = 0.25;   // seconds: written again that soon after it was watched, a page rests
++  static constexpr uint32_t kRuns = 12000; // of guarded pages: each is one more mapping for the system (65530 at most)
+   host::Kernel* kernel = nullptr;
+   host::Memory* memory = nullptr;
+   pn_engine* engine = nullptr;
+-  std::vector<uint16_t> count; // pending ranges over each linear page
+-  std::vector<std::pair<uint32_t, uint32_t>> ranges;              // the pending ranges themselves (physical, size)
+-  uint64_t faults = 0;
++  std::mutex table; // over all that follows; nothing else is asked for while it is held
++  struct Page {
++    uint64_t written = 0;   // when it was last, or may have been
++    double since = 0;       // guarded
++    double rests_until = 0; // written too often to be worth watching
++    uint16_t pending = 0;   // ranges over it
++    uint8_t guarded = 0, often = 0;
++  };
++  std::vector<Page> pages; // FCRAM's, then VRAM's
++  std::vector<std::pair<uint32_t, uint32_t>> ranges; // the pending ranges themselves (physical, size)
++  uint64_t clock = 1;
++  uint64_t faults = 0, writes = 0; // over a pending drawing; into a page watched only
++  uint32_t runs = 0;
+   uint32_t linear() const { return kernel->linear_base(); } // asked each time: a save state brings its own
+-} g_guard;
++  static constexpr uint32_t kNone = UINT32_MAX, kVramView = 0x1F000000;
++  static uint32_t fcram_pages() { return host::Memory::fcram_size >> 12; }
++  void size() { pages.assign(fcram_pages() + (host::Memory::kVramSize >> 12), {}); }
++  uint32_t at_physical(uint32_t address) const {
++    if (address - host::Memory::kFcram < host::Memory::fcram_size) return (address - host::Memory::kFcram) >> 12;
++    if (address - host::Memory::kVram < host::Memory::kVramSize) return fcram_pages() + ((address - host::Memory::kVram) >> 12);
++    return kNone;
++  }
++  uint32_t at_view(uint32_t address) const {
++    if (address - linear() < host::Memory::fcram_size) return (address - linear()) >> 12;
++    if (address - kVramView < host::Memory::kVramSize) return fcram_pages() + ((address - kVramView) >> 12);
++    return kNone;
++  }
++  uint32_t physical(uint32_t page) const { return page < fcram_pages() ? host::Memory::kFcram + (page << 12) : host::Memory::kVram + ((page - fcram_pages()) << 12); }
++  uint32_t view(uint32_t page) const { return page < fcram_pages() ? linear() + (page << 12) : kVramView + ((page - fcram_pages()) << 12); }
++  // where the game writes to it, if it can (else nothing of the game's code writes there)
++  bool mapped(uint32_t page) const { return memory->to_physical(view(page)) == physical(page) && memory->write_pages()[view(page) >> 12]; }
+ 
+-void guard_protect(uint32_t page, bool guarded, uint32_t pages = 1) { // page: of the linear heap
+-  uint8_t* at = g_guard.memory->fastmem() + g_guard.linear() + (uint64_t{page} << 12);
++  static double now() {
++    timespec t{};
+ #if defined(_WIN32)
+-  DWORD old;
+-  VirtualProtect(at, size_t{pages} << 12, guarded ? PAGE_READONLY : PAGE_READWRITE, &old);
++    timespec_get(&t, TIME_UTC);
+ #else
+-  mprotect(at, size_t{pages} << 12, guarded ? PROT_READ : PROT_READ | PROT_WRITE);
++    clock_gettime(CLOCK_MONOTONIC_COARSE, &t);
+ #endif
+-}
++    return static_cast<double>(t.tv_sec) + static_cast<double>(t.tv_nsec) * 1e-9;
++  }
++  // with the table held: consecutive pages, all of them guarded or none
++  void set(uint32_t first, uint32_t count, bool guarded) { // (refused by the system: not guarded, not watched)
++    uint8_t* at = memory->fastmem() + view(first);
++    if (!guarded && !mapped(first)) at = nullptr; // no longer the game's to write to (one page: written)
++#if defined(_WIN32)
++    DWORD old;
++    if (at && !VirtualProtect(at, size_t{count} << 12, guarded ? PAGE_READONLY : PAGE_READWRITE, &old) && guarded) return;
++#else
++    if (at && mprotect(at, size_t{count} << 12, guarded ? PROT_READ : PROT_READ | PROT_WRITE) && guarded) return;
++#endif
++    const double time = guarded ? now() : 0;
++    for (uint32_t p = first; p < first + count; ++p) {
++      const uint32_t beside = (p && pages[p - 1].guarded) + (p + 1 < pages.size() && pages[p + 1].guarded);
++      if (guarded) runs += 1 - beside, pages[p].since = time;
++      else runs -= 1 - beside;
++      pages[p].guarded = guarded;
++      pages[p].written = ++clock;
++    }
++  }
++  void guard(uint32_t first, uint32_t last) { // those of the range the game can write to
++    for (uint32_t p = first; p <= last; ++p) {
++      uint32_t end = p;
++      while (end <= last && !pages[end].guarded && mapped(end) && (end == p || end != fcram_pages())) ++end;
++      if (end > p) set(p, end - p, true), p = end - 1;
++    }
++  }
++  void written(uint32_t p) { // the game is about to, or its host
++    Page& page = pages[p];
++    if (!page.guarded) return;
++    const double time = now();
++    if (time - page.since > 5) page.often = 0;
++    else if (time - page.since < kSoon && page.often < 10) ++page.often;
++    if (page.often > 2) page.rests_until = time + 0.03 * (1 << page.often);
++    set(p, 1, false);
++  }
++} g_guard;
+ 
+ // the game wrote to a guarded page (at: in the game's view): the drawing pending there written first, the page
+ // the game's again; false when the page is not one of ours
+ bool guard_hit(uintptr_t at) {
+-  const uintptr_t linear = reinterpret_cast<uintptr_t>(g_guard.memory->fastmem()) + g_guard.linear();
+-  if (at < linear || at >= linear + host::Memory::fcram_size) return false;
+-  const uint32_t page = static_cast<uint32_t>((at - linear) >> 12);
++  const uintptr_t base = reinterpret_cast<uintptr_t>(g_guard.memory->fastmem());
++  if (at < base || at - base >= uint64_t{1} << 32) return false;
++  const uint32_t page = g_guard.at_view(static_cast<uint32_t>(at - base));
++  if (page == Guard::kNone) return false;
++  {
++    std::lock_guard held(g_guard.table);
++    if (!g_guard.pages[page].guarded) return false; // released meanwhile (the caller checks), or never guarded
++    if (!g_guard.pages[page].pending) return ++g_guard.writes, g_guard.written(page), true;
++  }
+   auto lock = g_guard.kernel->lock();
+   // the counts are the engine's hook's, which a present may call without the kernel's lock: under the engine's
+   struct Engine {
+     Engine() { pn_lock(g_guard.engine); }
+     ~Engine() { pn_unlock(g_guard.engine); }
+   } engine_lock;
+-  if (!g_guard.count[page]) return false; // released meanwhile (the caller checks), or never guarded
+-  ++g_guard.faults;
+   // a write past the end of every picture pending in the page, each begun in an earlier page, needs none of them
+   // (Dream Team's top screen ends at 0x144D1D90, its command lists start at 0x144D1D98, rewritten at each image:
+   // the whole picture was fetched from the GPU at each image). Any other write has the page's pictures written first
+   // (Mario Kart 7 reuses a picture's memory: narrowed to the bytes written, its heap was wiped again on 3 courses)
+-  const uint32_t at_phys = host::Memory::kFcram + static_cast<uint32_t>(at - linear);
+-  const uint32_t page_phys = host::Memory::kFcram + (page << 12);
++  const uint32_t page_phys = g_guard.physical(page);
++  const uint32_t at_phys = page_phys + static_cast<uint32_t>((at - base) & 0xFFF);
+   // CTRN_GUARD_PAST=1 only (Dream Team's launcher): the page's guard is lifted with the picture still pending, and a later
+   // write into the picture's own bytes there goes unseen; the picture, written back after it, wiped the game's data
+   // (Super Mario 3D Land reuses that memory: PyramidSpikeStage, JumpFlipGeneratorStage and BattleShipRollerStage stopped
+   // on a wild pointer, 2026-12-03)
+   static const bool past_allowed = std::getenv("CTRN_GUARD_PAST") != nullptr;
+   bool past = past_allowed;
+-  for (const auto& [a, n] : g_guard.ranges)
+-    if (a < page_phys + 0x1000 && page_phys < a + n) past = past && a < page_phys && a + n <= at_phys;
++  {
++    std::lock_guard held(g_guard.table);
++    ++g_guard.faults;
++    for (const auto& [a, n] : g_guard.ranges)
++      if (a < page_phys + 0x1000 && page_phys < a + n) past = past && a < page_phys && a + n <= at_phys;
++  }
+   if (!past) pn_cpu_wrote(g_guard.engine, page_phys, 0x1000);
+-  if (g_guard.count[page]) g_guard.count[page] = 0, guard_protect(page, false); // whatever is left: the game's now
++  std::lock_guard held(g_guard.table);
++  g_guard.pages[page].pending = 0; // whatever is left: the game's now
++  g_guard.written(page);
+   return true;
+ }
+ 
+-// picanative's pending ranges (physical), under the kernel's lock
++// picanative's pending ranges (physical), under the engine's lock
+ void guard_pending(void*, uint32_t address, uint32_t size, int pending) {
+-  if (address < host::Memory::kFcram || address >= host::Memory::kFcram + host::Memory::fcram_size || !size) return;
++  if (!size) return;
++  const uint32_t first = g_guard.at_physical(address), last = g_guard.at_physical(address + size - 1);
++  if (first == Guard::kNone || last == Guard::kNone || last < first) return;
++  std::lock_guard held(g_guard.table);
+   if (pending) g_guard.ranges.emplace_back(address, size);
+   else if (const auto it = std::find(g_guard.ranges.begin(), g_guard.ranges.end(), std::make_pair(address, size)); it != g_guard.ranges.end())
+     g_guard.ranges.erase(it);
+-  const uint32_t first = (address - host::Memory::kFcram) >> 12;
+-  const uint32_t last = std::min((address - host::Memory::kFcram + size - 1) >> 12, static_cast<uint32_t>(g_guard.count.size()) - 1);
+-  uint32_t run = 0, run_pages = 0; // consecutive pages to change, in one call (a 384 KiB picture: 96 pages)
+   for (uint32_t p = first; p <= last; ++p) {
+-    bool change = false;
+-    // the game's linear mapping of that page (none: nothing of the game's code writes there)
+-    if (g_guard.memory->to_physical(g_guard.linear() + (p << 12)) == host::Memory::kFcram + (p << 12)) {
+-      uint16_t& n = g_guard.count[p];
+-      if (pending) change = n++ == 0;
+-      else if (n) change = --n == 0;
+-    }
+-    if (change && run_pages && run + run_pages == p) ++run_pages;
+-    else if (change) {
+-      if (run_pages) guard_protect(run, pending != 0, run_pages);
+-      run = p, run_pages = 1;
+-    }
++    uint16_t& n = g_guard.pages[p].pending;
++    if (pending) ++n;
++    else if (n) --n;
++  }
++  // no longer pending, they stay guarded: most are drawn into again, by the GPU alone. VRAM's are the engine's to ask for
++  // (guard_watch): what the game writes there was never waited for
++  if (pending && first < Guard::fcram_pages()) g_guard.guard(first, last);
++}
++
++// Any write there from now on is told of before it happens. When the last one was; 0, it cannot be known
++uint64_t guard_watch(void*, uint32_t address, uint32_t size) {
++  if (!size) return 0;
++  const uint32_t first = g_guard.at_physical(address), last = g_guard.at_physical(address + size - 1);
++  if (first == Guard::kNone || last == Guard::kNone || last < first) return 0;
++  std::lock_guard held(g_guard.table);
++  bool all = true;
++  double time = 0;
++  for (uint32_t p = first; p <= last; ++p) {
++    const Guard::Page& page = g_guard.pages[p];
++    if (page.guarded) continue;
++    if (page.rests_until && page.rests_until > (time ? time : time = Guard::now())) return 0;
++    all = false;
++  }
++  if (!all) {
++    if (g_guard.runs > Guard::kRuns) return 0;
++    for (uint32_t p = first; p <= last; ++p)
++      if (!g_guard.mapped(p)) return 0;
++    g_guard.guard(first, last);
++  }
++  uint64_t written = 0;
++  for (uint32_t p = first; p <= last; ++p) {
++    if (!g_guard.pages[p].guarded) return 0;
++    written = std::max(written, g_guard.pages[p].written);
++  }
++  return written;
++}
++
++// The host is about to write there itself, which no page's guard tells; or pages of the game's change (Memory)
++void guard_touched(uint32_t address, uint32_t size) {
++  for (uint64_t a = address & ~0xFFFu; a < uint64_t{address} + size; a += 0x1000) {
++    const uint32_t page = g_guard.at_physical(static_cast<uint32_t>(a));
++    if (page == Guard::kNone) continue;
++    bool pending;
++    {
++      std::lock_guard held(g_guard.table);
++      if (!g_guard.pages[page].guarded) continue;
++      pending = g_guard.pages[page].pending != 0;
++    }
++    if (pending) pn_cpu_wrote(g_guard.engine, static_cast<uint32_t>(a), 0x1000);
++    std::lock_guard held(g_guard.table);
++    g_guard.written(page);
+   }
+-  if (run_pages) guard_protect(run, pending != 0, run_pages);
++}
++
++#if !defined(_WIN32)
++extern "C" __attribute__((weak)) void pn_set_watch_hook(pn_engine*, uint64_t (*)(void*, uint32_t, uint32_t), void*);
++#endif
++
++// CTRN_NO_WATCH=1: the engine compares, as before
++void guard_watching(pn_engine* engine, host::Memory& memory) {
++  if (std::getenv("CTRN_NO_WATCH")) return;
++#if !defined(_WIN32)
++  if (!pn_set_watch_hook) return; // an engine that does not ask
++#endif
++  memory.on_touch = guard_touched;
++  pn_set_watch_hook(engine, guard_watch, nullptr);
+ }
+ 
+ #if defined(_WIN32)
+@@ -348,12 +478,14 @@
+   // protected page as SEGV_MAPERR, "nothing mapped". What the page is comes from our own tables
+   if (g_guard.memory && guard_hit(reinterpret_cast<uintptr_t>(info->si_addr))) return;
+   if (g_guard.memory) { // released by another thread meanwhile: the page writable again, the write retried
+-    const uintptr_t linear = reinterpret_cast<uintptr_t>(g_guard.memory->fastmem()) + g_guard.linear();
+-    const uintptr_t at = reinterpret_cast<uintptr_t>(info->si_addr);
+-    if (at - linear < host::Memory::fcram_size && !g_guard.count[(at - linear) >> 12] &&
+-        g_guard.memory->write_pages()[(g_guard.linear() + (at - linear)) >> 12]) { // (truly not mapped: a crash, below)
+-      guard_protect(static_cast<uint32_t>((at - linear) >> 12), false);
+-      return;
++    const uintptr_t at = reinterpret_cast<uintptr_t>(info->si_addr) - reinterpret_cast<uintptr_t>(g_guard.memory->fastmem());
++    const uint32_t page = at >> 32 ? Guard::kNone : g_guard.at_view(static_cast<uint32_t>(at));
++    if (page != Guard::kNone) {
++      std::lock_guard held(g_guard.table);
++      if (g_guard.mapped(page)) { // (truly not mapped: a crash, below)
++        if (!g_guard.pages[page].guarded) mprotect(g_guard.memory->fastmem() + g_guard.view(page), 0x1000, PROT_READ | PROT_WRITE);
++        return;
++      }
+     }
+   }
+   if (g_guard_previous.sa_flags & SA_SIGINFO) g_guard_previous.sa_sigaction(signal, info, context);
+@@ -512,7 +644,7 @@
+   // console's memory. One that runs on both stays on the old 3DS, the one every game here is known to run on
+   image.new_3ds = exheader[0x20D] & 15 && (u32(exheader, 0x200) >> 24) == 0x0F;
+   if (image.new_3ds) host::Memory::fcram_size = 0x10000000, image.app_memory = ((exheader[0x20D] & 15) == 2 ? 178u : 124u) << 20;
+-  g_guard.count.resize(host::Memory::fcram_size >> 12);
++  g_guard.size();
+   if (const char* mb = std::getenv("CTRN_APP_MEMORY_MB")) image.app_memory = static_cast<uint32_t>(std::atoi(mb)) << 20;
+   const std::string& title = rom.title;
+   const uint64_t program_id = uint64_t{u32(exheader, 0x200)} | uint64_t{u32(exheader, 0x204)} << 32;
+@@ -750,6 +882,7 @@
+     g_guard.kernel = &kernel, g_guard.memory = &memory, g_guard.engine = engine;
+     AddVectoredExceptionHandler(1, guard_writes);
+     pn_set_pending_hook(engine, guard_pending, nullptr);
++    guard_watching(engine, memory);
+   }
+ #else
+   if (!std::getenv("CTRN_UNCACHED") && !std::getenv("CTRN_NO_GUARD")) {
+@@ -759,6 +892,7 @@
+     action.sa_flags = SA_SIGINFO | SA_NODEFER | SA_ONSTACK; // on the game threads' 1 MB signal stack (kernel.cpp)
+     sigaction(SIGSEGV, &action, &g_guard_previous);
+     pn_set_pending_hook(engine, guard_pending, nullptr);
++    guard_watching(engine, memory);
+   }
+ #endif
+   if (host::trace::on()) host::trace::start(module);
+@@ -2266,6 +2400,7 @@
+     auto lock = kernel.lock();
+     kernel.print_threads();
+   }
++  if (g_guard.writes) std::printf("[host] %llu pages the engine watches were written to, %u stretches watched at the end\n", static_cast<unsigned long long>(g_guard.writes), g_guard.runs);
+   if (g_guard.faults) std::printf("[host] the game wrote over %llu pending drawings: written first\n", static_cast<unsigned long long>(g_guard.faults));
+   std::printf("[host] engine: recording draws %.1f s (textures %.1f s, pipelines %.1f s), encoding %.1f s, waiting for "
+               "the GPU %.1f s (storing to memory %.1f s), loading from memory %.1f s\n",
+diff -u -r a/src/host/memory.cpp b/src/host/memory.cpp
+--- a/src/host/memory.cpp
++++ b/src/host/memory.cpp
+@@ -151,7 +151,16 @@
+   }
+ }
+ 
++// the game's own pages there now
++void Memory::touch_view(uint32_t virtual_address, uint32_t size) const {
++  if (!on_touch) return;
++  for (uint32_t offset = 0; offset < size; offset += 0x1000)
++    if (const uint32_t physical = physical_[(virtual_address + offset) >> 12]) on_touch(physical, 0x1000);
++}
++
+ void Memory::map(uint32_t virtual_address, uint32_t physical_address, uint32_t size, bool writable) {
++  touch_view(virtual_address, size);
++  touch(physical_address, size);
+   ++maps_;
+   writable |= force_writable_;
+   for (uint32_t offset = 0; offset < size; offset += 0x1000) {
+@@ -175,6 +184,7 @@
+     }
+     offset += run;
+   }
++  touch(physical_address, size); // a guard put on the old view meanwhile
+ }
+ 
+ void Memory::all_writable() {
+@@ -193,6 +203,7 @@
+ }
+ 
+ void Memory::unmap(uint32_t virtual_address, uint32_t size) {
++  touch_view(virtual_address, size);
+   for (uint32_t offset = 0; offset < size; offset += 0x1000) {
+     const uint32_t index = (virtual_address + offset) >> 12;
+     reads_[index] = writes_[index] = nullptr;
+@@ -217,21 +228,31 @@
+ 
+ void Memory::read(uint32_t address, void* to, uint32_t size) const {
+   auto* out = static_cast<uint8_t*>(to);
+-  for (uint32_t i = 0; i < size; ++i) {
++  for (uint32_t i = 0; i < size;) {
+     const uint8_t* page = reads_[(address + i) >> 12];
+-    out[i] = page ? page[(address + i) & 0xFFF] : 0;
++    const uint32_t past = (address + i) & 0xFFF, run = std::min(size - i, 0x1000 - past);
++    if (page) std::memcpy(out + i, page + past, run);
++    else std::memset(out + i, 0, run);
++    i += run;
+   }
+ }
+ 
+ void Memory::write(uint32_t address, const void* from, uint32_t size) {
+   const auto* in = static_cast<const uint8_t*>(from);
+-  for (uint32_t i = 0; i < size; ++i)
+-    if (uint8_t* page = writes_[(address + i) >> 12]) page[(address + i) & 0xFFF] = in[i];
++  for (uint32_t i = 0; i < size;) {
++    const uint32_t past = (address + i) & 0xFFF, run = std::min(size - i, 0x1000 - past);
++    if (uint8_t* page = writes_[(address + i) >> 12]) {
++      touch(physical_[(address + i) >> 12] + past, run);
++      std::memmove(page + past, in + i, run);
++    }
++    i += run;
++  }
+ }
+ 
+ bool Memory::write_any(uint32_t address, const void* from, uint32_t size) {
+   const auto* in = static_cast<const uint8_t*>(from);
+   bool all = true;
++  touch_view(address & ~0xFFFu, size + (address & 0xFFF));
+   for (uint32_t i = 0; i < size; ++i) {
+     uint8_t* page = reads_[(address + i) >> 12]; // the same bytes, whatever the page's permission
+     if (page) page[(address + i) & 0xFFF] = in[i];
+diff -u -r a/src/host/memory.hpp b/src/host/memory.hpp
+--- a/src/host/memory.hpp
++++ b/src/host/memory.hpp
+@@ -28,6 +28,12 @@
+ 
+   // host bytes of physical [address, address + size), contiguous, or null
+   uint8_t* physical(uint32_t address, uint32_t size);
++  // physical memory the host is about to write to, or the game's view of it to change: told to who watches it (main.cpp's
++  // Guard). Memory's own functions and the allocator say so themselves
++  void touch(uint32_t address, uint32_t size) const {
++    if (on_touch && size) on_touch(address, size);
++  }
++  void (*on_touch)(uint32_t address, uint32_t size) = nullptr;
+ 
+   // maps virtual pages onto physical memory; writable or read-only
+   void map(uint32_t virtual_address, uint32_t physical_address, uint32_t size, bool writable);
+@@ -62,6 +68,7 @@
+   bool load(class Reader& r);
+ 
+ private:
++  void touch_view(uint32_t virtual_address, uint32_t size) const;
+   uint32_t maps_ = 0;
+   bool force_writable_ = false; // after all_writable: what is mapped later RWX too (Luma's ForceRWXPages)
+   struct View {

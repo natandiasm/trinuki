@@ -14,6 +14,7 @@
 #include <array>
 #include <condition_variable>
 #include <cstdint>
+#include <cstring>
 #include <deque>
 #include <filesystem>
 #include <functional>
@@ -63,12 +64,42 @@ struct Vertices {
   };
 };
 
+// What a range of memory held at some moment: a copy, or the word of a host that tells before anything is written there
+class Was {
+public:
+  Was() = default;
+  Was(const uint8_t* bytes, uint32_t size) : bytes_(bytes, bytes + size), size_(size) {}
+  // PN_CHECK_WATCH=1: a copy all the same, and each time it would have been compared with, told of when it differs
+  static bool checked();
+  static void missed(const char* what);
+  static Was watched(const uint8_t* bytes, uint32_t size) { Was w; return (checked() && bytes ? w = Was(bytes, size) : w).size_ = size, w.watched_ = true, w; }
+  uint32_t size() const { return size_; } // 0: not known
+  void clear() { *this = {}; }
+  // the bytes from `at` on are still these
+  bool same(const uint8_t* now, uint32_t at, uint32_t size) const {
+    if (watched_ && bytes_.empty()) return true;
+    const bool same = std::memcmp(now, bytes_.data() + at, size) == 0;
+    if (watched_ && !same) missed("a picture's memory");
+    return same;
+  }
+  bool same(const uint8_t* now) const { return same(now, 0, size_); }
+  uint8_t operator[](size_t i) const { return bytes_[i]; } // where they are not all the same
+  Was part(uint32_t from, uint32_t size) const { return watched_ ? watched(bytes_.empty() ? nullptr : bytes_.data() + from, size) : Was(bytes_.data() + from, size); }
+
+private:
+  std::vector<uint8_t> bytes_;
+  uint32_t size_ = 0;
+  bool watched_ = false;
+};
+
 class Renderer {
 public:
   Renderer(gpu::Context& gpu, Memory& memory, bool cache_surfaces = false, bool trust_cpu_writes = false);
   // memory the GPU has drawn into and not yet written (pending true), then written (false): a host that can watch
   // the CPU's writes there calls cpu_wrote first, as the console's GPU would have written already
   std::function<void(uint32_t address, uint32_t size, bool pending)> on_pending;
+  // pn_set_watch_hook
+  std::function<uint64_t(uint32_t address, uint32_t size)> on_watch;
   ~Renderer();
 
   // Runs a command list and its draws.
@@ -446,15 +477,27 @@ private:
     uint32_t at; // where in it, in bytes
     wgpu::Buffer buffer; // the CPU's copy, null until asked for
     wgpu::Future mapped;
-    std::vector<uint8_t> before; // memory when the transfer ran: bytes the game changed since are left to it
+    Was before; // memory when the transfer ran: bytes the game changed since are left to it
   };
   std::vector<Delivery> deliveries_;
   static constexpr size_t kDeliveries = 32;
   // late.cpp
+  // when a range was last written, by the game or its host (their number) and by the engine: the same stamp, the same bytes
+  struct Stamp {
+    uint64_t host = 0, own = 0;
+    explicit operator bool() const { return host != 0; }
+    bool operator==(const Stamp&) const = default;
+  };
+  Stamp stamp(uint32_t address, uint32_t size);
+  void wrote(uint32_t address, uint32_t size); // the engine did
+  std::vector<uint32_t> own_writes_;           // by page, FCRAM then VRAM
+  uint32_t own_write_ = 0;
+  bool listing_ = false;                       // a command list is run
   bool late_can() const;
   bool late_in(uint32_t address, uint32_t size) const;
   bool cut(uint32_t address, uint32_t size);
-  void deliver_later(uint32_t address, uint32_t size, const wgpu::Buffer& buffer, std::vector<uint8_t> before);
+  void deliver_later(uint32_t address, uint32_t size, const wgpu::Buffer& buffer, Was* before = nullptr); // before: null, as it is now
+  Was as_it_is(uint32_t address, uint32_t size);
   bool store_late(Surface& s);
   bool load_late(Surface& s);
   void depth_from(Surface& s, const wgpu::Buffer& from, uint32_t at);
@@ -529,6 +572,8 @@ private:
   struct Known {
     uint32_t address, bytes;
     Texture* texture;
+    Stamp stamp = {};
+    bool asked = false; // the memory may have changed since (command_list)
   };
   std::map<std::tuple<uint32_t, uint32_t, uint32_t, uint32_t>, Known> known_;
   // large textures: their last content and key, to send only what changed next time
@@ -553,6 +598,7 @@ private:
     uint32_t round = 0;         // the round_ it was last looked at in
     uint32_t wait = 0;          // not looked at again before that one: its content keeps changing
     uint8_t changes = 0;        // times in a row
+    Stamp stamp;                // of the content the hash is of
     // the box around one of its fields (told apart by where it is, its type and count), if all are numbers
     struct Box { uint32_t field = 0; bool there = false; float low[4], high[4]; };
     std::vector<Box> boxes;

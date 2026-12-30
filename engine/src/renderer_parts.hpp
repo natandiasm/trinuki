@@ -47,7 +47,7 @@ struct Renderer::Surface {
   bool drawn = false;  // drawn into since, to write back
   // memory as it was when drawing began: the console's GPU writes at once, this one when the range is read; bytes the
   // game changed meanwhile (the buffer freed and given to other data) are its own, the write-back leaves them
-  std::vector<uint8_t> before;
+  Was before;
   bool pending = false; // told to on_pending
   const PendingDraw* clearing = nullptr; // in submit: filled, the pass that draws into it next starts so
   bool storage = false;                  // its texture can be written by a compute pass (gpu_tiled_transfer)

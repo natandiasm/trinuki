@@ -156,6 +156,48 @@ wgpu::Buffer room(gpu::Context& gpu, uint64_t bytes) {
 
 } // namespace
 
+bool Was::checked() {
+  static const bool on = std::getenv("PN_CHECK_WATCH") != nullptr;
+  return on;
+}
+void Was::missed(const char* what) {
+  static int told = 0;
+  if (told++ < 50) std::fprintf(stderr, "[picanative] a write the host did not tell of: %s\n", what);
+}
+
+Was Renderer::as_it_is(uint32_t address, uint32_t size) {
+  const uint8_t* now = memory_.map(address, size);
+  if (now && on_watch && on_watch(address, size)) return Was::watched(now, size);
+  return now ? Was(now, size) : Was();
+}
+
+// memory's pages, FCRAM's (256 MB at most) then VRAM's; none past the end
+static uint32_t page_of(uint32_t address) {
+  constexpr uint32_t kFcram = 0x20000000, kFcramSize = 0x10000000, kVram = 0x18000000, kVramSize = 0x600000;
+  if (address - kFcram < kFcramSize) return (address - kFcram) >> 12;
+  if (address - kVram < kVramSize) return (kFcramSize + address - kVram) >> 12;
+  return UINT32_MAX;
+}
+
+void Renderer::wrote(uint32_t address, uint32_t size) {
+  if (!on_watch || !size) return;
+  const uint32_t first = page_of(address), last = page_of(address + size - 1);
+  if (first == UINT32_MAX || last == UINT32_MAX) return; // (not asked about: stamp)
+  if (own_writes_.empty()) own_writes_.resize((0x10000000 + 0x600000) >> 12);
+  ++own_write_;
+  std::fill(own_writes_.begin() + first, own_writes_.begin() + last + 1, own_write_);
+}
+
+Renderer::Stamp Renderer::stamp(uint32_t address, uint32_t size) {
+  Stamp s;
+  if (!on_watch || !size) return s;
+  const uint32_t first = page_of(address), last = page_of(address + size - 1);
+  if (first == UINT32_MAX || last == UINT32_MAX) return s;
+  s.host = on_watch(address, size);
+  if (s.host && !own_writes_.empty()) s.own = *std::max_element(own_writes_.begin() + first, own_writes_.begin() + last + 1);
+  return s;
+}
+
 bool Renderer::late_can() const {
   static const bool never = std::getenv("PN_NO_LATE") != nullptr;
   return cached_ && !never;
@@ -184,27 +226,28 @@ bool Renderer::cut(uint32_t address, uint32_t size) {
       continue;
     }
     const uint32_t end = d.address + d.size;
+    const size_t told = left.size();
     const auto keep = [&](uint32_t from, uint32_t to) {
       const uint32_t skip = from - d.address;
-      left.push_back({from, to - from, d.picture, d.at + skip, {}, {}, {d.before.begin() + skip, d.before.begin() + (to - d.address)}});
+      left.push_back({from, to - from, d.picture, d.at + skip, {}, {}, d.before.part(skip, to - from)});
     };
     if (d.address < address) keep(d.address, address);
     if (address + size < end) keep(address + size, end);
     if (d.buffer) gpu_.instance.WaitAny(d.mapped, 0);
-    if (on_pending) on_pending(d.address, d.size, false);
+    if (on_pending) {
+      for (size_t k = told; k < left.size(); ++k) on_pending(left[k].address, left[k].size, true); // first: never without
+      on_pending(d.address, d.size, false);
+    }
     deliveries_.erase(deliveries_.begin() + static_cast<std::ptrdiff_t>(i));
   }
-  for (Delivery& d : left) {
-    if (on_pending) on_pending(d.address, d.size, true);
-    deliveries_.push_back(std::move(d));
-  }
+  for (Delivery& d : left) deliveries_.push_back(std::move(d));
   return true;
 }
 
-void Renderer::deliver_later(uint32_t address, uint32_t size, const wgpu::Buffer& buffer, std::vector<uint8_t> before) {
+void Renderer::deliver_later(uint32_t address, uint32_t size, const wgpu::Buffer& buffer, Was* before) {
   if (!cut(address, size)) deliver(address, size);
-  deliveries_.push_back({address, size, buffer, 0, {}, {}, std::move(before)});
-  if (on_pending) on_pending(address, size, true);
+  if (on_pending) on_pending(address, size, true); // before its memory is taken as known: no write in between goes untold
+  deliveries_.push_back({address, size, buffer, 0, {}, {}, before ? std::move(*before) : as_it_is(address, size)});
   if (deliveries_.size() > kDeliveries) deliver(deliveries_.front().address, 1);
 }
 
@@ -213,7 +256,7 @@ bool Renderer::store_late(Surface& s) {
   const uint32_t bytes = s.bytes();
   if (s.address % 4 || bytes % 4 || s.width % 8 || s.height % 8 || s.before.size() != bytes) return false;
   const uint8_t* now = memory_.map(s.address, bytes);
-  if (!now || std::memcmp(now, s.before.data(), bytes) != 0) return false; // the game wrote there meanwhile
+  if (!now || !s.before.same(now)) return false; // the game wrote there meanwhile
   submit({}); // the draws into it first
   const wgpu::CommandEncoder encoder = gpu_.device.CreateCommandEncoder();
   wgpu::Buffer out;
@@ -225,9 +268,9 @@ bool Renderer::store_late(Surface& s) {
   const wgpu::CommandBuffer commands = encoder.Finish();
   gpu_.queue.Submit(1, &commands);
   s.drawn = false;
-  if (s.pending && on_pending) on_pending(s.address, bytes, false);
+  deliver_later(s.address, bytes, out, &s.before);
+  if (s.pending && on_pending) on_pending(s.address, bytes, false); // the delivery is, by now
   s.pending = false;
-  deliver_later(s.address, bytes, out, std::move(s.before));
   s.before.clear();
   ++stats_.stores_late;
   return true;
@@ -252,7 +295,7 @@ wgpu::Buffer Renderer::gathered(uint32_t address, uint32_t size, uint32_t& at, b
   for (const Delivery& d : deliveries_) {
     if (!overlap(address, size, d.address, d.size)) continue;
     const uint32_t from = std::max(address, d.address), to = std::min(address + size, d.address + d.size);
-    if (d.address % 4 || d.size % 4 || d.before.size() != d.size || std::memcmp(now + (from - address), d.before.data() + (from - d.address), to - from) != 0) return nullptr;
+    if (d.address % 4 || d.size % 4 || d.before.size() != d.size || !d.before.same(now + (from - address), from - d.address, to - from)) return nullptr;
     still += to - from;
     if (from == address && to == address + size) all = false, at = d.at + (address - d.address);
     if (!all && !own) return d.picture;
@@ -433,7 +476,7 @@ bool Renderer::transfer_late(uint32_t input, uint32_t output, uint32_t input_dim
   if (between_) keep_bytes(1, from, out, parameters, std::min(groups, 65535u), (groups + 65534) / 65535);
   const wgpu::CommandBuffer commands = encoder.Finish();
   gpu_.queue.Submit(1, &commands);
-  deliver_later(output, output_bytes, out, {now, now + output_bytes});
+  deliver_later(output, output_bytes, out);
   if (!out_tiles) pictures_.push_back({output, output_bytes, out, nullptr, false}); // to be shown from there
   if (between_) keep_written(output, output_bytes, output_bytes);
   ++stats_.transfers_late;
@@ -464,7 +507,7 @@ bool Renderer::copy_late(uint32_t input, uint32_t output, uint32_t size, uint32_
   if (between_) keep_bytes(2, from, out, parameters, std::min(groups, 65535u), (groups + 65534) / 65535);
   const wgpu::CommandBuffer commands = encoder.Finish();
   gpu_.queue.Submit(1, &commands);
-  deliver_later(output, out_span, out, {now, now + out_span});
+  deliver_later(output, out_span, out);
   if (between_) keep_written(output, out_span, size);
   ++stats_.copies_late;
   return true;

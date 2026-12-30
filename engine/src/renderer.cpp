@@ -357,7 +357,10 @@ void Renderer::command_list(uint32_t address, uint32_t size) {
   // surface overlaps it (the GPU may draw into it again in this list).
   // shortcut: the CPU writing VRAM directly goes unseen; no game seen does,
   // keep this clear() for one that does (PN_TRUST_CPU_WRITES aside)
-  if (!trusted_) {
+  if (!trusted_ && on_watch) {
+    if (known_.size() > 4096) known_.clear();
+    for (auto& [key, k] : known_) k.asked = false;
+  } else if (!trusted_) {
     for (auto it = known_.begin(); it != known_.end();) {
       const Known& k = it->second;
       bool keep = k.address >= 0x18000000 && k.address + k.bytes <= 0x18600000;
@@ -366,7 +369,9 @@ void Renderer::command_list(uint32_t address, uint32_t size) {
       it = keep ? std::next(it) : known_.erase(it);
     }
   }
+  listing_ = true;
   processor_.run(address, size);
+  listing_ = false;
   ++round_;
   if (cached_) {
     // the draws wait for whatever needs their picture (a transfer, a read): a frame sent as many lists is then one
@@ -485,10 +490,8 @@ void Renderer::remember(Surface& s, const Surface* beside) {
         if (other->view) submit({}); // those that read it as it was
         other->loaded = false;
       }
-  const uint8_t* bytes = memory_.map(s.address, s.bytes());
-  if (bytes) s.before.assign(bytes, bytes + s.bytes());
-  else s.before.clear();
   if (on_pending && !s.pending) s.pending = true, on_pending(s.address, s.bytes(), true);
+  s.before = as_it_is(s.address, s.bytes());
 }
 
 // back to memory, tiled, as the PICA leaves its buffers; bytes the game wrote since drawing began kept (remember)
@@ -497,7 +500,7 @@ void Renderer::store(Surface& s, const std::vector<uint8_t>& data) {
   uint8_t* memory = memory_.map(s.address, s.bytes());
   if (!memory) return;
   const size_t size = s.bytes();
-  const bool changed = s.before.size() == size && std::memcmp(memory, s.before.data(), size) != 0;
+  const bool changed = s.before.size() == size && !s.before.same(memory);
   std::vector<uint8_t> merged;
   if (changed) merged.assign(memory, memory + size), ++stats_.stores_merged;
   uint8_t* bytes = changed ? merged.data() : memory;
@@ -510,6 +513,7 @@ void Renderer::store(Surface& s, const std::vector<uint8_t>& data) {
       s.before.clear();
     }
   } merge{s, memory, merged, changed};
+  wrote(s.address, s.bytes());
   // the readback is at the scale: one sample per block, its top left
   const uint32_t n = scale_, row = align_up(s.width * n * 4, 256);
   if (!s.depth) {
@@ -891,6 +895,8 @@ wgpu::TextureView Renderer::texture(const pica::State& state, int unit, uint32_t
       return s.view;
     }
   }
+  bool known = false;
+  Stamp seen;
   // drawn into in this command list: memory has to get it first
   {
     Timed t{stats_.tex_writeback};
@@ -900,7 +906,23 @@ wgpu::TextureView Renderer::texture(const pica::State& state, int unit, uint32_t
   {
     Timed t{stats_.tex_known};
     const auto found = known_.find({address, format, width | height << 16, levels});
-    if (found != known_.end()) return found->second.texture->used = tick_, found->second.texture->view;
+    if (found != known_.end()) {
+      Known& k = found->second;
+      if (!trusted_ && on_watch && !k.asked) {
+        const Stamp now = stamp(address, bytes);
+        k.asked = now && now == k.stamp;
+        known = !k.asked, seen = now; // its content looked at again, that of this moment
+      }
+      if (!known) {
+        if (Was::checked() && !trusted_)
+          if (const uint8_t* data = memory_.map(address, bytes)) {
+            const uint32_t id[4] = {address, format, width | height << 16, levels};
+            const auto as = textures_.find(fnv(reinterpret_cast<const uint8_t*>(id), sizeof id, fnv(data, bytes)));
+            if (as == textures_.end() || as->second.get() != k.texture) Was::missed("a texture");
+          }
+        return k.texture->used = tick_, k.texture->view;
+      }
+    }
   }
   Timed hashing{stats_.tex_hash};
   const uint8_t* data = memory_.map(address, bytes);
@@ -916,7 +938,7 @@ wgpu::TextureView Renderer::texture(const pica::State& state, int unit, uint32_t
   key = fnv(reinterpret_cast<const uint8_t*>(id), sizeof id, key);
   auto& slot = textures_[key];
   if (slot) {
-    known_[{address, format, width | height << 16, levels}] = {address, bytes, slot.get()};
+    known_[{address, format, width | height << 16, levels}] = {address, bytes, slot.get(), seen, true};
     slot->used = tick_;
     return slot->view;
   }
@@ -949,7 +971,7 @@ wgpu::TextureView Renderer::texture(const pica::State& state, int unit, uint32_t
         gpu_.queue.WriteTexture(&dst, rgba.data(), rgba.size(), &layout, &extent);
         slot->view = slot->texture.CreateView();
         ++stats_.textures_replaced;
-        known_[{address, format, width | height << 16, levels}] = {address, bytes, slot.get()};
+        known_[{address, format, width | height << 16, levels}] = {address, bytes, slot.get(), {}, true};
         return slot->view;
       }
     }
@@ -1001,7 +1023,7 @@ wgpu::TextureView Renderer::texture(const pica::State& state, int unit, uint32_t
           before->second.key = key;
           before->second.bytes.assign(data, data + bytes);
           before->second.changed = tick_;
-          known_[place] = {address, bytes, slot.get()};
+          known_[place] = {address, bytes, slot.get(), {}, true};
           return slot->view;
         }
       }
@@ -1082,7 +1104,7 @@ wgpu::TextureView Renderer::texture(const pica::State& state, int unit, uint32_t
     gpu_.queue.WriteTexture(&dst, rgba.data(), rgba.size(), &layout, &extent);
   }
   slot->view = slot->texture.CreateView();
-  known_[{address, format, width | height << 16, levels}] = {address, bytes, slot.get()};
+  known_[{address, format, width | height << 16, levels}] = {address, bytes, slot.get(), {}, true};
   if (bytes >= kPartial && levels == 1) previous_[place] = {key, std::vector<uint8_t>(data, data + bytes), tick_};
   return slot->view;
 }
@@ -1210,6 +1232,15 @@ wgpu::TextureView Renderer::cube_texture(const pica::State& state, uint32_t size
     }
     known = found->second.texture;
   }
+  Stamp stamps[6];
+  if (!trusted_ && on_watch && known)
+    for (uint32_t f = 0; f < 6; ++f) {
+      Known& k = known_.find(place(f))->second;
+      if (k.asked) continue;
+      stamps[f] = stamp(addresses[f], bytes);
+      if (!(k.asked = stamps[f] && stamps[f] == k.stamp)) known = nullptr;
+      if (!known) break;
+    }
   if (known) return known->used = tick_, known->view;
   std::vector<uint8_t> data(size_t{bytes} * 6, 0);
   uint64_t key = fnv(reinterpret_cast<const uint8_t*>(addresses), sizeof addresses);
@@ -1252,7 +1283,7 @@ wgpu::TextureView Renderer::cube_texture(const pica::State& state, uint32_t size
     slot->view = slot->texture.CreateView(&vd);
   }
   slot->used = tick_;
-  for (uint32_t f = 0; f < 6; ++f) known_[place(f)] = {addresses[f], bytes, slot.get()};
+  for (uint32_t f = 0; f < 6; ++f) known_[place(f)] = {addresses[f], bytes, slot.get(), stamps[f], true};
   return slot->view;
 }
 
@@ -1449,8 +1480,12 @@ void Renderer::gpu_took(double seconds) {
 // that is, only the first of the draws that wait for their own shaders, half as many each time, then more again as the
 // GPU has the time: some objects missing for some seconds rather than a game that stands still. PN_KEEP_SCALE=1: neither
 // A scene the GPU takes most of the time over, everything compiled: the vertex programs on the processor and the draws
-// with their fragment stages alone, against the whole pipelines, each for some seconds. A driver may make far slower code
-// of one than of the other, and which is not told by the device's name. The faster stays, for the next runs too
+// with their fragment stages alone, against the whole pipelines, before and after, each for some seconds (against
+// those before alone, a scene with more draws than the last had won for them). A driver may make far slower code
+// of one than of the other, and which is not told by the device's name. The two halves have
+// the processor do what the GPU does with less, so they stay only for a clear gain, and only for a while: what is drawn
+// changes, and with it what the GPU is late with. Nothing of it is kept for the next runs: one bad moment, or an earlier
+// version's vertex stage, had a game that needed none of it pay for it ever after
 void Renderer::weigh() {
   static const bool never = std::getenv("PN_NO_WEIGHING") != nullptr;
   if (never || !async_ || weighed_ == Weighed::Done) return;
@@ -3218,14 +3253,20 @@ void Renderer::set_texture_upscale(int factor) {
 }
 
 void Renderer::cpu_flushed(uint32_t address, uint32_t size) {
-  std::erase_if(known_, [&](const auto& k) {
-    return address < k.second.address + k.second.bytes && k.second.address < address + size;
-  });
+  // where writes are told of, one that was is the reason to look again, not a flush of what is still the same
+  if (on_watch && !trusted_) {
+    for (auto& [key, k] : known_)
+      if (address < k.address + k.bytes && k.address < address + size) k.asked = false;
+  } else {
+    std::erase_if(known_, [&](const auto& k) {
+      return address < k.second.address + k.second.bytes && k.second.address < address + size;
+    });
+  }
   std::erase_if(pictures_, [&](const Picture& p) {
     if (address >= p.address + p.size || p.address >= address + size) return false;
     for (const Delivery& d : deliveries_)
       if (d.address == p.address && d.size == p.size && d.before.size() == d.size)
-        if (const uint8_t* now = memory_.map(d.address, d.size); now && std::memcmp(now, d.before.data(), d.size) == 0) return false;
+        if (const uint8_t* now = memory_.map(d.address, d.size); now && d.before.same(now)) return false;
     return true; // in memory already, or changed there: shown from memory
   });
 }
@@ -3352,6 +3393,7 @@ void Renderer::memory_fill(uint32_t start, uint32_t end, uint32_t value, uint32_
   }
   if (cached_) write_back(start, end - start, true, true);
   picanative::memory_fill(memory_, start, end, value, width);
+  wrote(start, end - start);
   forget_textures(start, end - start);
 }
 
@@ -3428,6 +3470,7 @@ void Renderer::display_transfer(uint32_t input, uint32_t output, uint32_t input_
     write_back(input, input_bytes, false);
   }
   picanative::display_transfer(memory_, input, output, input_dimensions, output_dimensions, flags);
+  wrote(output, output_bytes);
   forget_textures(output, output_bytes);
 }
 
@@ -3746,12 +3789,10 @@ bool Renderer::gpu_transfer(uint32_t input, uint32_t output, uint32_t input_dime
   pictures_.push_back({output, bytes, out, scaled, flip});
   if (between_ && copy_width == 240 && copy_height == 400) keep_frame(output, bytes, &s, shown); // the top screen's
   else if (between_) keep_stored(s, shown, out);
-  std::vector<uint8_t> before;
-  if (const uint8_t* now = memory_.map(output, bytes)) before.assign(now, now + bytes);
-  Delivery delivery{output, bytes, out, 0, back, {}, std::move(before)};
+  if (on_pending && !kept) on_pending(output, bytes, true);
+  Delivery delivery{output, bytes, out, 0, back, {}, as_it_is(output, bytes)};
   if (back) delivery.mapped = start_reading(back, uint64_t{words} * 4);
   deliveries_.push_back(std::move(delivery));
-  if (on_pending && !kept) on_pending(output, bytes, true);
   // shortcut: a host that never reads its pictures back keeps so many on the way
   if (deliveries_.size() > kDeliveries) deliver(deliveries_.front().address, 1);
   return true;
@@ -3829,7 +3870,7 @@ void Renderer::deliver(uint32_t address, uint32_t size) {
     if (const auto* bytes = static_cast<const uint8_t*>(d.buffer.GetConstMappedRange(0, (d.size + 3) & ~3u))) {
       if (uint8_t* to = memory_.map(d.address, d.size)) {
         // the console's engine wrote when the transfer ran: what the game wrote there since is newer, kept
-        if (d.before.size() != d.size || std::memcmp(to, d.before.data(), d.size) == 0) std::memcpy(to, bytes, d.size);
+        if (d.before.size() != d.size || d.before.same(to)) std::memcpy(to, bytes, d.size);
         else {
           ++stats_.stores_merged;
           for (uint32_t k = 0; k < d.size; ++k)
@@ -3840,6 +3881,7 @@ void Renderer::deliver(uint32_t address, uint32_t size) {
           if (uint8_t* b = memory_.map(d.address + k, 1)) *b = bytes[k];
     }
     d.buffer.Unmap();
+    wrote(d.address, d.size);
     const uint32_t done_address = d.address, done_size = d.size;
     deliveries_.erase(deliveries_.begin() + static_cast<std::ptrdiff_t>(i));
     if (on_pending) on_pending(done_address, done_size, false);
@@ -3895,6 +3937,7 @@ void Renderer::texture_copy(uint32_t input, uint32_t output, uint32_t size, uint
     write_back(output, copy_span(size, output_gap), true);
   }
   picanative::texture_copy(memory_, input, output, size, input_gap, output_gap);
+  wrote(output, copy_span(size, output_gap));
   forget_textures(output, copy_span(size, output_gap));
 }
 
@@ -3904,7 +3947,7 @@ void Renderer::sync(uint32_t address, uint32_t size) {
 }
 
 void Renderer::before_cpu_write(uint32_t address, uint32_t size) {
-  if (!cached_) return;
+  if (!cached_ || listing_) return; // (by a host's own operation, in the middle of a list: nothing can be sent there)
   doing_ = {"write", {address, size}};
   write_back(address, size, true);
   forget_textures(address, size);

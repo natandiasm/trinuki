@@ -47,6 +47,13 @@ PN_API void pn_cpu_wrote(pn_engine* engine, uint32_t address, uint32_t size);
    at once, so a host that sees the CPU write there first calls pn_cpu_wrote (with surfaces cached) */
 typedef void (*pn_pending_fn)(void* user, uint32_t address, uint32_t size, int pending);
 PN_API void pn_set_pending_hook(pn_engine* engine, pn_pending_fn hook, void* user);
+/* a host that can watch memory: asked for a range, it tells of every write there from then on before it happens
+   (pn_cpu_wrote, where something is pending), its own writes included. Returned: a number that grows whenever anything
+   there may have been written since it was asked last; 0, it cannot tell. The engine then keeps no copy of memory to
+   compare with, and does not read again what is the same. Called with the engine's lock: it must not ask for another
+   that a thread waiting for the engine may hold */
+typedef uint64_t (*pn_watch_fn)(void* user, uint32_t address, uint32_t size);
+PN_API void pn_set_watch_hook(pn_engine* engine, pn_watch_fn hook, void* user);
 
 /* a host that does a game's graphics library natively puts marks in the game's command lists in place of the
    commands the library made (register 0x2F0, which the PICA200 has not): each one met calls this, in the list's
