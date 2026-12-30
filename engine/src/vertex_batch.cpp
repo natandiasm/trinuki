@@ -554,7 +554,7 @@ Straight straight(const Program& program, const Decided& decided, uint64_t outpu
   if (!path.follow(program.code, program.entry, decided.booleans, decided.integers, outputs, true)) return out;
   Writer writer(path, outputs);
   out.text = writer.make();
-  out.inputs = writer.inputs, out.there = true;
+  out.inputs = writer.inputs, out.leaner = writer.leaner, out.there = true;
   return out;
 }
 

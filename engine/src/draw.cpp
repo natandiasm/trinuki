@@ -648,7 +648,7 @@ std::vector<uint32_t> Config::key() const {
   if (const uint32_t more = features()) k.insert(k.end(), {0x4D4F5245u, more});
   if (straight) k.insert(k.end(), {booleans, integers[0], integers[1], integers[2], integers[3]});
   k.insert(k.end(), {proctex, proctex_coord, proctex_mode, proctex_lut,
-                     proctex_offset, general ? 1u : worked ? 2u : straight ? 3u : 0u});
+                     proctex_offset, general ? 1u : worked ? 2u : straight ? leaner ? 4u : 3u : 0u});
   return k;
 }
 
@@ -1311,7 +1311,7 @@ Config Config::as_worked() const {
   std::fill(std::begin(w.output_map), std::end(w.output_map), 0u);
   std::fill(std::begin(w.loader_fields), std::end(w.loader_fields), 0u);
   w.fields.clear();
-  w.straight = false, w.booleans = 0, std::fill(std::begin(w.integers), std::end(w.integers), 0u);
+  w.straight = w.leaner = false, w.booleans = 0, std::fill(std::begin(w.integers), std::end(w.integers), 0u);
   w.worked = true;
   return w;
 }

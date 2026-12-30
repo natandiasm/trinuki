@@ -41,13 +41,22 @@ uint64_t hash_shape(const uint8_t* data, size_t size) {
 
 } // namespace
 
+// An array's vertices one after the other, each on 4 bytes: a game packs them (22 bytes, 70), and the vertex stage then
+// read two words and shifted them for each it needed, a fifth of its work
+uint32_t Vertices::apart() const { return stride % 4 == 0 ? stride : align_up(each, 4); }
+uint32_t Vertices::spread_size() const { return align_up((count - 1) * apart() + each, 4); }
+void Vertices::spread(const uint8_t* from, uint8_t* to) const {
+  if (stride % 4 == 0) { std::memcpy(to, from, size()); return; }
+  for (uint32_t i = 0; i < count; ++i, from += stride, to += apart()) std::memcpy(to, from, each);
+}
+
 // where an array is in the shapes' buffer, or UINT32_MAX: to be copied into the arena
-uint32_t Renderer::shape_at(uint32_t address, uint32_t size) {
+uint32_t Renderer::shape_at(const Vertices& of) {
   static const bool off = std::getenv("PN_NO_SHAPES") != nullptr;
   if (off) return UINT32_MAX;
-  const uint32_t aligned = address & ~3u, lead = address - aligned, total = align_up(size + lead, 4);
-  Shape& s = shapes_[uint64_t{aligned} << 32 | total];
-  if (s.round == round_) return s.at == UINT32_MAX ? s.at : s.at + lead; // memory does not change while a list runs
+  const uint32_t aligned = of.address & ~3u, lead = of.address - aligned, total = align_up(of.size() + lead, 4);
+  Shape& s = shapes_[of];
+  if (s.round == round_) return s.at; // memory does not change while a list runs
   if (s.wait > round_) return UINT32_MAX;
   const uint8_t* bytes = memory_.map(aligned, total);
   if (!bytes) return UINT32_MAX;
@@ -60,13 +69,13 @@ uint32_t Renderer::shape_at(uint32_t address, uint32_t size) {
     return UINT32_MAX;
   }
   s.changes = 0;
-  if (s.at != UINT32_MAX) return s.at + lead;
-  const uint32_t at = shapes_sent_ + static_cast<uint32_t>(shapes_added_.size()), room = align_up(total, 16);
+  if (s.at != UINT32_MAX) return s.at;
+  const uint32_t at = shapes_sent_ + static_cast<uint32_t>(shapes_added_.size()), room = align_up(of.spread_size(), 16);
   if (!shapes_size_) shapes_size_ = kFirst, shapes_since_ = round_;
   if (at + room > shapes_size_ || shapes_.size() > 1u << 15) return shapes_full_ = true, UINT32_MAX;
-  shapes_added_.insert(shapes_added_.end(), bytes, bytes + total);
-  shapes_added_.resize(shapes_added_.size() + room - total, 0);
-  return (s.at = at) + lead;
+  shapes_added_.resize(shapes_added_.size() + room, 0);
+  of.spread(bytes + lead, shapes_added_.data() + shapes_added_.size() - room);
+  return s.at = at;
 }
 
 void Renderer::send_shapes() {

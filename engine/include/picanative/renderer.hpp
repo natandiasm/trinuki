@@ -47,6 +47,22 @@
 // surfaces in step around them.
 namespace picanative {
 
+// an array of vertices in the console's memory, and as the vertex stage gets it (shapes.cpp)
+struct Vertices {
+  uint32_t address, stride, each, count; // `each`: the bytes of one, more or fewer than from one to the next
+  uint32_t size() const { return (count - 1) * stride + each; }
+  uint32_t apart() const; // from one to the next, on the GPU
+  uint32_t spread_size() const;
+  void spread(const uint8_t* from, uint8_t* to) const;
+  bool operator==(const Vertices&) const = default;
+  struct Hash {
+    size_t operator()(const Vertices& v) const {
+      const uint64_t h = (uint64_t{v.address} << 32 | v.count) * 0x9E3779B185EBCA87ull ^ (uint64_t{v.stride} << 32 | v.each) * 0xC2B2AE3D27D4EB4Full;
+      return static_cast<size_t>(h ^ h >> 29);
+    }
+  };
+};
+
 class Renderer {
 public:
   Renderer(gpu::Context& gpu, Memory& memory, bool cache_surfaces = false, bool trust_cpu_writes = false);
@@ -314,7 +330,7 @@ private:
   void send_vertices(const float* vertices, uint32_t bytes);
   wgpu::Buffer worked_; // the vertices they made for the submit under way
   wgpu::RenderPipeline pipeline(const draw::Config& config, const pica::ShaderUnit& vs, uint64_t milliseconds);
-  uint32_t arena_copy(uint32_t address, uint32_t size);
+  uint32_t arena_copy(const Vertices& of);
   uint32_t lookup_tables(const pica::State& state);
 
   gpu::Context& gpu_;
@@ -506,7 +522,7 @@ private:
   std::vector<uint8_t> arena_;      // vertex arrays and indices, byte-addressed
   std::vector<uint32_t> names_;     // record()'s: the vertices an index buffer names
   size_t arena_most_ = 0;           // the largest submit's since the last upkeep
-  std::unordered_map<uint64_t, uint32_t> arena_known_; // (address << 32 | bytes) -> where it is in the arena
+  std::unordered_map<Vertices, uint32_t, Vertices::Hash> arena_known_; // where they are in the arena
   // The vertex arrays found the same as the time before stay on the GPU, in a buffer only added to (shapes.cpp): most
   // of what a game draws has the shape it had in the last picture
   struct Shape {
@@ -516,10 +532,10 @@ private:
     uint32_t wait = 0;          // not looked at again before that one: its content keeps changing
     uint8_t changes = 0;        // times in a row
   };
-  uint32_t shape_at(uint32_t address, uint32_t size);
+  uint32_t shape_at(const Vertices& of);
   void send_shapes();
   void restart_shapes();
-  std::unordered_map<uint64_t, Shape> shapes_; // by (address << 32 | bytes)
+  std::unordered_map<Vertices, Shape, Vertices::Hash> shapes_;
   std::vector<uint8_t> shapes_added_;          // not sent yet
   wgpu::Buffer shapes_buffer_;
   uint32_t shapes_sent_ = 0, shapes_size_ = 0; // of the buffer: used, whole

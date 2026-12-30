@@ -31,7 +31,7 @@ public:
     }
     for (const Step& s : steps_)
       if (s.kind == Step::Compute) {
-        guard(apart_ && !s.all), compute(*s.i, s.mask, s.counter);
+        guard(apart_ && !s.all), compute(*s.i, s.mask, s.counter), endless(*s.i, s.mask, s.all);
       } else if (apart_) {
         guard(false), turn(s);
       }
@@ -45,11 +45,12 @@ public:
     return head.str() + out_.str();
   }
   uint32_t inputs = 0; // read, a bit each
+  bool leaner = false; // than with Instruction::exact alone
 
 private:
   const std::vector<Step>& steps_;
   std::ostringstream out_;
-  Ids used_;
+  Ids used_, endless_; // the registers' parts in the text; those that may hold an infinity where the program is
   int places_ = 0, temporaries_ = 0;
   bool apart_ = false, guarded_ = false;
   std::map<std::pair<int, int>, std::string> bones_; // the uniforms read by an address register, while it stays as it is
@@ -97,6 +98,34 @@ private:
     }
     return sign + bone + "." + p;
   }
+  bool may_end(const Operand& o, int part) const { return o.uniform || o.reg < 16 || !endless_[o.reg * 4u + o.part[part]]; }
+  // Instruction::exact is for a register anywhere in the program: 0 times infinity costs six steps for one, and the most of
+  // a program with bones is before the one reciprocal, of its normal. Here for each part, as far as the program has come
+  void endless(const Instruction& i, uint8_t mask, bool all) {
+    if (i.what >= Do::Cmp && i.what != Do::Mad) return;
+    if (i.what == Do::Mova) return;
+    const auto a = [&](int k) { return !may_end(i.a, k); };
+    const auto b = [&](int k) { return !may_end(i.b, k); };
+    Ids now;
+    for (int k = 0; k < 4; ++k) {
+      if (!(mask >> k & 1)) continue;
+      bool on = false;
+      switch (i.what) {
+      case Do::Rcp: case Do::Rsq: case Do::Ex2: case Do::Lg2: on = true; break;
+      case Do::Sge: case Do::Slt: break;
+      case Do::Mov: case Do::Flr: case Do::LitP: on = a(k); break;
+      case Do::Mad: on = a(k) || b(k) || !may_end(i.c, k); break;
+      case Do::Dp3: case Do::Dp4: case Do::Dph:
+        for (int n = 0; n < 4; ++n) on |= a(n) || b(n);
+        break;
+      default: on = a(k) || b(k);
+      }
+      const uint32_t id = i.to * 4u + static_cast<uint32_t>(k);
+      now.set(id, on);
+      if (all) endless_.reset(id);
+    }
+    endless_ |= now;
+  }
   void compute(const Instruction& i, uint8_t mask, int32_t counter) {
     const auto has = [&](int k) { return (mask >> k & 1) != 0; };
     const auto a = [&](int k) { return read(i.a, k, counter); };
@@ -104,7 +133,9 @@ private:
     const auto c = [&](int k) { return read(i.c, k, counter); };
     const auto product = [&](int k) {
       const std::string x = a(k), y = b(k);
-      return i.exact ? "pmul1(" + x + ", " + y + ")" : x + " * " + y;
+      const bool exact = i.exact && !(may_end(i.a, k) && may_end(i.b, k));
+      leaner |= i.exact && !exact;
+      return exact ? "pmul1(" + x + ", " + y + ")" : x + " * " + y;
     };
     // all made before any is stored: an instruction may read what it writes
     std::vector<std::pair<std::string, std::string>> made; // where to, what

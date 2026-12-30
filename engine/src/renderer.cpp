@@ -546,25 +546,26 @@ void Renderer::make_room(std::vector<uint8_t>& array, size_t more) {
   array.reserve(std::max(array.size() + more, array.capacity() * 2));
 }
 
-uint32_t Renderer::arena_copy(uint32_t address, uint32_t size) {
-  // from a word boundary, so the shader reads whole words; the return is
-  // where `address` lands in the arena
-  const uint32_t aligned = address & ~3u, lead = address - aligned, total = align_up(size + lead, 4);
+uint32_t Renderer::arena_copy(const Vertices& of) {
+  // on a word boundary each vertex, so the shader reads whole words
+  const uint32_t total = of.spread_size(), size = of.size();
   // the same range copied before in this list (one vertex array for many draws): that copy again; memory does
   // not change while a list runs (the CPU waits)
-  auto [known, added] = arena_known_.try_emplace(uint64_t{aligned} << 32 | total, 0u);
-  if (!added) return known->second + lead;
+  auto [known, added] = arena_known_.try_emplace(of, 0u);
+  if (!added) return known->second;
   const uint32_t at = static_cast<uint32_t>(arena_.size());
   known->second = at;
   make_room(arena_, total);
-  if (const uint8_t* bytes = memory_.map(aligned, total)) {
-    arena_.insert(arena_.end(), bytes, bytes + total);
+  arena_.resize(arena_.size() + total, 0);
+  if (const uint8_t* bytes = memory_.map(of.address, size)) {
+    of.spread(bytes, arena_.data() + at);
   } else {
-    arena_.resize(arena_.size() + total, 0);
-    for (uint32_t i = 0; i < total; ++i)
-      if (const uint8_t* b = memory_.map(aligned + i, 1)) arena_[at + i] = *b;
+    std::vector<uint8_t> found(size, 0);
+    for (uint32_t i = 0; i < size; ++i)
+      if (const uint8_t* b = memory_.map(of.address + i, 1)) found[i] = *b;
+    of.spread(found.data(), arena_.data() + at);
   }
-  return at + lead;
+  return at;
 }
 
 uint32_t Renderer::lookup_tables(const pica::State& state) {
@@ -1886,7 +1887,7 @@ void Renderer::go_straight(draw::Config& c, const pica::ShaderUnit& vs) {
   const vertex_batch::Decided decided = vertex_batch::decides(*program_for(c.program, vs), vs);
   c.booleans = decided.booleans, std::memcpy(c.integers, decided.integers, sizeof c.integers);
   const vertex_batch::Straight& s = written(c, vs);
-  c.straight = s.there;
+  c.straight = s.there, c.leaner = s.leaner;
   if (s.there) c.forget_inputs(s.inputs);
   else c.booleans = 0, std::fill(std::begin(c.integers), std::end(c.integers), 0u);
 }
@@ -2287,9 +2288,12 @@ void Renderer::record(const pica::State& state, bool indexed, const std::vector<
   } else if (!immediate) {
     low = r[0x22A], high = low + count - 1;
   }
-  const auto array = [&](size_t l, auto&& place) {
+  const auto vertices_of = [&](size_t l) {
     const auto& loader = layout.loaders[l];
-    return (this->*place)(layout.base + loader.offset + low * loader.stride, (high - low) * loader.stride + loader.size);
+    return Vertices{layout.base + loader.offset + low * loader.stride, loader.stride, loader.size, high - low + 1};
+  };
+  const auto array = [&](size_t l, auto&& place) {
+    return (this->*place)(vertices_of(l));
   };
   // on the GPU already, or copied; all of a draw's from one buffer
   uint32_t places[12];
@@ -2300,8 +2304,8 @@ void Renderer::record(const pica::State& state, bool indexed, const std::vector<
     const auto& loader = layout.loaders[l];
     const uint32_t at = d.shapes ? places[l] : array(l, &Renderer::arena_copy);
     du.loaders[l][0] = at;
-    if (at % 4 == 0 && loader.stride % 4 == 0 && l < 12 && config.loader_fields[l]) config.aligned |= 1u << l;
-    du.loaders[l][1] = loader.stride;
+    if (l < 12 && config.loader_fields[l]) config.aligned |= 1u << l;
+    du.loaders[l][1] = vertices_of(l).apart();
     du.loaders[l][2] = loader.size;
   }
   // the vertices of each triangle, counted from the first one copied: a list in order needs none

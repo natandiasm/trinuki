@@ -77,7 +77,7 @@ struct Config {
   bool worked = false;
   // the vertex program written out for the booleans and integers its draws have (vertex_batch::straight), a tenth of what
   // the whole of it is to compile and to run
-  bool straight = false;
+  bool straight = false, leaner = false;
   uint32_t booleans = 0, integers[4] = {};
 
   uint32_t features() const {

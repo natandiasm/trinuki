@@ -29,7 +29,7 @@ Decided decides(const Program& program, const pica::ShaderUnit& unit);
 // and the uniforms (vsu), with pmul1, pmax1, pmin1 and cu, and leave the outputs asked for in o0x to o15w.
 // outputs: a bit for each part of the 16. Not there: a program that cannot be followed
 struct Straight {
-  bool there = false;
+  bool there = false, leaner = false; // leaner: than its text was at first (the pipelines' key)
   std::string text;
   uint32_t inputs = 0;
 };
