@@ -305,6 +305,7 @@ struct pn_window {
   wgpu::Future handed{};                      // as `sent`, of the picture given to the queue's thread last; and what that took
   double handing = 0;
   wgpu::Future sent{};                        // the GPU's work up to the last picture shown
+  wgpu::Future older{};                       // and up to the one before it
   int extra = 0, rests = 0, late = 0, good = 0; // times it stopped; turns missed or before that work was done, less the others; in time since
   // where showing the pictures spends its time, in seconds
   struct Spent {
@@ -764,7 +765,11 @@ bool wait_for_gpu(pn_window* w) {
       locked += now - asked;
       handed(w);
       w->spent.tell(now);
-      if (!w->sent.id || now - from > kLongest || w->engine->gpu.queue.between([&] { return w->engine->gpu.instance.WaitAny(w->sent, 0) == wgpu::WaitStatus::Success; })) {
+      // two pictures on their way, not one: the GPU, waited for before this thread drew the next, rested half the time
+      // (Luigi's Mansion 2 on an Adreno 619). PN_IN_FLIGHT=1: one
+      static const bool one = std::getenv("PN_IN_FLIGHT") && std::atoi(std::getenv("PN_IN_FLIGHT")) == 1;
+      const wgpu::Future& done = one ? w->sent : w->older;
+      if (!done.id || now - from > kLongest || w->engine->gpu.queue.between([&] { return w->engine->gpu.instance.WaitAny(done, 0) == wgpu::WaitStatus::Success; })) {
         if (behind) ++w->spent.behind, w->spent.gpu += now - from, w->spent.locked += locked, w->spent.longest = std::max(w->spent.longest, now - from);
         // without what this thread waited for the engine: taken for the GPU's, a busy processor had objects left out
         // (Renderer::spare_gpu) and more compilers at work
@@ -791,7 +796,7 @@ void hand_over(pn_window* w, double asked, double acquired, double drawn) {
 // what the last hand_over came to, the queue settled
 void handed(pn_window* w) {
   if (!w->handed.id) return;
-  w->sent = std::exchange(w->handed, {});
+  w->older = std::exchange(w->sent, std::exchange(w->handed, {}));
   w->engine->renderer->gpu_took(std::exchange(w->waited, 0) + w->handing);
   w->spent.handing += w->handing;
 }
@@ -880,7 +885,7 @@ void pn_window_present(pn_window* w, const pn_screen screens[2]) {
     if (w->good >= 600) w->rest = 2;
     if (!rests && w->late >= 6) {
       w->resting_until = w->shown_time + w->rest, w->rest = std::min(w->rest * 2, 64.0);
-      w->late = w->good = 0, w->sent = {};
+      w->late = w->good = 0, w->sent = w->older = {};
       if (++w->rests <= 3)
         std::fprintf(stderr, "[picanative] no time for pictures between the game's: none for %.0f s\n", w->resting_until - w->shown_time);
     }
