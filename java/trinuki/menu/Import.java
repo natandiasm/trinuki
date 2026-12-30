@@ -419,7 +419,9 @@ abstract class Import {
       if (!aboutClear) {
         place(0x200, 0xA00, 1, first);
         about = chunk(0x200, 0x400).array();
-        if (!same(about, 0x160)) {
+        // changed after the game was made (some tools do: a region, a save's name), but the game's own: Azahar runs it too
+        boolean ours = ByteBuffer.wrap(about).order(ByteOrder.LITTLE_ENDIAN).getLong(0x200) == h.getLong(0x118);
+        if (!same(about, 0x160) && !ours) {
           // the wrong key, or a description changed after the game was made: its list of files tells them apart
           if (!tableClear) {
             place(exefs, exefs + 0x200, 2, first);
