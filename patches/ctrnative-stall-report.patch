@@ -1,0 +1,91 @@
+diff -ru ../src/host/kernel.cpp src/host/kernel.cpp
+--- a/src/host/kernel.cpp	2026-12-30 23:19:56.119396707 +0000
++++ b/src/host/kernel.cpp	2026-12-30 23:20:16.860100207 +0000
+@@ -2154,6 +2154,8 @@
+       char key[64];
+       std::snprintf(key, sizeof key, "%s %04x from %08x", service.c_str(), command[0] >> 16, r[14]);
+       if (stats) ++requests_[key];
++      Asked& a = asked_[asked_at_++ % std::size(asked_)];
++      std::strncpy(a.service, service.c_str(), sizeof a.service - 1), a.command = command[0], a.thread = self.id, a.lr = r[14];
+       // CTRN_LOG_IPC=1: every request as it goes (what a game that stops was asking last)
+       // (CTRN_LOG_IPC=all: GPU, DSP and file requests too)
+       static const char* log_ipc = std::getenv("CTRN_LOG_IPC");
+@@ -2953,3 +2955,41 @@
+ }
+ 
+ } // namespace host
++
++namespace host {
++
++void Kernel::stall_report(double seconds) {
++  auto held = try_lock();
++  for (int i = 0; i < 100 && !held.owns_lock(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1)), held = try_lock();
++  std::printf("[stall] no picture for %.0f s%s; the threads:\n", seconds, held.owns_lock() ? "" : " (the kernel busy: read as it is)");
++  static const char* const states[] = {"ready", "running", "sleeping", "waiting", "waiting on an address", "dead"};
++  static const char* const kinds[] = {"thread", "event", "mutex", "semaphore", "timer", "arbiter", "shared memory", "session", "port", "process", "limit"};
++  for (const auto& t : threads_) {
++    if (!t || t->state == Thread::State::Dead) continue;
++    std::string on;
++    for (const auto& o : t->waiting) {
++      if (!o) continue;
++      if (!on.empty()) on += t->wait_all ? " and " : " or ";
++      on += kinds[static_cast<int>(o->kind)];
++      if (o->kind == Object::Kind::Session || o->kind == Object::Kind::Port) on += " " + static_cast<const Session&>(*o).name;
++      if (o->kind == Object::Kind::Event || o->kind == Object::Kind::Timer) on += static_cast<const Event&>(*o).signaled ? " (set)" : "";
++      if (o->kind == Object::Kind::Mutex) on += static_cast<const Mutex&>(*o).owner ? " (held by " + std::to_string(static_cast<const Mutex&>(*o).owner->id) + ")" : "";
++    }
++    if (t->state == Thread::State::WaitArbiter) {
++      char a[32];
++      std::snprintf(a, sizeof a, "%08x", t->arbiter_address);
++      on = a;
++    }
++    std::printf("[stall]   thread %u, priority %d, core %d: %s%s%s; last svc %02x, last code %08x%s\n", t->id, t->priority, t->core,
++                states[static_cast<int>(t->state)], on.empty() ? "" : " ", on.c_str(), t->last_svc, t->last_pc,
++                t->spins ? (" (spinning at " + std::to_string(t->spins) + " times)").c_str() : "");
++  }
++  std::printf("[stall] the last requests, oldest first:\n");
++  for (uint32_t i = 0; i < std::size(asked_); ++i) {
++    const Asked& a = asked_[(asked_at_ + i) % std::size(asked_)];
++    if (a.service[0]) std::printf("[stall]   %s %08x (thread %u, from %08x)\n", a.service, a.command, a.thread, a.lr);
++  }
++  std::fflush(stdout);
++}
++
++} // namespace host
+diff -ru ../src/host/kernel.hpp src/host/kernel.hpp
+--- a/src/host/kernel.hpp	2026-12-30 23:19:56.116717431 +0000
++++ b/src/host/kernel.hpp	2026-12-30 23:20:16.857493878 +0000
+@@ -349,6 +349,14 @@
+   Clock::time_point timer_due() const;       // the earliest set timer's time, as a waiting thread's deadline
+   std::map<std::pair<uint32_t, uint32_t>, uint64_t> svc_sites_;
+   std::map<std::string, uint64_t> requests_;
++  // the last requests to services, for a game that stops (stall_report)
++  struct Asked { char service[12]; uint32_t command, thread, lr; };
++  Asked asked_[24] = {};
++  uint32_t asked_at_ = 0; // under the lock
++public:
++  // what each thread was doing, and the last requests: a game that shows no picture for seconds (main.cpp)
++  void stall_report(double seconds);
++private:
+   std::shared_ptr<Object> process_ = std::make_shared<Simple>(Object::Kind::Process);
+   Clock::time_point start_ = Clock::now();
+   bool virtual_ = false;
+diff -ru ../src/host/main.cpp src/host/main.cpp
+--- a/src/host/main.cpp	2026-12-30 23:19:56.127821084 +0000
++++ b/src/host/main.cpp	2026-12-30 23:20:49.535834319 +0000
+@@ -2266,6 +2266,15 @@
+ #endif
+         // a window over two seconds long: the app was in the background, or a menu was open
+         const int fps = seconds < 2.0 ? governor.window(steps_hz, shown_hz, display_hz) : before;
++        // no picture for 4 s in a row, the app in front: what the game was doing, once for each stop
++        static double stopped = 0;
++        static bool told = false;
++        if (seconds < 2.0 && shown_hz < 0.5 && steps_hz < 0.5) stopped += seconds;
++        else stopped = 0, told = false;
++        static bool asked_once = std::getenv("CTRN_STALL_REPORT") != nullptr; // set: one at the start, to see it
++        const bool once = asked_once;
++        asked_once = false;
++        if (once || (stopped >= 4.0 && !told)) told = told || stopped >= 4.0, kernel.stall_report(stopped);
+         static const bool rates = std::getenv("CTRN_SHOW_RATES") != nullptr;
+         if (rates || fps != before) {
+           std::printf("[fps] shown %.1f/s, the game %.1f/s, asked %d, limit %d, display %.1f%s\n", shown_hz, steps_hz, before,
