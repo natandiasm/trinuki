@@ -306,7 +306,7 @@ void execute(const Program& program, const Uniforms& u, Batch& s, uint32_t live,
   finish();
 }
 
-// the inputs of `count` vertices from `first` on, as kGeneralVertex reads them
+// the inputs of `count` vertices from `first` on, as draw::fill_general lays them out
 void fetch(const Work& w, const draw::DrawUniforms& du, uint32_t first, uint32_t count, Wide* v) {
   for (uint32_t i = 0; i < 16; ++i) {
     const uint32_t f = i < 12 ? du.loaders[i][3] : du.loaders[i - 12][2];

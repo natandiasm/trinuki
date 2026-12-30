@@ -71,7 +71,6 @@ struct Config {
   // the vertices' layout and the fragment stage read from the draw's uniforms (DrawUniforms::general) rather than written
   // out for it: one shader for all a program's draws, slower to run, there while the draw's own compiles or where a driver cannot compile that one
   bool general = false;
-  bool apart = false; // of a general one: outputs that go together lie in different registers
   // The vertex program takes a phone's compiler ten times as long as the rest, for every pipeline it is in. So that a
   // new draw is there soon, the processor can run it before the pass (vertex_batch.hpp), and the pipeline then reads
   // what it made: the same picture
@@ -82,7 +81,9 @@ struct Config {
   }
   bool layered() const { return texture0_type == 1 || texture0_type == 4; } // unit 0's texture has the cube's six faces
   bool can_be_general() const { return proctex == 0; }
-  bool can_be_worked() const { return can_be_general() && !shadow_map; }
+  // a shadow map's draw that can only put its depth there, whatever its textures hold: the constants of its stages say so,
+  // or they and (dark) vertices without green
+  bool only_depth(const float (*constants)[4], bool dark) const;
   Config as_worked() const;  // its own fragment stage, whatever the program and the vertices' layout
   Config as_general() const; // the draws the same general pipeline can do have the same one
   std::vector<uint32_t> key() const;

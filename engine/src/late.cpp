@@ -1,0 +1,331 @@
+// What the GPU made and memory does not have yet, moved about without a wait. A game that puts a picture through copies
+// and transfers of its own (an effect over the screen) would have the processor wait for the GPU at each of them; here
+// the GPU does them too, on the bytes as memory would hold them, each result a delivery that memory gets if the
+// processor ever reads there. PN_NO_LATE=1: they wait.
+#include "renderer_parts.hpp"
+
+#include <algorithm>
+#include <cstdlib>
+#include <cstring>
+
+namespace picanative {
+namespace {
+
+bool overlap(uint32_t a, uint32_t a_size, uint32_t b, uint32_t b_size) { return a < b + b_size && b < a + a_size; }
+
+// the bytes of memory, as color.cpp and transfer.cpp read and write them
+constexpr const char* kBytesWgsl = R"(
+@group(0) @binding(0) var<storage, read> src: array<u32>;
+@group(0) @binding(1) var<storage, read_write> dst: array<u32>;
+struct Parameters { a: vec4u, b: vec4u, c: vec4u };
+@group(0) @binding(2) var<uniform> p: Parameters;
+fn half_word(at: u32) -> u32 { return (src[at >> 2u] >> ((at & 2u) * 8u)) & 0xFFFFu; }
+fn byte_at(at: u32) -> u32 { return (src[at >> 2u] >> ((at & 3u) * 8u)) & 0xFFu; }
+fn e4(v: u32) -> u32 { return (v & 15u) * 17u; }
+fn e5(v: u32) -> u32 { let q = v & 31u; return (q << 3u) | (q >> 2u); }
+fn e6(v: u32) -> u32 { let q = v & 63u; return (q << 2u) | (q >> 4u); }
+fn size_of(format: u32) -> u32 { return select(2u, 4u - format, format <= 1u); }
+fn decoded(format: u32, at: u32) -> vec4u {
+  switch format {
+    case 0u: { let v = src[at >> 2u]; return vec4u(v >> 24u, (v >> 16u) & 255u, (v >> 8u) & 255u, v & 255u); }
+    case 1u: { return vec4u(byte_at(at + 2u), byte_at(at + 1u), byte_at(at), 255u); }
+    case 2u: { let v = half_word(at); return vec4u(e5(v >> 11u), e6(v >> 5u), e5(v), 255u); }
+    case 3u: { let v = half_word(at); return vec4u(e5(v >> 11u), e5(v >> 6u), e5(v >> 1u), (v & 1u) * 255u); }
+    default: { let v = half_word(at); return vec4u(e4(v >> 12u), e4(v >> 8u), e4(v >> 4u), e4(v)); }
+  }
+}
+fn encoded(c: vec4u, format: u32) -> u32 {
+  switch format {
+    case 0u: { return c.a | (c.b << 8u) | (c.g << 16u) | (c.r << 24u); }
+    case 1u: { return c.b | (c.g << 8u) | (c.r << 16u); }
+    case 2u: { return ((c.r >> 3u) << 11u) | ((c.g >> 2u) << 5u) | (c.b >> 3u); }
+    case 3u: { return ((c.r >> 3u) << 11u) | ((c.g >> 3u) << 6u) | ((c.b >> 3u) << 1u) | (c.a >> 7u); }
+    default: { return ((c.r >> 4u) << 12u) | ((c.g >> 4u) << 8u) | ((c.b >> 4u) << 4u) | (c.a >> 4u); }
+  }
+}
+// where a pixel is among the others of a picture of tiles, and which one is there
+fn in_tiles(x: u32, y: u32, width: u32) -> u32 {
+  let m = (x & 1u) | ((y & 1u) << 1u) | ((x & 2u) << 1u) | ((y & 2u) << 2u) | ((x & 4u) << 2u) | ((y & 4u) << 3u);
+  return ((y >> 3u) * (width >> 3u) + (x >> 3u)) * 64u + m;
+}
+fn of_tiles(i: u32, width: u32) -> vec2u {
+  let tile = i >> 6u;
+  return vec2u((tile % (width >> 3u)) * 8u + ((i & 1u) | ((i >> 1u) & 2u) | ((i >> 2u) & 4u)),
+               (tile / (width >> 3u)) * 8u + (((i >> 1u) & 1u) | ((i >> 2u) & 2u) | ((i >> 3u) & 4u)));
+}
+// a surface's texels, from its memory. a: where it starts, its width, its height, its format; b: words a line, scale
+@compute @workgroup_size(8, 8) fn load(@builtin(global_invocation_id) id: vec3u) {
+  if (id.x >= p.a.y * p.b.y || id.y >= p.a.z * p.b.y) { return; }
+  let at = p.a.x + in_tiles(id.x / p.b.y, id.y / p.b.y, p.a.y) * size_of(p.a.w);
+  let c = decoded(p.a.w, at);
+  dst[id.y * p.b.x + id.x] = c.r | (c.g << 8u) | (c.b << 16u) | (c.a << 24u);
+}
+// a display transfer. a: where the input starts, its width, its format, in tiles or not; b: the output's width, height,
+// format, in tiles or not; c: input pixels across and down for each, upside down, words
+@compute @workgroup_size(64) fn move_picture(@builtin(global_invocation_id) id: vec3u) {
+  let i = id.y * 65535u * 64u + id.x;
+  if (i >= p.c.w) { return; }
+  let size = size_of(p.b.z);
+  let origin = size_of(p.a.z);
+  var word = 0u;
+  var last = 0xFFFFFFFFu;
+  var value = 0u;
+  for (var k = 0u; k < 4u; k++) {
+    let at = i * 4u + k;
+    let pixel = at / size;
+    if (pixel >= p.b.x * p.b.y) { break; }
+    if (pixel != last) {
+      last = pixel;
+      var place = vec2u(pixel % p.b.x, pixel / p.b.x);
+      if (p.b.w != 0u) { place = of_tiles(pixel, p.b.x); }
+      if (p.c.z != 0u) { place.y = p.b.y - 1u - place.y; }
+      var sum = vec4u(0u);
+      for (var dy = 0u; dy < p.c.y; dy++) {
+        for (var dx = 0u; dx < p.c.x; dx++) {
+          let x = place.x * p.c.x + dx;
+          let y = place.y * p.c.y + dy;
+          var n = y * p.a.y + x;
+          if (p.a.w != 0u) { n = in_tiles(x, y, p.a.y); }
+          sum += decoded(p.a.z, p.a.x + n * origin);
+        }
+      }
+      let count = p.c.x * p.c.y;
+      value = encoded((sum + vec4u(count / 2u)) / vec4u(count), p.b.z);
+    }
+    word |= ((value >> ((at % size) * 8u)) & 0xFFu) << (k * 8u);
+  }
+  dst[i] = word;
+}
+// a texture copy. a: where the input starts, its line, what it skips after each, words; b: the output's line and skip
+@compute @workgroup_size(64) fn move_lines(@builtin(global_invocation_id) id: vec3u) {
+  let i = id.y * 65535u * 64u + id.x;
+  if (i >= p.a.w) { return; }
+  let at = i * 4u;
+  let origin = p.a.x + at + at / p.a.y * p.a.z;
+  let to = at + at / p.b.x * p.b.y;
+  dst[to >> 2u] = src[origin >> 2u];
+}
+)";
+
+} // namespace
+
+bool Renderer::late_can() const {
+  static const bool never = std::getenv("PN_NO_LATE") != nullptr;
+  return cached_ && !never;
+}
+
+// something the GPU made is what a range holds, and memory does not have it
+bool Renderer::late_in(uint32_t address, uint32_t size) const {
+  for (const Delivery& d : deliveries_)
+    if (overlap(address, size, d.address, d.size)) return true;
+  for (const auto& [key, s] : surfaces_)
+    if (s->drawn && overlap(address, size, s->address, s->bytes())) return true;
+  return false;
+}
+
+// The deliveries over a range that is about to be written whole, less that range: what is left of each still to come.
+// False, and nothing done, when one cannot be cut there
+bool Renderer::cut(uint32_t address, uint32_t size) {
+  if (address % 4 || size % 4) return false;
+  for (const Delivery& d : deliveries_)
+    if (overlap(address, size, d.address, d.size) && (d.address % 4 || d.before.size() != d.size)) return false;
+  std::vector<Delivery> left;
+  for (size_t i = 0; i < deliveries_.size();) {
+    Delivery& d = deliveries_[i];
+    if (!overlap(address, size, d.address, d.size)) {
+      ++i;
+      continue;
+    }
+    const uint32_t end = d.address + d.size;
+    const auto keep = [&](uint32_t from, uint32_t to) {
+      const uint32_t skip = from - d.address;
+      left.push_back({from, to - from, d.picture, d.at + skip, {}, {}, {d.before.begin() + skip, d.before.begin() + (to - d.address)}});
+    };
+    if (d.address < address) keep(d.address, address);
+    if (address + size < end) keep(address + size, end);
+    if (d.buffer) gpu_.instance.WaitAny(d.mapped, 0);
+    if (on_pending) on_pending(d.address, d.size, false);
+    deliveries_.erase(deliveries_.begin() + static_cast<std::ptrdiff_t>(i));
+  }
+  for (Delivery& d : left) {
+    if (on_pending) on_pending(d.address, d.size, true);
+    deliveries_.push_back(std::move(d));
+  }
+  return true;
+}
+
+void Renderer::deliver_later(uint32_t address, uint32_t size, const wgpu::Buffer& buffer, std::vector<uint8_t> before) {
+  if (!cut(address, size)) deliver(address, size);
+  deliveries_.push_back({address, size, buffer, 0, {}, {}, std::move(before)});
+  if (on_pending) on_pending(address, size, true);
+  if (deliveries_.size() > kDeliveries) deliver(deliveries_.front().address, 1);
+}
+
+// what was drawn into a color buffer, as its memory will hold it: a delivery. False when only the processor can tell
+bool Renderer::store_late(Surface& s) {
+  const uint32_t bytes = s.bytes();
+  if (s.depth || s.address % 4 || bytes % 4 || s.width % 8 || s.height % 8 || s.before.size() != bytes) return false;
+  const uint8_t* now = memory_.map(s.address, bytes);
+  if (!now || std::memcmp(now, s.before.data(), bytes) != 0) return false; // the game wrote there meanwhile
+  submit({}); // the draws into it first
+  const auto format = static_cast<uint32_t>(s.format);
+  const Shown whole{s.width, s.height, format | format << 9 | 1u << 14 | scale_ << 26, bytes / 4};
+  const wgpu::CommandEncoder encoder = gpu_.device.CreateCommandEncoder();
+  const wgpu::Buffer out = transferred(encoder, s.texture, whole);
+  const wgpu::CommandBuffer commands = encoder.Finish();
+  gpu_.queue.Submit(1, &commands);
+  s.drawn = false;
+  if (s.pending && on_pending) on_pending(s.address, bytes, false);
+  s.pending = false;
+  deliver_later(s.address, bytes, out, std::move(s.before));
+  s.before.clear();
+  ++stats_.stores_late;
+  return true;
+}
+
+// The bytes a range holds now, on the GPU, from `at` on in the buffer returned; own: one nothing else reads, to write
+// into. Null when only the processor can tell
+wgpu::Buffer Renderer::gathered(uint32_t address, uint32_t size, uint32_t& at, bool own) {
+  at = 0;
+  const uint8_t* now = memory_.map(address, size);
+  if (!now || address % 4 || size % 4 || size == 0) return nullptr;
+  std::vector<Surface*> drawn;
+  for (auto& [key, s] : surfaces_)
+    if (s->drawn && overlap(address, size, s->address, s->bytes())) drawn.push_back(s.get());
+  for (size_t i = 0; i < drawn.size(); ++i)
+    for (size_t j = 0; j < i; ++j)
+      if (overlap(drawn[i]->address, drawn[i]->bytes(), drawn[j]->address, drawn[j]->bytes())) return nullptr;
+  for (Surface* s : drawn)
+    if (!store_late(*s)) return nullptr;
+  bool all = true; // memory has some of it
+  for (const Delivery& d : deliveries_) {
+    if (!overlap(address, size, d.address, d.size)) continue;
+    const uint32_t from = std::max(address, d.address), to = std::min(address + size, d.address + d.size);
+    if (d.address % 4 || d.size % 4 || d.before.size() != d.size || std::memcmp(now + (from - address), d.before.data() + (from - d.address), to - from) != 0) return nullptr;
+    if (from == address && to == address + size) all = false, at = d.at + (address - d.address);
+    if (!all && !own) return d.picture;
+  }
+  at = 0;
+  const wgpu::Buffer out = make_buffer(gpu_, now, size, wgpu::BufferUsage::Storage | wgpu::BufferUsage::CopySrc);
+  const wgpu::CommandEncoder encoder = gpu_.device.CreateCommandEncoder();
+  for (const Delivery& d : deliveries_) {
+    if (!overlap(address, size, d.address, d.size)) continue;
+    const uint32_t from = std::max(address, d.address), to = std::min(address + size, d.address + d.size);
+    encoder.CopyBufferToBuffer(d.picture, d.at + (from - d.address), out, from - address, (to - from + 3) & ~3u);
+  }
+  const wgpu::CommandBuffer commands = encoder.Finish();
+  gpu_.queue.Submit(1, &commands);
+  return out;
+}
+
+void Renderer::move_bytes(const wgpu::CommandEncoder& encoder, int what, const wgpu::Buffer& from, const wgpu::Buffer& to, const uint32_t (&parameters)[12], uint32_t across, uint32_t down) {
+  static constexpr const char* kEntries[3] = {"load", "move_picture", "move_lines"};
+  if (!bytes_pipelines_[what]) {
+    if (!bytes_module_) bytes_module_ = shader_module(gpu_, kBytesWgsl);
+    wgpu::ComputePipelineDescriptor cd{};
+    cd.compute.module = bytes_module_, cd.compute.entryPoint = kEntries[what];
+    bytes_pipelines_[what] = gpu_.device.CreateComputePipeline(&cd);
+  }
+  wgpu::BindGroupEntry e[3] = {};
+  e[0].binding = 0, e[0].buffer = from;
+  e[1].binding = 1, e[1].buffer = to;
+  e[2].binding = 2, e[2].buffer = make_buffer(gpu_, parameters, sizeof parameters, wgpu::BufferUsage::Uniform), e[2].size = sizeof parameters;
+  wgpu::BindGroupDescriptor group{};
+  group.layout = bytes_pipelines_[what].GetBindGroupLayout(0);
+  group.entryCount = 3, group.entries = e;
+  const wgpu::ComputePassEncoder pass = encoder.BeginComputePass();
+  pass.SetPipeline(bytes_pipelines_[what]);
+  pass.SetBindGroup(0, gpu_.device.CreateBindGroup(&group));
+  pass.DispatchWorkgroups(across, down);
+  pass.End();
+}
+
+namespace {
+wgpu::Buffer room(gpu::Context& gpu, uint64_t bytes) {
+  wgpu::BufferDescriptor bd{};
+  bd.size = bytes, bd.usage = wgpu::BufferUsage::Storage | wgpu::BufferUsage::CopySrc;
+  return gpu.device.CreateBuffer(&bd);
+}
+} // namespace
+
+// a color buffer from what its memory will hold
+bool Renderer::load_late(Surface& s) {
+  if (!late_can() || s.depth || s.width % 8 || s.height % 8 || !late_in(s.address, s.bytes())) return false;
+  uint32_t at = 0;
+  const wgpu::Buffer from = gathered(s.address, s.bytes(), at, false);
+  if (!from) return false;
+  const uint32_t w = s.width * scale_, h = s.height * scale_, row = align_up(w * 4, 256);
+  const wgpu::Buffer texels = room(gpu_, uint64_t{row} * h);
+  const wgpu::CommandEncoder encoder = gpu_.device.CreateCommandEncoder();
+  move_bytes(encoder, 0, from, texels, {at, s.width, s.height, static_cast<uint32_t>(s.format), row / 4, scale_}, (w + 7) / 8, (h + 7) / 8);
+  wgpu::TexelCopyBufferInfo source{};
+  source.buffer = texels, source.layout.bytesPerRow = row, source.layout.rowsPerImage = h;
+  wgpu::TexelCopyTextureInfo to{};
+  to.texture = s.texture;
+  const wgpu::Extent3D extent{w, h, 1};
+  encoder.CopyBufferToTexture(&source, &to, &extent);
+  const wgpu::CommandBuffer commands = encoder.Finish();
+  gpu_.queue.Submit(1, &commands);
+  s.loaded = true;
+  if (between_) keep_loaded(s);
+  ++s.version;
+  ++stats_.loads_late;
+  return true;
+}
+
+// a display transfer whose input memory does not have yet, all of its output written
+bool Renderer::transfer_late(uint32_t input, uint32_t output, uint32_t input_dimensions, uint32_t output_dimensions, uint32_t flags, uint32_t input_bytes, uint32_t output_bytes) {
+  if (!late_can() || output % 4 || output_bytes % 4 || !late_in(input, input_bytes)) return false;
+  const uint32_t downscale = flags >> 24 & 3, sx = downscale == 1 || downscale == 2 ? 2 : 1, sy = downscale == 2 ? 2 : 1;
+  const uint32_t in_width = input_dimensions & 0xFFFF, in_height = input_dimensions >> 16;
+  const uint32_t width = (output_dimensions & 0xFFFF) / sx, height = (output_dimensions >> 16) / sy;
+  const bool in_tiles = !(flags & 2), out_tiles = !in_tiles != ((flags & 0x20) != 0);
+  if ((in_tiles && (in_width % 8 || in_height % 8)) || (out_tiles && (width % 8 || height % 8))) return false;
+  const uint8_t* now = memory_.map(output, output_bytes);
+  uint32_t at = 0;
+  const wgpu::Buffer from = now ? gathered(input, input_bytes, at, false) : nullptr;
+  if (!from) return false;
+  write_back(output, output_bytes, true, true);
+  forget_textures(output, output_bytes);
+  const wgpu::Buffer out = room(gpu_, output_bytes);
+  const uint32_t words = output_bytes / 4, groups = (words + 63) / 64;
+  const wgpu::CommandEncoder encoder = gpu_.device.CreateCommandEncoder();
+  move_bytes(encoder, 1, from, out,
+             {at, in_width, static_cast<uint32_t>(transfer_format(flags >> 8)), in_tiles, width, height, static_cast<uint32_t>(transfer_format(flags >> 12)), out_tiles, sx, sy, flags & 1, words},
+             std::min(groups, 65535u), (groups + 65534) / 65535);
+  const wgpu::CommandBuffer commands = encoder.Finish();
+  gpu_.queue.Submit(1, &commands);
+  deliver_later(output, output_bytes, out, {now, now + output_bytes});
+  if (!out_tiles) pictures_.push_back({output, output_bytes, out, nullptr, false}); // to be shown from there
+  ++stats_.transfers_late;
+  return true;
+}
+
+// a texture copy from, or into the lines of, what memory does not have yet
+bool Renderer::copy_late(uint32_t input, uint32_t output, uint32_t size, uint32_t input_gap, uint32_t output_gap) {
+  if (!late_can() || size % 4 || input % 4 || output % 4) return false;
+  uint32_t in_line = (input_gap & 0xFFFF) * 16, in_skip = (input_gap >> 16) * 16;
+  uint32_t out_line = (output_gap & 0xFFFF) * 16, out_skip = (output_gap >> 16) * 16;
+  if (!in_line || !out_line) in_line = out_line = size, in_skip = out_skip = 0;
+  const auto span = [&](uint32_t line, uint32_t skip) { return size + (size - 1) / line * skip; };
+  const uint32_t in_span = span(in_line, in_skip), out_span = span(out_line, out_skip);
+  if (overlap(input, in_span, output, out_span) || !(late_in(input, in_span) || (out_span != size && late_in(output, out_span)))) return false;
+  const uint8_t* now = memory_.map(output, out_span);
+  uint32_t at = 0, start = 0;
+  const wgpu::Buffer from = now ? gathered(input, in_span, at, false) : nullptr;
+  if (!from) return false;
+  const wgpu::Buffer out = out_span == size ? room(gpu_, size) : gathered(output, out_span, start, true);
+  if (!out) return false;
+  write_back(output, out_span, true, true);
+  forget_textures(output, out_span);
+  const uint32_t words = size / 4, groups = (words + 63) / 64;
+  const wgpu::CommandEncoder encoder = gpu_.device.CreateCommandEncoder();
+  move_bytes(encoder, 2, from, out, {at, in_line, in_skip, words, out_line, out_skip}, std::min(groups, 65535u), (groups + 65534) / 65535);
+  const wgpu::CommandBuffer commands = encoder.Finish();
+  gpu_.queue.Submit(1, &commands);
+  deliver_later(output, out_span, out, {now, now + out_span});
+  ++stats_.copies_late;
+  return true;
+}
+
+} // namespace picanative

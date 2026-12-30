@@ -919,151 +919,6 @@ fn cast_shadow(place: vec2u, d: u32, green: u32) {
 
 } // namespace
 
-// The general vertex stage: the arrays' fields and the outputs' places come from the draw's uniforms too (the z and w of
-// its loaders, which nothing else reads: fill_general), so that one shader does for every layout a program is given.
-// w of 0-11 then z of 0-3: an input each; z of 4-9: four outputs' places each; z of 10: the picture upside down
-const char* kGeneralVertex = R"(fn component(a: u32, kind: u32) -> f32 {
-  let low = arena[a >> 2u] >> ((a & 3u) * 8u);
-  if (kind == 0u) { return f32(extractBits(bitcast<i32>(low), 0u, 8u)); }
-  if (kind == 1u) { return f32(low & 0xFFu); }
-  var bits = low;
-  if ((a & 3u) > select(0u, 2u, kind == 2u)) { bits = low | (arena[(a >> 2u) + 1u] << (32u - (a & 3u) * 8u)); }
-  if (kind == 2u) { return f32(extractBits(bitcast<i32>(bits), 0u, 16u)); }
-  return bitcast<f32>(bits);
-}
-var<private> outputs: array<vec4f, 16>;
-fn output(semantic: u32) -> f32 {
-  let place = (dr.loaders[4u + (semantic >> 2u)].z >> ((semantic & 3u) * 8u)) & 0xFFu;
-  if (place > 63u) { return 0.0; }
-  return outputs[place >> 2u][place & 3u];
-}
-@vertex fn vs(@builtin(vertex_index) vi: u32) -> VOut {
-  var v: array<vec4f, 16>;
-  for (var i = 0u; i < 16u; i++) {
-    var f = 0u;
-    if (i < 12u) { f = dr.loaders[i].w; } else { f = dr.loaders[i - 12u].z; }
-    if (f == 0u) {
-      v[i] = dr.defaults[i];
-      continue;
-    }
-    let array_of = dr.loaders[(f >> 20u) & 15u];
-    let at = array_of.x + vi * array_of.y + (f & 0xFFFFu);
-    let kind = (f >> 16u) & 3u;
-    let size = select(4u, 1u << (kind >> 1u), kind < 3u);
-    var value = vec4f(0.0, 0.0, 0.0, 1.0);
-    for (var k = 0u; k <= ((f >> 18u) & 3u); k++) { value[k] = component(at + k * size, kind); }
-    v[i] = value;
-  }
-  outputs = pica_vs(v);
-  let pos = vec4f(output(0u), output(1u), output(2u), output(3u));
-  var vout: VOut;
-  let y = dr.clip.z * pos.y + dr.clip.w * pos.w;
-  vout.position = vec4f(dr.clip.x * pos.x + dr.clip.y * pos.w, select(y, -y, dr.loaders[10].z != 0u), -pos.z, pos.w);
-  vout.color = vec4f(output(8u), output(9u), output(10u), output(11u));
-  vout.uv01 = vec4f(output(12u), output(13u), output(14u), output(15u));
-  vout.uv2 = vec2f(output(22u), output(23u));
-  vout.uv0w = output(16u);
-  vout.quaternion = vec4f(output(4u), output(5u), output(6u), output(7u));
-  vout.view = vec3f(output(18u), output(19u), output(20u));
-)";
-
-namespace {
-
-// The same without a loop or an array looked into by a number of the draw's: a phone's GPU keeps those in memory, and
-// three hundred draws a picture took it half a second. Only the inputs the program reads and the outputs it writes; an
-// output's parts that go together (a position, a color) come from one register, or the draw has the stage above
-const char* kStraightVertex = R"(fn an_input(f: u32, vi: u32, by_default: vec4f) -> vec4f {
-  if (f == 0u) { return by_default; }
-  let array_of = dr.loaders[(f >> 20u) & 15u];
-  let at = array_of.x + vi * array_of.y + (f & 0xFFFFu);
-  let kind = (f >> 16u) & 3u;
-  let last = (f >> 18u) & 3u;
-  let place = at >> 2u;
-  let shift = (at & 3u) * 8u;
-  // the words it lies in, those after the first only if it does
-  let words = (shift + (last + 1u) * select(select(8u, 16u, kind == 2u), 32u, kind == 3u) + 31u) >> 5u;
-  var a = vec4u(arena[place], 0u, 0u, 0u);
-  if (words > 1u) { a.y = arena[place + 1u]; }
-  if (words > 2u) {
-    a.z = arena[place + 2u];
-    if (words > 3u) { a.w = arena[place + 3u]; }
-  }
-  if (shift != 0u) {
-    var e = 0u;
-    if (words > 4u) { e = arena[place + 4u]; }
-    a = (a >> vec4u(shift)) | (vec4u(a.yzw, e) << vec4u(32u - shift));
-  }
-  var value = bitcast<vec4f>(a);
-  if (kind != 3u) {
-    // each part at the top of a word, then down with its sign or without
-    let small = select(a.xxxx << vec4u(24u, 16u, 8u, 0u), vec4u(a.x << 16u, a.x, a.y << 16u, a.y), kind == 2u);
-    let down = vec4u(select(24u, 16u, kind == 2u));
-    value = select(vec4f(bitcast<vec4<i32>>(small) >> down), vec4f(small >> down), kind == 1u);
-  }
-  return select(vec4f(0.0, 0.0, 0.0, 1.0), value, vec4u(0u, 1u, 2u, 3u) <= vec4u(last));
-}
-fn part(from_: vec4f, places: u32, nth: u32) -> f32 {
-  let p = (places >> (nth * 8u)) & 0xFFu;
-  return select(select(select(from_.x, from_.y, (p & 1u) != 0u), select(from_.z, from_.w, (p & 1u) != 0u), (p & 2u) != 0u), 0.0, p > 63u);
-}
-)";
-
-// the numbers a program's text looks into an array by, or all where one is not a number
-uint32_t indexed(const std::string& text, char array) {
-  uint32_t found = 0;
-  for (size_t at = text.find("pica_vs("); (at = text.find(std::string{array, '['}, at)) != std::string::npos; ++at) {
-    if (std::isalnum(static_cast<unsigned char>(text[at - 1])) || text[at - 1] == '_') continue;
-    if (!std::isdigit(static_cast<unsigned char>(text[at + 2]))) return 0xFFFF;
-    found |= 1u << (std::atoi(text.c_str() + at + 2) & 15);
-  }
-  return found;
-}
-
-std::string straight_vertex(const Config& c, const std::string& program) {
-  std::ostringstream w;
-  w << kStraightVertex << "@vertex fn vs(@builtin(vertex_index) vi: u32) -> VOut {\n  var v: array<vec4f, 16>;\n";
-  const uint32_t read = indexed(program, 'v'), written = indexed(program, 'o');
-  for (uint32_t i = 0; i < 16; ++i)
-    if (read >> i & 1)
-      w << "  v[" << i << "] = an_input(dr.loaders[" << (i < 12 ? i : i - 12) << (i < 12 ? "].w" : "].z") << ", vi, dr.defaults[" << i << "]);\n";
-  w << "  let o = pica_vs(v);\n";
-  // a group's register, by its first part's place
-  const auto group = [&](const char* name, int first) {
-    w << "  let " << name << "_at = dr.loaders[" << 4 + first / 4 << "].z >> " << first % 4 * 8 << "u;\n  var " << name << " = vec4f(0.0);\n";
-    for (uint32_t i = 0; i < 16; ++i)
-      if (written >> i & 1) w << "  " << name << " = select(" << name << ", o[" << i << "], ((" << name << "_at >> 2u) & 63u) == " << i << "u);\n";
-  };
-  const auto parts = [](const std::string& name, int count) {
-    std::string s;
-    for (int i = 0; i < count; ++i) s += (i ? ", part(" : "part(") + name + ", " + name + "_at, " + std::to_string(i) + "u)";
-    return s;
-  };
-  group("place", 0), group("turn", 4), group("color", 8), group("uv0", 12), group("uv1", 14), group("depth0", 16), group("view", 18), group("uv2", 22);
-  w << "  let pos = vec4f(" << parts("place", 4) << ");\n  var vout: VOut;\n"
-       "  let y = dr.clip.z * pos.y + dr.clip.w * pos.w;\n"
-       "  vout.position = vec4f(dr.clip.x * pos.x + dr.clip.y * pos.w, select(y, -y, dr.loaders[10].z != 0u), -pos.z, pos.w);\n"
-       "  vout.color = vec4f(" << parts("color", 4) << ");\n  vout.uv01 = vec4f(" << parts("uv0", 2) << ", " << parts("uv1", 2)
-    << ");\n  vout.uv2 = vec2f(" << parts("uv2", 2) << ");\n  vout.uv0w = " << parts("depth0", 1) << ";\n  vout.quaternion = vec4f("
-    << parts("turn", 4) << ");\n";
-  // (its three places lie in two words)
-  w << "  let view_more = dr.loaders[9].z;\n  vout.view = vec3f(part(view, view_at, 0u), part(view, view_at, 1u), part(view, view_more, 0u));\n";
-  if (c.clip_plane) w << "  vout.clip = dot(dr.clip_plane, pos);\n";
-  w << "  return vout;\n}\n";
-  return w.str();
-}
-
-// whether parts that go together come from different registers
-bool apart(const Config& c) {
-  const Semantics s = semantics(c);
-  constexpr int kGroups[][2] = {{0, 4}, {4, 4}, {8, 4}, {12, 2}, {14, 2}, {16, 1}, {18, 3}, {22, 2}};
-  for (const auto& [first, count] : kGroups)
-    for (int i = first + 1; i < first + count; ++i)
-      if (s.slots[i].reg >= 0 && s.slots[i].reg != s.slots[first].reg) return true;
-  return false;
-}
-
-} // namespace
-
 std::string vertex_wgsl(const Config& c, const std::string& program) {
   std::ostringstream w;
   if (c.worked) {
@@ -1080,14 +935,6 @@ std::string vertex_wgsl(const Config& c, const std::string& program) {
        "@group(0) @binding(2) var<storage, read> arena: array<u32>;\n";
   w << program;
   w << vout_struct(c);
-  if (c.general && !c.apart) {
-    w << straight_vertex(c, program);
-    return w.str();
-  }
-  if (c.general) {
-    w << kGeneralVertex << (c.clip_plane ? "  vout.clip = dot(dr.clip_plane, pos);\n" : "") << "  return vout;\n}\n";
-    return w.str();
-  }
   // the four bytes from any address
   w << "fn word(a: u32) -> u32 {\n  let s = (a & 3u) * 8u;\n  let low = arena[a >> 2u];\n"
        "  if (s == 0u) { return low; }\n  return (low >> s) | (arena[(a >> 2u) + 1u] << (32u - s));\n}\n";
@@ -1423,8 +1270,7 @@ bool simply_lit(const Config& c) {
 
 Config Config::as_general() const {
   Config g;
-  g.worked = can_be_worked();
-  if (!g.worked) g.program = program; // its entry point is in it
+  g.worked = true;
   g.plain_depth = plain_depth, g.upside_down = upside_down, g.anisotropy = anisotropy;
   // what the fixed functions make of it
   g.logic_mode = logic_mode == 0 || logic_mode == 7 || logic_mode == kInvertedCopy || logic_mode == kInvert ? logic_mode : 1;
@@ -1433,7 +1279,7 @@ Config Config::as_general() const {
   g.clip_plane = clip_plane, g.texture0_type = texture0_type, g.shadow_map = shadow_map;
   g.premultiplied = premultiplied, g.flat = flat;
   g.lighting = lighting, g.one_light = simply_lit(*this);
-  g.general = true, g.apart = !g.worked && draw::apart(*this);
+  g.general = true;
   return g;
 }
 
@@ -1441,13 +1287,43 @@ std::vector<uint32_t> Config::general_key(const std::vector<uint32_t>& state) co
   std::vector<uint32_t> k{static_cast<uint32_t>(program), static_cast<uint32_t>(program >> 32)};
   k.insert(k.end(), state.begin(), state.end());
   k.push_back((plain_depth ? 1u : 0u) | features() << 1 | (logic_mode == kInvertedCopy ? 1u << 8 : 0u) |
-              (logic_mode == kInvert ? 1u << 9 : 0u) | (apart ? 1u << 10 : 0u) | (worked ? 1u << 11 : 0u) | (lighting ? 1u << 13 : 0u) | (one_light ? 1u << 14 : 0u) | anisotropy << 16 | kGeneralVersion << 24);
+              (logic_mode == kInvert ? 1u << 9 : 0u) | (worked ? 1u << 11 : 0u) | (lighting ? 1u << 13 : 0u) | (one_light ? 1u << 14 : 0u) | anisotropy << 16 | kGeneralVersion << 24);
   k.insert(k.end(), {0u, 0u, 0u, 0u, 0u, 1u}); // ends as key()'s do
   return k;
 }
 
+// The green that comes out of the combiners, followed as zero or not known
+bool Config::only_depth(const float (*constants)[4], bool dark) const {
+  if (!shadow_map || logic_mode == kInvertedCopy || logic_mode == kInvert || logic_mode == 5 || fog) return false;
+  if (logic_mode == 1) return true;
+  struct Zero { bool of[4]; } before{};
+  for (int s = 0; s < 6; ++s) {
+    if (passthrough(*this, s)) continue;
+    const auto zero = [&](int i) { // the operand's green
+      const uint32_t source = tev[s][0] >> (i * 4) & 0xF, operand = tev[s][1] >> (i * 4) & 0xF;
+      const int channel = operand == 0 ? 1 : operand == 2 ? 3 : operand == 4 ? 0 : operand == 8 ? 1 : operand == 12 ? 2 : -1;
+      if (channel < 0) return false;
+      return source == 14 ? constants[s][channel] == 0.0f : source == 15 ? before.of[channel] : source == 0 && channel == 1 && dark;
+    };
+    const bool a = zero(0), b = zero(1), c = zero(2);
+    bool out = false;
+    switch (tev[s][2] & 0xF) {
+    case 0: out = a; break;
+    case 1: out = a || b; break;
+    case 2: out = a && b; break;
+    case 5: out = a; break;
+    case 8: out = (a || b) && c; break;
+    case 9: out = (a && b) || c; break;
+    default: break;
+    }
+    before = {{false, out, false, false}};
+  }
+  return before.of[1];
+}
+
 void fill_general(const Config& c, DrawUniforms& du) {
-  // the vertex stage's: see kGeneralVertex
+  // the arrays' fields and the outputs' places, for vertex_batch.cpp (nothing else reads the z and w of the loaders).
+  // w of 0-11 then z of 0-3: an input each; z of 4-9: four outputs' places each; z of 10: the picture upside down
   for (int i = 0; i < 12; ++i) du.loaders[i][2] = du.loaders[i][3] = 0;
   size_t field = 0;
   for (uint32_t l = 0; l < c.loader_count; ++l)

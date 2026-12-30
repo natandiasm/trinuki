@@ -26,8 +26,10 @@ struct Renderer::Clock {
 };
 
 uint64_t hash_of(const std::string& id); // upkeep.cpp
+bool general_one(const std::string& id);
 bool first_needed(const std::string& id);
 bool soon_made(const std::string& id); // renderer.cpp: a draw's own fragment stage, vertices from a buffer
+wgpu::ShaderModule shader_module(gpu::Context& g, const std::string& source);
 wgpu::Buffer make_buffer(gpu::Context& g, const void* data, size_t size, wgpu::BufferUsage usage);
 
 struct Renderer::Surface {
@@ -91,6 +93,8 @@ struct Renderer::PendingDraw {
   float blend_constant[4];
   bool layered = false;       // unit 0's texture has the six faces of a cube
   bool shadow_map = false;    // into color as a shadow map (depth is null)
+  bool only_depth = false;    // and can only put its depth there (draw::Config::only_depth)
+  bool depth_if_dark = false; // the same, if its vertices have no green
   bool depth_used = true;     // its depth or stencil tested or written
   const Reads* reads = nullptr; // while frames are kept: the vectors its vertex program reads (between.cpp)
   uint32_t upload_offset = 0; // depth upload: where its D24 words start in the arena

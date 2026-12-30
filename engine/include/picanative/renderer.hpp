@@ -120,7 +120,7 @@ public:
     uint64_t tex_calls = 0, textures_updated = 0; // updated: in part, in place
     double vertices_time = 0;     // of those: the vertices made on the processor
     uint64_t vertices_worked = 0;
-    uint64_t stores_dropped = 0, gpu_texture_copies = 0, chains_made = 0; // waits for the GPU spared
+    uint64_t stores_dropped = 0, gpu_texture_copies = 0, chains_made = 0, stores_late = 0, loads_late = 0, transfers_late = 0, copies_late = 0; // waits for the GPU spared
     double submit_buffers = 0, submit_draws = 0; // of encoding: the buffers made, the draws encoded
     uint64_t submit_bytes = 0, arena_bytes = 0, lut_bytes = 0;
     uint64_t pipelines_warmed = 0;
@@ -240,7 +240,7 @@ private:
   // still holds for it)
   bool drop(uint32_t address, uint32_t size);
   // a copy of a buffer the CPU can map, once the encoder's commands have run
-  wgpu::Buffer read_back_buffer(const wgpu::CommandEncoder& encoder, const wgpu::Buffer& from, uint64_t size);
+  wgpu::Buffer read_back_buffer(const wgpu::CommandEncoder& encoder, const wgpu::Buffer& from, uint64_t size, uint64_t at = 0);
   wgpu::Future start_reading(const wgpu::Buffer& buffer, uint64_t size);
   // a color surface (in a color buffer format) or a depth one (D24S8)
   Surface& surface(uint32_t address, uint32_t width, uint32_t height, bool depth, uint32_t format = 0);
@@ -280,7 +280,7 @@ private:
   enum class Pace { Unknown, Fast, Slow } pace_ = Pace::Unknown; // whole pipelines on this device (learn_pace)
   std::unordered_set<uint64_t> wholes_made_; // on the disk, as far as is known
   std::unordered_set<std::string> halved_;   // whole ones asked for by draws whose halves are as well
-  static bool can_be_halved(const std::string& id, uint32_t first_word);
+  static bool can_be_halved(const std::string& id);
   void learn_pace(const std::string& id, double seconds);
   void read_pace();
   bool probing() const;
@@ -395,11 +395,28 @@ private:
   struct Delivery {
     uint32_t address, size;
     wgpu::Buffer picture;
+    uint32_t at; // where in it, in bytes
     wgpu::Buffer buffer; // the CPU's copy, null until asked for
     wgpu::Future mapped;
     std::vector<uint8_t> before; // memory when the transfer ran: bytes the game changed since are left to it
   };
   std::vector<Delivery> deliveries_;
+  static constexpr size_t kDeliveries = 32;
+  // late.cpp
+  bool late_can() const;
+  bool late_in(uint32_t address, uint32_t size) const;
+  bool cut(uint32_t address, uint32_t size);
+  void deliver_later(uint32_t address, uint32_t size, const wgpu::Buffer& buffer, std::vector<uint8_t> before);
+  bool store_late(Surface& s);
+  bool load_late(Surface& s);
+  wgpu::Buffer gathered(uint32_t address, uint32_t size, uint32_t& at, bool own);
+  bool transfer_late(uint32_t input, uint32_t output, uint32_t input_dimensions, uint32_t output_dimensions, uint32_t flags,
+                     uint32_t input_bytes, uint32_t output_bytes);
+  bool copy_late(uint32_t input, uint32_t output, uint32_t size, uint32_t input_gap, uint32_t output_gap);
+  void move_bytes(const wgpu::CommandEncoder& encoder, int what, const wgpu::Buffer& from, const wgpu::Buffer& to,
+                  const uint32_t (&parameters)[12], uint32_t across, uint32_t down);
+  wgpu::ShaderModule bytes_module_;
+  wgpu::ComputePipeline bytes_pipelines_[3];
   std::set<uint32_t> pictures_read_;
   struct Picture {
     uint32_t address, size;

@@ -390,7 +390,7 @@ size_t Renderer::warm_pipelines(const std::string& path) {
         !in.read(reinterpret_cast<char*>(&first_word), 4) || !in.seekg((n - 1) * 4, std::ios::cur) || static_cast<uint64_t>(in.tellg()) > size)
       break;
     whole = static_cast<uint64_t>(in.tellg());
-    if (first_needed(r.id)) {
+    if (general_one(r.id)) {
       if (r.id.size() > kGeneralId) continue; // an earlier version's general ones, one for each layout
       uint32_t flags = 0;
       std::memcpy(&flags, r.id.data() + 21 * 4, 4);
@@ -401,11 +401,11 @@ size_t Renderer::warm_pipelines(const std::string& path) {
       }
     }
     // the halves where whole ones are slow to make, but for those made already; the whole ones elsewhere (learn_pace)
-    if (pace_ == Pace::Slow ? can_be_halved(r.id, first_word) && !wholes_made_.count(hash_of(r.id)) : soon_made(r.id)) {
+    if (pace_ == Pace::Slow ? can_be_halved(r.id) && !wholes_made_.count(hash_of(r.id)) : soon_made(r.id) && weighed_ != Weighed::Halves) {
       recipes_known_.insert(r.id);
       continue;
     }
-    if (pace_ != Pace::Slow && can_be_halved(r.id, first_word)) halved_.insert(r.id); // dropped if they prove slow
+    if (pace_ != Pace::Slow && can_be_halved(r.id)) halved_.insert(r.id); // dropped if they prove slow
     if (recipes_known_.insert(r.id).second && !pipelines_.count(r.id) && !compiling_.count(r.id)) found.push_back(r);
   }
   in.close();
