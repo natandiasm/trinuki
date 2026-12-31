@@ -4006,6 +4006,13 @@ void Renderer::texture_copy(uint32_t input, uint32_t output, uint32_t size, uint
 
 void Renderer::sync(uint32_t address, uint32_t size) {
   doing_ = {"read", {address, size}};
+  // PN_LOG_SLOW: the first ranges the processor read while the GPU still had them, as a problem report shows them
+  static const bool told = std::getenv("PN_LOG_SLOW") != nullptr;
+  if (told && cached_) {
+    static std::set<std::pair<uint32_t, uint32_t>> kinds;
+    if (kinds.size() < 40 && late_in(address, size) && kinds.insert({address, size}).second)
+      std::fprintf(stderr, "[picanative] read %08x, %u bytes, by the processor while the GPU had it\n", address, size);
+  }
   if (cached_) write_back(address, size, false);
 }
 
