@@ -11,7 +11,7 @@ namespace ds {
 alignas(4096) uint8_t memory[kMemory];
 Views views;
 Cp15 cp15;
-uint32_t code_version = 1;
+uint32_t code_version = 1, texture_version = 1;
 
 namespace {
 
@@ -188,7 +188,9 @@ void map_shared(uint8_t control) {
 
 void map_video(int bank, uint8_t control) {
   if (bank_control[bank] == control) return;
+  if ((bank_control[bank] & 0x87) == 0x83 || (control & 0x87) == 0x83) ++texture_version;
   bank_control[bank] = control, ++code_version;
+  views.textures.fill(-1), views.texture_palettes.fill(-1);
   for (int e = 0; e < 2; ++e) {
     views.background[e].fill(-1), views.sprites[e].fill(-1), views.background_palettes[e].fill(-1);
     views.sprite_palettes[e] = for_arm7[e] = -1;
@@ -202,6 +204,10 @@ void map_video(int bank, uint8_t control) {
         if ((offset >> 14) + i < where.size()) where[(offset >> 14) + i] = at + int32_t(i << 14);
     };
     const uint32_t small = uint32_t((slot & 1) * 0x4000 + (slot >> 1) * 0x10000);
+    if (use == 3 && b <= 3) views.textures[size_t(slot)] = at;
+    if (use == 3 && b == 4)
+      for (size_t i = 0; i < 4; ++i) views.texture_palettes[i] = at + int32_t(i << 14);
+    if (use == 3 && (b == 5 || b == 6)) views.texture_palettes[size_t((slot & 1) + (slot >> 1) * 4)] = at;
     if (b <= 3) {
       if (use == 1) show(views.background[0], uint32_t(slot) * 0x20000);
       if (use == 2 && b <= 1) show(views.sprites[0], uint32_t(slot & 1) * 0x20000);

@@ -13,19 +13,25 @@
 
 namespace {
 
-// "60:A,65:,120:A+Right": from which picture on, which buttons
-std::map<int, uint32_t> script(const std::string& text) {
+struct Press {
+  uint32_t buttons = 0;
+  int x = -1, y = -1;
+};
+// "60:A,65:,120:A+Right,200:@128x96": from which picture on, which buttons, or where the screen is touched
+std::map<int, Press> script(const std::string& text) {
   static const char* kNames[] = {"A", "B", "Select", "Start", "Right", "Left", "Up", "Down", "R", "L", "X", "Y"};
-  std::map<int, uint32_t> out;
+  std::map<int, Press> out;
   std::istringstream steps(text);
   for (std::string step; std::getline(steps, step, ',');) {
     const size_t colon = step.find(':');
     if (colon == std::string::npos) continue;
-    uint32_t pressed = 0;
+    Press pressed;
     std::istringstream names(step.substr(colon + 1));
-    for (std::string name; std::getline(names, name, '+');)
+    for (std::string name; std::getline(names, name, '+');) {
+      if (name[0] == '@') std::sscanf(name.c_str(), "@%dx%d", &pressed.x, &pressed.y);
       for (int i = 0; i < 12; ++i)
-        if (name == kNames[i]) pressed |= 1u << i;
+        if (name == kNames[i]) pressed.buttons |= 1u << i;
+    }
     out[std::atoi(step.c_str())] = pressed;
   }
   return out;
@@ -83,7 +89,7 @@ int main(int argc, char** argv) {
   std::string pictures;  // the hash of all of them, one after another
   double total = 0, worst = 0;
   for (int f = 0; f < frames; ++f) {
-    if (const auto it = steps.find(f); it != steps.end()) ds::set_buttons(it->second);
+    if (const auto it = steps.find(f); it != steps.end()) ds::set_buttons(it->second.buttons), ds::set_touch(it->second.x, it->second.y);
     const auto before = std::chrono::steady_clock::now();
     ds::run_frame(picture);
     const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - before).count();

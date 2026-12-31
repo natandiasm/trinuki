@@ -57,8 +57,11 @@ struct Views {
   std::array<int32_t, 16> sprites[2];
   std::array<int32_t, 2> background_palettes[2];
   int32_t sprite_palettes[2];
+  std::array<int32_t, 4> textures;          // by 128 KB
+  std::array<int32_t, 6> texture_palettes;
 };
 extern Views views;
+extern uint32_t texture_version;  // changes when what the 3D part reads may have
 
 struct Cp15 {
   uint32_t control = 0, dtcm = 0, itcm = 0;
@@ -143,6 +146,16 @@ void wire_write(uint16_t control, uint8_t value);
 uint8_t wire_read();
 uint16_t clock_lines();
 void clock_write(uint16_t value, int64_t seconds);
+
+// ---- the 3D part (solid.cpp)
+extern std::array<uint32_t, 256 * 192> solid;
+void solid_reset();
+void solid_command(uint32_t at, uint32_t value);
+uint32_t solid_status();
+void solid_clear_error();
+uint32_t solid_read(uint32_t at);
+void solid_swap();
+void solid_draw();
 
 // ---- the screens (video.cpp)
 void video_reset();

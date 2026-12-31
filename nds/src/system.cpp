@@ -20,7 +20,7 @@ namespace {
 constexpr int64_t kLine = 2130, kBlankAt = 1608, kSlice = 64;
 constexpr int kLines = 263;
 
-enum : uint32_t { kVBlank = 1, kHBlank = 2, kVCount = 4, kTimer = 8, kDma = 0x100, kSync = 1 << 16, kSent = 1 << 17, kGot = 1 << 18, kCard = 1 << 19, kSpi = 1 << 23 };
+enum : uint32_t { kVBlank = 1, kHBlank = 2, kVCount = 4, kTimer = 8, kDma = 0x100, kSync = 1 << 16, kSent = 1 << 17, kGot = 1 << 18, kCard = 1 << 19, kCommands = 1 << 21, kSpi = 1 << 23 };
 
 int64_t now;
 int line;
@@ -254,9 +254,10 @@ uint16_t read16(int core, uint32_t at) {
       break;
     case 0x300: return 1;
     case 0x304: return core == Arm9 ? uint16_t(power) : io[1][at / 2];
-    case 0x600: return 0;
-    case 0x602: return core == Arm9 ? 0x0600 : 0;  // the 3D part: ready for more
+    case 0x600: return core == Arm9 ? uint16_t(solid_status()) : 0;
+    case 0x602: return core == Arm9 ? uint16_t((solid_status() >> 16) | (io[0][at / 2] & 0xC000)) : 0;
   }
+  if (core == Arm9 && at >= 0x604 && at < 0x6A4) return uint16_t(solid_read(at & ~3u) >> (at & 2) * 8);
   if (at < 0x1080) {
     if (core == Arm7 && at >= 0x400 && at < 0x500 && (at & 0xF) == 2) return io[1][at / 2] & 0x7FFF;  // no sound plays yet
     return io[core][at / 2];
@@ -319,7 +320,11 @@ void write16(int core, uint32_t at, uint16_t value, uint16_t mask) {
     case 0x210: interrupts[core].enabled = (interrupts[core].enabled & 0xFFFF0000) | whole; return look_for_interrupts(core);
     case 0x212: interrupts[core].enabled = (interrupts[core].enabled & 0xFFFF) | uint32_t(whole) << 16; return look_for_interrupts(core);
     case 0x214: interrupts[core].raised &= ~uint32_t(value & mask); return;
-    case 0x216: interrupts[core].raised &= ~(uint32_t(value & mask) << 16); return;
+    case 0x216: 
+      interrupts[core].raised &= ~(uint32_t(value & mask) << 16);
+      // there is always room for more, so this one is asked for again at once
+      if (core == Arm9 && io[0][0x602 / 2] >> 14) raise(Arm9, kCommands);
+      return;
     case 0x300:
       if (core == Arm7 && mask & 0xFF00 && (value >> 14) >= 2) {
         processors[1].halted = true;
@@ -335,10 +340,10 @@ void write16(int core, uint32_t at, uint16_t value, uint16_t mask) {
   io[core][at / 2] = whole;
   if (core == Arm9) {
     if (at < 0x70 || at >= 0x1000) video_register_written(at >= 0x1000, at & 0xFF);
-    if (at == 0x66) io[0][at / 2] &= 0x7FFF;  // capture: over at once
     if (at >= 0x280 && at < 0x2A0) divide();
     if (at == 0x2B0 || (at >= 0x2B8 && at < 0x2C0)) square_root();
-    if (at >= 0x400 && at < 0x600) say_once("3D is not drawn yet (%08X)", 0x04000400);
+    if (at == 0x600 && whole & 0x8000) solid_clear_error();
+    if (at == 0x602 && whole >> 14) raise(Arm9, kCommands);
   }
 }
 
@@ -350,7 +355,8 @@ void start_line(Picture& picture) {
     if (status & 0x20 && line == (status >> 8 | (status & 0x80) << 1)) raise(core, kVCount);
     if (line == 192 && status & 8) raise(core, kVBlank);
   }
-  if (line == 192) start_dmas(1);
+  if (line == 192) solid_swap(), start_dmas(1);
+  if (line == 0) solid_draw();
 }
 
 void start_blank(Picture& picture) {
@@ -397,6 +403,12 @@ void io_write(int core, uint32_t address, uint32_t value, int bytes) {
   if (address >= 0x04800000) return;
   const uint32_t at = address & 0xFFFFFF;
   if (at == 0x188) return send(core, value);
+  if (core == Arm9 && at >= 0x400 && at < 0x600) {
+    if (bytes != 4) return;
+    solid_command(at < 0x440 ? 0x400 : at, value);
+    if (io[0][0x602 / 2] >> 14) raise(Arm9, kCommands);
+    return;
+  }
   if (bytes == 4) write16(core, at, uint16_t(value), 0xFFFF), write16(core, at + 2, uint16_t(value >> 16), 0xFFFF);
   else if (bytes == 2) write16(core, at, uint16_t(value), 0xFFFF);
   else if (at & 1) write16(core, at & ~1u, uint16_t(value << 8), 0xFF00);
@@ -414,6 +426,7 @@ void reset(const Rom& rom) {
   frames = 0;
   memory_reset();
   video_reset();
+  solid_reset();
   devices_reset(rom);
 
   // as the system leaves it to a game

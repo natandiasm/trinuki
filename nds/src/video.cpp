@@ -97,7 +97,8 @@ struct Engine {
     }
   }
 
-  void sprites(int y, Line& out, std::array<uint8_t, 256>& order) const {
+  // `sheer`: 1 mixes with what is behind, more than 1 by that less one
+  void sprites(int y, Line& out, std::array<uint8_t, 256>& order, std::array<uint8_t, 256>& sheer, std::array<bool, 256>& cut) const {
     static constexpr uint8_t kSizes[3][4][2] = {{{8, 8}, {16, 16}, {32, 32}, {64, 64}}, {{16, 8}, {32, 8}, {32, 16}, {64, 32}}, {{8, 16}, {8, 32}, {16, 32}, {32, 64}}};
     const uint32_t list = kOam + uint32_t(e) * 0x400;
     for (uint32_t n = 0; n < 128; ++n) {
@@ -108,10 +109,6 @@ struct Engine {
       const int row = (y - (a & 255)) & 255;
       if (row >= h * twice) continue;
       const int mode = a >> 10 & 3;
-      if (mode == 2) {
-        say_once("sprites that cut a window are not drawn yet", 0);
-        continue;
-      }
       const int left = (b & 511) - (b & 256 ? 512 : 0);
       const bool deep = a & 0x2000;
       const uint8_t priority = c >> 10 & 3;
@@ -120,7 +117,7 @@ struct Engine {
         for (uint32_t i = 0; i < 4; ++i) m[i] = fetch<int16_t>(list + (b >> 9 & 31) * 32u + 6 + i * 8);
       for (int i = std::max(0, -left); i < w * twice && left + i < 256; ++i) {
         const size_t x = size_t(left + i);
-        if (out[x] && order[x] <= priority) continue;
+        if (mode != 2 && out[x] && order[x] <= priority) continue;
         int tx = i, ty = row;
         if (turns) {
           const int dx = i - w * twice / 2, dy = row - h * twice / 2;
@@ -153,27 +150,54 @@ struct Engine {
             } else if (index) v = color(256 + index);
           } else if (const uint8_t index = sprite<uint8_t>(at + (uy & 7) * 4 + (ux & 7) / 2) >> (ux & 1) * 4 & 15) v = color(256 + (c >> 12) * 16u + index);
         }
-        if (v) out[x] = v, order[x] = priority;
+        if (!v) continue;
+        if (mode == 2) cut[x] = true;
+        else out[x] = v, order[x] = priority, sheer[x] = uint8_t(mode == 1 ? 1 : mode == 3 ? (c >> 12) + 2 : 0);
       }
     }
   }
 
+  // by point, what may show there: the four backgrounds, the sprites, and whether colors may be mixed
+  void windows(int y, const std::array<bool, 256>& cut, std::array<uint8_t, 256>& allowed) const {
+    if (!(control & 0xE000)) return allowed.fill(63);
+    allowed.fill(r[0x25] & 63);
+    if (control & 0x8000)
+      for (size_t x = 0; x < 256; ++x)
+        if (cut[x]) allowed[x] = r[0x25] >> 8 & 63;
+    for (int n = 1; n >= 0; --n) {
+      if (!(control >> (13 + n) & 1)) continue;
+      const int left = r[0x20 + n] >> 8, right = r[0x20 + n] & 255, top = r[0x22 + n] >> 8, bottom = r[0x22 + n] & 255;
+      if (top <= bottom ? y < top || y >= bottom : y < top && y >= bottom) continue;
+      for (int x = left; x < (right < left ? 256 : right); ++x) allowed[size_t(x)] = r[0x24] >> (8 * n) & 63;
+    }
+  }
+
+  static uint16_t mix(uint16_t a, uint32_t of_a, uint16_t b, uint32_t of_b, int shift) {
+    uint16_t v = kSolid;
+    for (int i = 0; i < 15; i += 5) v |= uint16_t(std::min(31u, ((a >> i & 31) * of_a + (b >> i & 31) * of_b) >> shift) << i);
+    return v;
+  }
+
   void layers(int y, Line& out) const {
-    out.fill(color(0));
     if (control & 0x80) return out.fill(0xFFFF);
     // the kind of the third and the fourth background, by mode: 1 text, 2 turned, 3 extended
     static constexpr uint8_t kThird[8] = {1, 1, 2, 1, 2, 3, 0, 0}, kFourth[8] = {1, 2, 2, 3, 3, 3, 0, 0};
     const uint32_t mode = control & 7;
     if (mode >= 6) say_once("the background mode %u is not drawn yet", mode);
-    if (control & 0xE000) say_once("windows are not drawn yet", 0);
-    if (r[0x28] >> 6 & 3) say_once("blending is not drawn yet", 0);
     Line drawn[4], figures{};
-    std::array<uint8_t, 256> order{};
+    std::array<uint8_t, 256> order{}, sheer{}, opacity{}, allowed;
+    std::array<bool, 256> cut{};
+    const bool has_solid = !e && control & 8 && control & 0x100;
     for (int n = 0; n < 4; ++n) {
       if (!(control >> (8 + n) & 1)) continue;
       drawn[n].fill(0);
-      if (n == 0 && !e && control & 8) {
-        say_once("3D is not drawn yet (%08X)", 0x04000400);
+      if (n == 0 && has_solid) {
+        const uint32_t from = r[8] & 511;
+        for (uint32_t x = 0; x < 256; ++x) {
+          const uint32_t sx = (x + from) & 511;
+          const uint32_t v = sx < 256 ? solid[size_t(y) * 256 + sx] : 0;
+          if (v >> 16) drawn[0][x] = uint16_t(v) | kSolid, opacity[x] = uint8_t(v >> 16);
+        }
         continue;
       }
       const uint8_t kind = n < 2 ? 1 : n == 2 ? kThird[mode] : kFourth[mode];
@@ -181,23 +205,76 @@ struct Engine {
       if (kind == 2) turned(n, 0, drawn[n]);
       if (kind == 3) turned(n, !(r[4 + n] & 0x80) ? 1 : r[4 + n] & 4 ? 3 : 2, drawn[n]);
     }
-    if (control & 0x1000) sprites(y, figures, order);
+    if (control & 0x1000) sprites(y, figures, order, sheer, cut);
+    windows(y, cut, allowed);
+
+    // the two uppermost of each point
+    Line under;
+    std::array<uint8_t, 256> who, whose;
+    out.fill(color(0)), under.fill(kSolid), who.fill(5), whose.fill(6);
+    const auto put = [&](const Line& from, uint8_t layer, size_t x) {
+      under[x] = out[x], whose[x] = who[x], out[x] = from[x], who[x] = layer;
+    };
     for (int priority = 3; priority >= 0; --priority) {
       for (int n = 3; n >= 0; --n)
         if (control >> (8 + n) & 1 && (r[4 + n] & 3) == priority)
           for (size_t x = 0; x < 256; ++x)
-            if (drawn[n][x]) out[x] = drawn[n][x];
+            if (drawn[n][x] && allowed[x] >> n & 1) put(drawn[n], uint8_t(n), x);
       if (control & 0x1000)
         for (size_t x = 0; x < 256; ++x)
-          if (figures[x] && order[x] == priority) out[x] = figures[x];
+          if (figures[x] && order[x] == priority && allowed[x] & 16) put(figures, 4, x);
+    }
+
+    const uint32_t how = r[0x28], effect = how >> 6 & 3;
+    const uint32_t first = std::min(16, r[0x29] & 31), second = std::min(16, r[0x29] >> 8 & 31), by = std::min(16, r[0x2A] & 31);
+    for (size_t x = 0; x < 256; ++x) {
+      const bool can_mix = how >> (8 + whose[x]) & 1 && whose[x] < 6;
+      if (who[x] == 4 && sheer[x] && can_mix) {
+        if (sheer[x] == 1) out[x] = mix(out[x], first, under[x], second, 4);
+        else out[x] = mix(out[x], sheer[x] - 1u, under[x], 17u - sheer[x], 4);
+      } else if (who[x] == 0 && has_solid && can_mix && opacity[x] < 31) out[x] = mix(out[x], opacity[x] + 1u, under[x], 31u - opacity[x], 5);
+      else if (allowed[x] & 32 && how >> who[x] & 1) {
+        if (effect == 1 && can_mix) out[x] = mix(out[x], first, under[x], second, 4);
+        else if (effect == 2) out[x] = mix(out[x], 16 - by, 0x7FFF, by, 4);
+        else if (effect == 3) out[x] = mix(out[x], 16 - by, 0, 0, 4);
+      }
+    }
+  }
+
+  // what this engine draws goes to video memory as well
+  void capture(int y, const Line& drawn) const {
+    const uint32_t c = r[0x32] | uint32_t(r[0x33]) << 16;
+    const uint32_t size = c >> 20 & 3, wide = size ? 256 : 128, tall = size == 0 ? 128 : size * 64;
+    if (uint32_t(y) >= tall) return;
+    const uint32_t to = kVram + (c >> 16 & 3) * 0x20000, row = uint32_t(y) * wide * 2;
+    const uint32_t from = kVram + (control >> 18 & 3) * 0x20000 + ((control >> 16 & 3) == 2 ? 0 : (c >> 26 & 3) * 0x8000);
+    const uint32_t source = c >> 29 & 3, a = std::min(16u, c & 31), b = std::min(16u, c >> 8 & 31);
+    for (uint32_t x = 0; x < wide; ++x) {
+      uint16_t one = drawn[x] | kSolid, other = 0;
+      if (c >> 24 & 1) {
+        const uint32_t v = solid[size_t(y) * 256 + x];
+        one = uint16_t((v & 0x7FFF) | (v >> 16 ? kSolid : 0));
+      }
+      if (source && !(c >> 25 & 1)) other = fetch<uint16_t>(kVram + (((from - kVram) & 0x60000) | ((from - kVram + row + x * 2) & 0x1FFFF)));
+      uint16_t v = source == 0 ? one : other;
+      if (source >= 2) {
+        const uint32_t of_one = one & kSolid ? a : 0, of_other = other & kSolid ? b : 0;
+        v = uint16_t((mix(one, of_one, other, of_other, 4) & 0x7FFF) | (of_one || of_other ? kSolid : 0));
+      }
+      std::memcpy(memory + to + (((c >> 18 & 3) * 0x8000 + row + x * 2) & 0x1FFFF), &v, 2);
     }
   }
 
   void line(int y, uint32_t* pixels) const {
     Line out;
     const bool lit = power & 1 && power & (e ? 0x200 : 2);
-    switch (control >> 16 & (e ? 1 : 3)) {
-      case 1: layers(y, out); break;
+    const uint32_t show = control >> 16 & (e ? 1 : 3);
+    const bool captures = !e && r[0x33] & 0x8000;
+    Line drawn;
+    if (show == 1 || captures) layers(y, drawn);
+    if (captures) capture(y, drawn);
+    switch (show) {
+      case 1: out = drawn; break;
       case 2:
         for (uint32_t x = 0; x < 256; ++x) out[x] = fetch<uint16_t>(kVram + (control >> 18 & 3) * 0x20000 + (uint32_t(y) * 256 + x) * 2);
         break;
@@ -234,6 +311,11 @@ void video_register_written(int engine, uint32_t offset) {
 
 void draw_line(int y, Picture& picture) {
   const bool above = power & 0x8000;
+  // a capture asked for halfway waits for the next picture
+  static bool capturing;
+  if (y == 0) capturing = io[0][0x66 / 2] & 0x8000;
+  const uint16_t asked = io[0][0x66 / 2];
+  if (!capturing) io[0][0x66 / 2] &= 0x7FFF;
   for (int e = 0; e < 2; ++e) {
     if (y == 0)
       for (int n = 0; n < 2; ++n) take_reference(e, n, 0), take_reference(e, n, 1);
@@ -241,6 +323,7 @@ void draw_line(int y, Picture& picture) {
     for (int n = 0; n < 2; ++n)
       for (int axis = 0; axis < 2; ++axis) reference[e][n][axis] += int16_t(io[0][e * 0x800 + 0x10 + n * 8 + 1 + axis * 2]);
   }
+  io[0][0x66 / 2] = y == 191 && capturing ? asked & 0x7FFF : asked;
 }
 
 }  // namespace ds
