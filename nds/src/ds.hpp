@@ -157,6 +157,17 @@ void sound_write(uint32_t at, uint16_t value);
 
 // ---- the 3D part (solid.cpp)
 extern std::array<uint32_t, 256 * 192> solid;
+// Better than the console: `fineness` times its points, across and down (1: as it is), and textures without squares.
+// What a game can read back stays the console's size.
+extern int fineness;
+extern bool smooth_textures;
+extern std::vector<uint32_t> solid_fine;  // the 3D part so, when fineness > 1
+struct FinePicture {
+  int screen = 0;  // the one with the 3D part: 0 none (the picture has all there is), 1 upper, 2 lower
+  int scale = 1;
+  std::vector<uint32_t> pixels;  // 256 * scale by 192 * scale
+};
+extern FinePicture fine_picture;
 void solid_reset();
 void solid_command(uint32_t at, uint32_t value);
 uint32_t solid_status();

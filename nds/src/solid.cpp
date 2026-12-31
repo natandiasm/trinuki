@@ -1,7 +1,12 @@
 // The 3D part: the commands a game sends, the polygons they make, and the picture of them, once a frame.
 #include <algorithm>
+#include <atomic>
 #include <cmath>
+#include <condition_variable>
 #include <cstring>
+#include <functional>
+#include <mutex>
+#include <thread>
 #include <unordered_map>
 
 #include "ds.hpp"
@@ -9,6 +14,9 @@
 namespace ds {
 
 std::array<uint32_t, 256 * 192> solid;  // 5 bits a color, red lowest; the opacity (0 to 31) from bit 16
+std::vector<uint32_t> solid_fine;
+int fineness = 1;
+bool smooth_textures;
 
 namespace {
 
@@ -21,13 +29,13 @@ struct Vertex {
   int32_t s, t;   // 4 bits after the point
 };
 struct Corner {
-  int x, y;
+  int x, y;        // in 256ths of a point
   float z, w;      // depth as it is compared, and 1/w
   float color[3], s, t;  // already times 1/w
 };
 struct Polygon {
   uint32_t attributes, texture, palette;
-  int count, top, bottom;
+  int count, top, bottom;  // (in points)
   bool see_through;
   Corner corners[10];
 };
@@ -204,14 +212,14 @@ void finish(const Vertex* from, int n) {
   for (int i = 0; i < n; ++i) {
     const int64_t w = std::max(1, v[i].at[3]);
     Corner& c = p.corners[i];
-    c.x = int((v[i].at[0] + w) * wide / (2 * w)) + view[0];
-    c.y = int((w - v[i].at[1]) * tall / (2 * w)) + 191 - view[3];
-    c.x = std::clamp(c.x, 0, 256), c.y = std::clamp(c.y, 0, 192);
+    c.x = int((v[i].at[0] + w) * wide * 256 / (2 * w)) + view[0] * 256;
+    c.y = int((w - v[i].at[1]) * tall * 256 / (2 * w)) + (191 - view[3]) * 256;
+    c.x = std::clamp(c.x, 0, 256 * 256), c.y = std::clamp(c.y, 0, 192 * 256);
     c.w = 1.0f / float(w);
     c.z = float((v[i].at[2] * 0x4000ll / w + 0x3FFF) * 0x200);
     for (int k = 0; k < 3; ++k) c.color[k] = float(v[i].color[k]) * c.w;
     c.s = float(v[i].s) * c.w, c.t = float(v[i].t) * c.w;
-    p.top = std::min(p.top, c.y), p.bottom = std::max(p.bottom, c.y);
+    p.top = std::min(p.top, c.y >> 8), p.bottom = std::max(p.bottom, c.y >> 8);
   }
   vertices_made += n;
   made.push_back(p);
@@ -487,7 +495,7 @@ struct Dot {
   uint8_t solid_id, clear_id;  // of the polygon that is there; of the last see-through one (255: none)
   bool fog, stencil;
 };
-std::array<Dot, 256 * 192> dots;
+std::vector<Dot> dots;  // fineness * fineness for each point
 
 int wrapped(int v, int size, bool repeats, bool flips) {
   if (!repeats) return std::clamp(v, 0, size - 1);
@@ -495,34 +503,80 @@ int wrapped(int v, int size, bool repeats, bool flips) {
   return v & (size - 1);
 }
 
-void draw(const Polygon& p, uint32_t control, bool by_w) {
+// The color between four texels. What is see-through gives none, and a hard outline stays one.
+struct Smooth {
+  int s0 = INT32_MIN, s1 = INT32_MAX, t0 = INT32_MIN, t1 = INT32_MAX;  // the texels it may take
+  explicit Smooth(const Polygon& p) {
+    // a flat picture (a button, a letter) is often one of many in its texture: its neighbors stay out
+    for (int i = 1; i < p.count; ++i)
+      if (p.corners[i].w != p.corners[0].w) return;
+    float a = 1e9f, b = -1e9f, c = 1e9f, d = -1e9f;
+    for (int i = 0; i < p.count; ++i) {
+      const float s = p.corners[i].s / p.corners[i].w / 16, t = p.corners[i].t / p.corners[i].w / 16;
+      a = std::min(a, s), b = std::max(b, s), c = std::min(c, t), d = std::max(d, t);
+    }
+    s0 = int(std::floor(a + .01f)), s1 = std::max(s0, int(std::ceil(b - .01f)) - 1), t0 = int(std::floor(c + .01f)), t1 = std::max(t0, int(std::ceil(d - .01f)) - 1);
+  }
+  uint32_t of(const Texture& t, uint32_t how, float s, float v) const {
+    s -= .5f, v -= .5f;
+    const int x = int(std::floor(s)), y = int(std::floor(v));
+    const int fx = int((s - float(x)) * 16), fy = int((v - float(y)) * 16);
+    const int xs[2] = {wrapped(std::clamp(x, s0, s1), t.wide, how >> 16 & 1, how >> 18 & 1), wrapped(std::clamp(x + 1, s0, s1), t.wide, how >> 16 & 1, how >> 18 & 1)};
+    const int ys[2] = {wrapped(std::clamp(y, t0, t1), t.tall, how >> 17 & 1, how >> 19 & 1), wrapped(std::clamp(y + 1, t0, t1), t.tall, how >> 17 & 1, how >> 19 & 1)};
+    uint32_t color[3] = {0, 0, 0}, all = 0;
+    for (int i = 0; i < 4; ++i) {
+      const uint32_t texel = t.texels[size_t(ys[i >> 1] * t.wide + xs[i & 1])], much = uint32_t((i & 1 ? fx : 16 - fx) * (i >> 1 ? fy : 16 - fy)) * (texel >> 24);
+      for (int n = 0; n < 3; ++n) color[n] += (texel >> (8 * n) & 63) * much;
+      all += much;
+    }
+    if (!all) return 0;
+    const uint32_t format = how >> 26 & 7;
+    const uint32_t alpha = format == 1 || format == 6 ? (all + 128) / 256 : all >= 128 * 31 ? 31 : 0;
+    return (color[0] + all / 2) / all | (color[1] + all / 2) / all << 8 | (color[2] + all / 2) / all << 16 | alpha << 24;
+  }
+};
+
+// The lines from `first` to before `end`, of the finer ones.
+void draw(const Polygon& p, const Texture* t, uint32_t control, bool by_w, int first, int end) {
   const uint16_t* toon = io[0] + 0x380 / 2;
   const int kind = p.attributes >> 4 & 3;
   const uint32_t opacity = p.attributes >> 16 & 31;
   const bool wire = opacity == 0;
   const uint8_t id = p.attributes >> 24 & 63;
-  const bool textured = control & 1 && p.texture >> 26 & 7;
-  const Texture* t = textured ? &texture_of(p.texture, p.palette) : nullptr;
   const uint32_t least = control & 4 ? io[0][0x340 / 2] & 31 : 0;
 
-  for (int y = p.top; y < std::max(p.bottom, p.top + 1) && y < 192; ++y) {
+  const int fine = fineness, line = 256 * fine;
+  const bool smooth = smooth_textures && t;
+  const float middle = fine > 1 || smooth ? .5f : 0;  // of a point; the console takes its corner
+  const Smooth filter = smooth ? Smooth(p) : Smooth(Polygon{});
+  struct { int x, y; } at[10];
+  int top = INT32_MAX, bottom = INT32_MIN;
+  for (int i = 0; i < p.count; ++i) {
+    at[i] = {p.corners[i].x * fine >> 8, p.corners[i].y * fine >> 8};
+    top = std::min(top, at[i].y), bottom = std::max(bottom, at[i].y);
+  }
+
+  for (int y = std::max(top, first); y < std::max(bottom, top + 1) && y < end; ++y) {
     // where the line meets the sides
     Corner left{}, right{};
     int found = 0;
     for (int i = 0; i < p.count; ++i) {
-      const Corner *a = &p.corners[i], *b = &p.corners[(i + 1) % p.count];
-      if (p.top == p.bottom) {
-        if (!found || a->x < left.x) left = *a;
-        if (!found || a->x > right.x) right = *a;
+      int m = i, o = (i + 1) % p.count;
+      if (top == bottom) {
+        Corner c = p.corners[i];
+        c.x = at[i].x;
+        if (!found || c.x < left.x) left = c;
+        if (!found || c.x > right.x) right = c;
         ++found;
         continue;
       }
-      if (a->y > b->y) std::swap(a, b);
-      if (y < a->y || y >= b->y) continue;
-      const float k = float(y - a->y) / float(b->y - a->y);
+      if (at[m].y > at[o].y) std::swap(m, o);
+      if (y < at[m].y || y >= at[o].y) continue;
+      const Corner *a = &p.corners[m], *b = &p.corners[o];
+      const float k = (float(y - at[m].y) + middle) / float(at[o].y - at[m].y);
       const auto mix = [k](float x, float z) { return x + (z - x) * k; };
       Corner c;
-      c.x = a->x + (b->x - a->x) * (y - a->y) / (b->y - a->y), c.y = y;
+      c.x = at[m].x + (at[o].x - at[m].x) * (y - at[m].y) / (at[o].y - at[m].y), c.y = y;
       c.z = mix(a->z, b->z), c.w = mix(a->w, b->w), c.s = mix(a->s, b->s), c.t = mix(a->t, b->t);
       for (int n = 0; n < 3; ++n) c.color[n] = mix(a->color[n], b->color[n]);
       if (!found || c.x < left.x) left = c;
@@ -532,12 +586,12 @@ void draw(const Polygon& p, uint32_t control, bool by_w) {
     if (!found) continue;
     const int width = std::max(1, right.x - left.x);
     const float each = 1.0f / float(width);
-    for (int x = left.x; x < left.x + width && x < 256; ++x) {
-      if (wire && y != p.top && y != p.bottom - 1 && x != left.x && x != left.x + width - 1) continue;
-      const float k = float(x - left.x) * each;
+    for (int x = left.x; x < left.x + width && x < line; ++x) {
+      if (wire && y >= top + fine && y < bottom - fine && x >= left.x + fine && x < left.x + width - fine) continue;
+      const float k = (float(x - left.x) + middle) * each;
       const float w = 1.0f / (left.w + (right.w - left.w) * k);
       const float depth = by_w ? w : left.z + (right.z - left.z) * k;
-      Dot& d = dots[size_t(y * 256 + x)];
+      Dot& d = dots[size_t(y * line + x)];
       const bool near = p.attributes & 0x4000 ? std::fabs(depth - d.depth) <= 0x200 : depth < d.depth;
       if (kind == 3 && id == 0) {  // where a shadow falls: behind of what is there
         if (!near) d.stencil = true;
@@ -562,8 +616,9 @@ void draw(const Polygon& p, uint32_t control, bool by_w) {
       }
       uint32_t alpha = wire ? 31 : opacity;
       if (t) {
-        const int s = int(std::floor((left.s + (right.s - left.s) * k) * w / 16.0f + 1e-4f)), v = int(std::floor((left.t + (right.t - left.t) * k) * w / 16.0f + 1e-4f));
-        const uint32_t texel = t->texels[size_t(wrapped(v, t->tall, p.texture >> 17 & 1, p.texture >> 19 & 1) * t->wide + wrapped(s, t->wide, p.texture >> 16 & 1, p.texture >> 18 & 1))];
+        const float s = (left.s + (right.s - left.s) * k) * w / 16.0f, v = (left.t + (right.t - left.t) * k) * w / 16.0f;
+        const uint32_t texel = smooth ? filter.of(*t, p.texture, s, v)
+            : t->texels[size_t(wrapped(int(std::floor(v + 1e-4f)), t->tall, p.texture >> 17 & 1, p.texture >> 19 & 1) * t->wide + wrapped(int(std::floor(s + 1e-4f)), t->wide, p.texture >> 16 & 1, p.texture >> 18 & 1))];
         const uint32_t ta = texel >> 24;
         for (int n = 0; n < 3; ++n) {
           const int32_t tc = int32_t(texel >> (8 * n) & 63);
@@ -590,6 +645,58 @@ void draw(const Polygon& p, uint32_t control, bool by_w) {
     }
   }
 }
+
+// The picture is made in bands, by a few threads at once: `work` is given each one's number.
+class Hands {
+ public:
+  void share(int parts, const std::function<void(int)>& work) {
+    if (threads_.empty()) {
+      const int n = std::clamp(int(std::thread::hardware_concurrency()) / 2 - 1, 0, 3);
+      for (int i = 0; i < n; ++i) threads_.emplace_back([this] { wait(); });
+    }
+    {
+      std::lock_guard<std::mutex> l(lock_);
+      work_ = &work, parts_ = parts, next_ = 0, busy_ = int(threads_.size()), ++turn_;
+    }
+    begins_.notify_all();
+    for (int i; (i = next_++) < parts;) work(i);
+    std::unique_lock<std::mutex> l(lock_);
+    ends_.wait(l, [this] { return busy_ == 0; });
+  }
+  ~Hands() {
+    {
+      std::lock_guard<std::mutex> l(lock_);
+      over_ = true;
+    }
+    begins_.notify_all();
+    for (auto& t : threads_) t.join();
+  }
+
+ private:
+  void wait() {
+    uint64_t seen = 0;
+    std::unique_lock<std::mutex> l(lock_);
+    while (true) {
+      begins_.wait(l, [&] { return over_ || turn_ != seen; });
+      if (over_) return;
+      seen = turn_;
+      const auto& work = *work_;
+      const int parts = parts_;
+      l.unlock();
+      for (int i; (i = next_++) < parts;) work(i);
+      l.lock();
+      if (--busy_ == 0) ends_.notify_one();
+    }
+  }
+  std::vector<std::thread> threads_;
+  std::mutex lock_;
+  std::condition_variable begins_, ends_;
+  const std::function<void(int)>* work_ = nullptr;
+  std::atomic<int> next_{0};
+  int parts_ = 0, busy_ = 0;
+  uint64_t turn_ = 0;
+  bool over_ = false;
+} hands;
 
 }  // namespace
 
@@ -672,23 +779,40 @@ void solid_draw() {
   Dot empty;
   empty.color = wider(uint16_t(clear), clear >> 16 & 31), empty.depth = float(far * 0x200 + (far == 0x7FFF ? 0x1FF : 0));
   empty.solid_id = clear >> 24 & 63, empty.clear_id = 255, empty.fog = clear & 0x8000, empty.stencil = false;
-  dots.fill(empty);
   if (control & 0x4000) say_once("a picture behind the 3D is not drawn yet", 0);
-  for (const Polygon& p : shown) draw(p, control, swap_with & 2);
+  const int fine = fineness, line = 256 * fine;
+  dots.resize(size_t(line * 192 * fine));
+  if (fine > 1) solid_fine.resize(dots.size());
+  std::vector<const Texture*> its;  // before the threads: this fills the table
+  its.reserve(shown.size());
+  for (const Polygon& p : shown) its.push_back(control & 1 && p.texture >> 26 & 7 ? &texture_of(p.texture, p.palette) : nullptr);
+  constexpr int kBand = 12;
+  const auto bands = [](const std::function<void(int)>& work) {
+    if (shown.empty()) for (int i = 0; i < 192 / kBand; ++i) work(i);
+    else hands.share(192 / kBand, work);
+  };
+  bands([&](int band) {
+    const int from = band * kBand * fine, to = from + kBand * fine;
+    std::fill(dots.begin() + from * line, dots.begin() + to * line, empty);
+    for (size_t n = 0; n < shown.size(); ++n) draw(shown[n], its[n], control, swap_with & 2, from, to);
+  });
 
   const auto far_from = [&](const Dot& d) { return std::min(0x7FFF, int(d.depth / 0x200)); };
   const uint32_t fog_color = wider(io[0][0x358 / 2], io[0][0x35A / 2] & 31);
   const uint8_t* fog_table = reinterpret_cast<const uint8_t*>(io[0] + 0x360 / 2);
-  for (size_t n = 0; n < dots.size(); ++n) {
+  uint32_t* const out = fine > 1 ? solid_fine.data() : solid.data();
+  bands([&](int band) {
+  const size_t wide = size_t(line), thick_line = size_t(fine), high = 192 * thick_line;
+  for (size_t n = size_t(band * kBand * fine) * wide, end = n + size_t(kBand * fine) * wide; n < end; ++n) {
     const Dot& d = dots[n];
     uint32_t color = d.color;
     if (control & 0x20 && d.clear_id == 255 && color >> 24 == 31) {
-      const size_t x = n % 256, y = n / 256;
+      const size_t x = n % wide, y = n / wide;
       const auto beyond = [&](bool there, size_t m) {
         const Dot& o = there ? dots[m] : empty;
         return o.solid_id != d.solid_id && d.depth < o.depth;
       };
-      if (beyond(x > 0, n - 1) || beyond(x < 255, n + 1) || beyond(y > 0, n - 256) || beyond(y < 191, n + 256))
+      if (beyond(x >= thick_line, n - thick_line) || beyond(x + thick_line < wide, n + thick_line) || beyond(y >= thick_line, n - thick_line * wide) || beyond(y + thick_line < high, n + thick_line * wide))
         color = wider(io[0][(0x330 + d.solid_id / 8 * 2) / 2], color >> 24);
     }
     if (control & 0x80 && d.fog) {
@@ -703,8 +827,25 @@ void solid_draw() {
       }
       color = mixed;
     }
-    solid[n] = (color >> 1 & 31) | (color >> 9 & 31) << 5 | (color >> 17 & 31) << 10 | (color >> 24 & 31) << 16;
+    out[n] = (color >> 1 & 31) | (color >> 9 & 31) << 5 | (color >> 17 & 31) << 10 | (color >> 24 & 31) << 16;
   }
+  if (fine == 1) return;
+  // the console's own picture of it, which a game may keep: each point the middle of its finer ones
+  for (int y = band * kBand; y < (band + 1) * kBand; ++y)
+    for (int x = 0; x < 256; ++x) {
+      uint32_t sum[3] = {0, 0, 0}, all = 0;
+      for (int i = 0; i < fine; ++i)
+        for (int j = 0; j < fine; ++j) {
+          const uint32_t v = out[size_t((y * fine + i) * line + x * fine + j)], a = v >> 16;
+          for (int c = 0; c < 3; ++c) sum[c] += (v >> (5 * c) & 31) * a;
+          all += a;
+        }
+      const uint32_t dots_in = uint32_t(fine * fine);
+      uint32_t v = all ? std::max(1u, (all + dots_in / 2) / dots_in) << 16 : 0;
+      for (int c = 0; c < 3 && all; ++c) v |= (sum[c] + all / 2) / all << (5 * c);
+      solid[size_t(y * 256 + x)] = v;
+    }
+  });
 }
 
 }  // namespace ds

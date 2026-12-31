@@ -20,6 +20,8 @@ std::string save_path, seen_path;
 int until_saved;  // pictures before what changed is written: a game saves in many small pieces
 ds::Picture picture;
 int pictures;
+bool by_itself;      // the 3D's fineness goes down when it is too heavy
+int heavy_seconds;
 struct Second {
   Clock::time_point since = Clock::now();
   int pictures = 0;
@@ -98,6 +100,12 @@ JNIEXPORT jint JNICALL Java_trinuki_menu_DsActivity_picture(JNIEnv* env, jclass,
     const uint64_t did = executed - second.executed, slow = interpreted - second.interpreted;
     std::fprintf(stderr, "[fps] shown %.1f/s, %.1f ms a picture (worst %.1f), %.1f %% native\n", second.pictures / passed, second.total / second.pictures, second.worst,
                  did ? 100.0 - 100.0 * double(std::min(slow, did)) / double(did) : 100.0);
+    // a picture has 16.7 ms, and the screen's drawing needs some; one slow second (a place that loads) says nothing
+    heavy_seconds = second.total / second.pictures > 14 ? heavy_seconds + 1 : 0;
+    if (by_itself && ds::fineness > 1 && heavy_seconds == 3) {
+      ds::fineness = 1;
+      std::fprintf(stderr, "ds: the 3D goes to the console's own resolution: too heavy for this device\n");
+    }
     second = {now, 0, 0, 0, executed, interpreted};
   }
 
@@ -110,6 +118,20 @@ JNIEXPORT jint JNICALL Java_trinuki_menu_DsActivity_picture(JNIEnv* env, jclass,
       return -1;
     }
   return n;
+}
+
+JNIEXPORT void JNICALL Java_trinuki_menu_DsActivity_look(JNIEnv*, jclass, jint scale, jboolean smooth) {
+  by_itself = scale == 0, heavy_seconds = 0;
+  ds::fineness = std::clamp(scale == 0 ? 2 : int(scale), 1, 4), ds::smooth_textures = smooth;
+  std::fprintf(stderr, "ds: 3D at %dx%s, textures %s\n", ds::fineness, by_itself ? " (automatic)" : "", smooth ? "smooth" : "as they are");
+}
+
+JNIEXPORT jint JNICALL Java_trinuki_menu_DsActivity_finer(JNIEnv* env, jclass, jobject pixels) {
+  const ds::FinePicture& f = ds::fine_picture;
+  const size_t size = f.pixels.size() * 4;
+  if (!f.screen || size > size_t(env->GetDirectBufferCapacity(pixels))) return 0;
+  std::memcpy(env->GetDirectBufferAddress(pixels), f.pixels.data(), size);
+  return jint(f.scale * 4 + f.screen);
 }
 
 // The game is left, or out of sight: nothing is lost if Android ends it. True: it met code not converted yet

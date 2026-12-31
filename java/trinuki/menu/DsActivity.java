@@ -51,6 +51,8 @@ public final class DsActivity extends Activity implements GameMenu.Over, Surface
   // nds/android/player.cpp
   private static native String open(String rom, String module, String save, String seen, String log, long clock);
   private static native int picture(int buttons, int x, int y, ByteBuffer pixels, short[] sound);
+  private static native void look(int scale, boolean smooth);  // scale: of the 3D; 0: 2, and 1 where that is too heavy
+  private static native int finer(ByteBuffer pixels);         // the screen with 3D, finer: 4 * its scale + 1 for the upper, 2 for the lower; 0: none
   private static native boolean keep();
 
   private static final Object ENGINE = new Object(); // held by whoever calls it
@@ -71,6 +73,10 @@ public final class DsActivity extends Activity implements GameMenu.Over, Surface
 
   private final Object drawing = new Object();
   private Bitmap next = Bitmap.createBitmap(WIDE, 2 * TALL, Bitmap.Config.ARGB_8888), shown = Bitmap.createBitmap(WIDE, 2 * TALL, Bitmap.Config.ARGB_8888);
+  private Bitmap nextFine, shownFine;                    // the screen with 3D, when it is finer than the console's
+  private int fineNext, fineShown;                       // (as `finer` says)
+  private volatile int scale;
+  private volatile boolean smooth;
   private boolean fresh;                                 // `next` was not drawn yet
   private volatile RectF upper = new RectF(), lower = new RectF();
   private volatile boolean crisp;
@@ -112,6 +118,8 @@ public final class DsActivity extends Activity implements GameMenu.Over, Surface
     fps.setVisibility(settings.value("show_fps").equals("on") ? View.VISIBLE : View.GONE);
     pad = Pads.read(settings.raw("pad"));
     crisp = settings.value("sharpen").equals("on");
+    scale = settings.value("ds_scale").equals("auto") ? 0 : Integer.parseInt(settings.value("ds_scale"));
+    smooth = settings.value("ds_smooth").equals("on");
     if (touch != null) touch.close();
     String controls = settings.value("touch");
     touch = controls.equals("off") ? null : new TouchControls(this, (buttons, x, y, cx, cy) -> fingers = buttons, new File(getExternalFilesDir(null), "touch-ds.txt"), controls,
@@ -209,14 +217,22 @@ public final class DsActivity extends Activity implements GameMenu.Over, Surface
     AudioTrack sound = speaker();
     Hint hint = Build.VERSION.SDK_INT >= 31 ? Hint.of(this) : null;
     ByteBuffer pixels = ByteBuffer.allocateDirect(WIDE * 2 * TALL * 4);
+    ByteBuffer finer = null;
+    int asked = -1;
     short[] samples = new short[8192];
     long due = System.nanoTime(), since = due;
     int count = 0;
     while (playing) {
       long before = System.nanoTime();
-      int at = touched, n;
+      int at = touched, n, fine = 0, look = scale * 2 + (smooth ? 1 : 0);
       synchronized (ENGINE) {
+        if (look != asked) look(look / 2, (look & 1) != 0);
+        asked = look;
         n = picture(fingers | keys | sticks, at < 0 ? -1 : at & 255, at < 0 ? -1 : at >> 8, pixels, samples);
+        if (look / 2 != 1) {
+          if (finer == null) finer = ByteBuffer.allocateDirect(16 * WIDE * TALL * 4);
+          fine = finer(finer);
+        }
       }
       if (hint != null) hint.took(System.nanoTime() - before);
       if (n < 0) {
@@ -226,6 +242,13 @@ public final class DsActivity extends Activity implements GameMenu.Over, Surface
       pixels.rewind();
       synchronized (drawing) {
         next.copyPixelsFromBuffer(pixels);
+        fineNext = fine;
+        if (fine != 0) {
+          int wide = WIDE * (fine >> 2);
+          if (nextFine == null || nextFine.getWidth() != wide) nextFine = Bitmap.createBitmap(wide, TALL * (fine >> 2), Bitmap.Config.ARGB_8888);
+          finer.rewind();
+          nextFine.copyPixelsFromBuffer(finer);
+        }
         fresh = true;
         drawing.notifyAll();
       }
@@ -337,6 +360,12 @@ public final class DsActivity extends Activity implements GameMenu.Over, Surface
         fresh = false;
         shown.eraseColor(Color.BLACK);
         new Canvas(shown).drawBitmap(next, 0, 0, null);
+        fineShown = fineNext;
+        if (fineShown != 0) {
+          if (shownFine == null || shownFine.getWidth() != nextFine.getWidth()) shownFine = Bitmap.createBitmap(nextFine.getWidth(), nextFine.getHeight(), Bitmap.Config.ARGB_8888);
+          shownFine.eraseColor(Color.BLACK);
+          new Canvas(shownFine).drawBitmap(nextFine, 0, 0, null);
+        }
         up = upper;
         low = lower;
       }
@@ -350,8 +379,8 @@ public final class DsActivity extends Activity implements GameMenu.Over, Surface
       try {
         p.setFilterBitmap(!crisp);
         c.drawColor(Color.BLACK);
-        if (!up.isEmpty()) c.drawBitmap(shown, one, up, p);
-        if (!low.isEmpty()) c.drawBitmap(shown, two, low, p);
+        if (!up.isEmpty()) c.drawBitmap((fineShown & 3) == 1 ? shownFine : shown, (fineShown & 3) == 1 ? null : one, up, p);
+        if (!low.isEmpty()) c.drawBitmap((fineShown & 3) == 2 ? shownFine : shown, (fineShown & 3) == 2 ? null : two, low, p);
       } finally {
         holder.unlockCanvasAndPost(c);
       }

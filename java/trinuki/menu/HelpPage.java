@@ -9,7 +9,7 @@ final class HelpPage extends Page {
     {"1", "Add", "Pick a DS or 3DS game dumped from your own console: .nds, .3ds, .cci, .cxi, .cia, .3dsx or a .zip with one. The app makes a copy of it."},
     {"2", "Prepare", "This device translates the game and compiles a program of its own. Slow the first time; instant afterwards."},
     {"3", "Play", "Use the buttons on the screen or a gamepad. The bottom screen takes touches. Android's Back button lets you leave."},
-    {"4", "If the game stops", "When it reaches code not translated yet, the app learns it, recompiles what changed and starts the game again. A DS game goes on, slower there, until prepared again."},
+    {"4", "If the game stops", "At code not translated yet, the app learns it, rebuilds and restarts the game. A DS game only slows down there."},
   };
 
   private final String version;

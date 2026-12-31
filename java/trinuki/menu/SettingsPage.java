@@ -23,11 +23,11 @@ final class SettingsPage extends Page {
   @Override void build(float x0, float x1) {
     float e = x0 + 40, f = x1 - 40;
     window = new RectF(e, 128, f, 540);
-    List<Settings.Option> options = a.visibleOnes(j != null && j.rom.ds);
+    List<Settings.Option> options = a.visibleOnes(j == null ? null : j.rom.ds);
     for (int i = 0; i < options.size(); ++i) {
       Settings.Option o = options.get(i);
       float y = window.top + 20 + i * STEP;
-      Item it = new Item(new RectF(e + 26, y, f - 26, y + HEIGHT), o.name + ": " + o.texts[a.index(o)], null, (c, r, focus, held) -> line(c, r, o, focus));
+      Item it = new Item(new RectF(e + 26, y, f - 26, y + HEIGHT), label(o) + ": " + o.texts[a.index(o)], null, (c, r, focus, held) -> line(c, r, o, focus));
       it.scrolls = true;
       it.less = () -> change(o, -1);
       it.more = () -> change(o, 1);
@@ -38,6 +38,9 @@ final class SettingsPage extends Page {
     hints.add(new Hint('B', "Back", this::back));
     if (a.hasOwn()) hints.add(new Hint('Y', j == null ? "Reset" : "Use shared", this::reset));
   }
+
+  // among one game's settings, which console they are for goes without saying
+  private String label(Settings.Option o) { return j != null ? o.name.replace(" (DS)", "") : o.name; }
 
   private void change(Settings.Option o, int step) {
     if (o.key.equals("pad")) {
@@ -69,7 +72,7 @@ final class SettingsPage extends Page {
   private void line(Canvas c, RectF r, Settings.Option o, boolean focus) {
     d.keycap(c, r, 22, false);
     boolean changed = a.ownValue(o);
-    d.text(c, o.name, r.left + 30, r.centerY() + 10, 29, Art.INK, true, Art.LEFT, r.width() - VALUE - 40);
+    d.text(c, label(o), r.left + 30, r.centerY() + 10, 29, Art.INK, true, Art.LEFT, r.width() - VALUE - 40);
     RectF v = new RectF(r.right - VALUE + 60, r.top + 11, r.right - 66, r.bottom - 13);
     d.box(c, v, 14, focus ? 0xFFDDF8EC : 0xFFE9E9ED);
     d.text(c, o.texts[a.index(o)], v.centerX(), r.centerY() + 9, 26, changed ? 0xFF0B7F59 : Art.INK, true, Art.CENTERED, v.width() - 16);
@@ -95,7 +98,7 @@ final class SettingsPage extends Page {
     // what the chosen one does
     RectF b = new RectF(x0 + 40, 554, x1 - 40, 634);
     d.gradient(c, b, 22, 0xF5FFFFFF, 0xF0F1F1F5);
-    Settings.Option o = a.visibleOnes(j != null && j.rom.ds).get(focus);
+    Settings.Option o = a.visibleOnes(j == null ? null : j.rom.ds).get(focus);
     d.paragraph(c, o.over, b.left + 26, b.top + 11, b.width() - 52, 23, Art.INK, false, 0, 2);
     paintItems(c, false);
   }

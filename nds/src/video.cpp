@@ -1,10 +1,13 @@
 // The two screens, a line at a time.
 #include <algorithm>
 #include <cstring>
+#include <vector>
 
 #include "ds.hpp"
 
 namespace ds {
+
+FinePicture fine_picture;
 
 namespace {
 
@@ -180,7 +183,9 @@ struct Engine {
     return v;
   }
 
-  void layers(int y, Line& out) const {
+  // fine: the same line with the finer 3D part, if it has one
+  void layers(int y, Line& out, std::vector<uint16_t>* fine = nullptr) const {
+    if (fine) fine->clear();
     if (control & 0x80) return out.fill(0xFFFF);
     // the kind of the third and the fourth background, by mode: 1 text, 2 turned, 3 extended
     static constexpr uint8_t kThird[8] = {1, 1, 2, 1, 2, 3, 4, 0}, kFourth[8] = {1, 2, 2, 3, 3, 3, 0, 0};
@@ -230,18 +235,57 @@ struct Engine {
 
     const uint32_t how = r[0x28], effect = how >> 6 & 3;
     const uint32_t first = std::min(16, r[0x29] & 31), second = std::min(16, r[0x29] >> 8 & 31), by = std::min(16, r[0x2A] & 31);
-    for (size_t x = 0; x < 256; ++x) {
-      const bool can_mix = how >> (8 + whose[x]) & 1 && whose[x] < 6;
-      if (who[x] == 4 && sheer[x] && can_mix) {
-        if (sheer[x] == 1) out[x] = mix(out[x], first, under[x], second, 4);
-        else out[x] = mix(out[x], sheer[x] - 1u, under[x], 17u - sheer[x], 4);
-      } else if (who[x] == 0 && has_solid && can_mix && opacity[x] < 31) out[x] = mix(out[x], opacity[x] + 1u, under[x], 31u - opacity[x], 5);
-      else if (allowed[x] & 32 && how >> who[x] & 1) {
-        if (effect == 1 && can_mix) out[x] = mix(out[x], first, under[x], second, 4);
-        else if (effect == 2) out[x] = mix(out[x], 16 - by, 0x7FFF, by, 4);
-        else if (effect == 3) out[x] = mix(out[x], 16 - by, 0, 0, 4);
+    const auto mixed = [&](uint16_t over, uint8_t its, uint16_t below, uint8_t of, size_t x, uint8_t opaque) -> uint16_t {
+      const bool can_mix = how >> (8 + of) & 1 && of < 6;
+      if (its == 4 && sheer[x] && can_mix) {
+        if (sheer[x] == 1) return mix(over, first, below, second, 4);
+        return mix(over, sheer[x] - 1u, below, 17u - sheer[x], 4);
+      }
+      if (its == 0 && has_solid && can_mix && opaque < 31) return mix(over, opaque + 1u, below, 31u - opaque, 5);
+      if (allowed[x] & 32 && how >> its & 1) {
+        if (effect == 1 && can_mix) return mix(over, first, below, second, 4);
+        if (effect == 2) return mix(over, 16 - by, 0x7FFF, by, 4);
+        if (effect == 3) return mix(over, 16 - by, 0, 0, 4);
+      }
+      return over;
+    };
+    if (fine && has_solid) {
+      // the two uppermost without the 3D part, and how many are over it
+      Line over, below;
+      std::array<uint8_t, 256> its, of, above;
+      over.fill(color(0)), below.fill(kSolid), its.fill(5), of.fill(6), above.fill(2);
+      const auto lay = [&](const Line& from, uint8_t layer, size_t x) {
+        below[x] = over[x], of[x] = its[x], over[x] = from[x], its[x] = layer, ++above[x];
+      };
+      for (int priority = 3; priority >= 0; --priority) {
+        for (int n = 3; n >= 0; --n)
+          if (control >> (8 + n) & 1 && (r[4 + n] & 3) == priority)
+            for (size_t x = 0; x < 256; ++x)
+              if (allowed[x] >> n & 1) {
+                if (n == 0) above[x] = 0;
+                else if (drawn[n][x]) lay(drawn[n], uint8_t(n), x);
+              }
+        if (control & 0x1000)
+          for (size_t x = 0; x < 256; ++x)
+            if (figures[x] && order[x] == priority && allowed[x] & 16) lay(figures, 4, x);
+      }
+      const size_t k = size_t(fineness);
+      fine->resize(256 * k * k);
+      const uint32_t from = r[8] & 511;
+      for (size_t x = 0; x < 256; ++x) {
+        const uint16_t plain = mixed(over[x], its[x], below[x], of[x], x, 31);
+        const uint32_t sx = (uint32_t(x) + from) & 511;
+        for (size_t i = 0; i < k; ++i)
+          for (size_t j = 0; j < k; ++j) {
+            uint16_t v = plain;
+            if (above[x] < 2 && sx < 256)
+              if (const uint32_t s = solid_fine[((size_t(y) * k + i) * 256 + sx) * k + j]; s >> 16)
+                v = above[x] ? mixed(over[x], its[x], uint16_t(s) | kSolid, 0, x, 31) : mixed(uint16_t(s) | kSolid, 0, over[x], its[x], x, uint8_t(s >> 16));
+            (*fine)[(i * 256 + x) * k + j] = v;
+          }
       }
     }
+    for (size_t x = 0; x < 256; ++x) out[x] = mixed(out[x], who[x], under[x], whose[x], x, opacity[x]);
   }
 
   // what this engine draws goes to video memory as well
@@ -268,13 +312,15 @@ struct Engine {
     }
   }
 
-  void line(int y, uint32_t* pixels) const {
+  void line(int y, uint32_t* pixels, int screen) const {
     Line out;
     const bool lit = power & 1 && power & (e ? 0x200 : 2);
     const uint32_t show = control >> 16 & (e ? 1 : 3);
     const bool captures = !e && r[0x33] & 0x8000;
     Line drawn;
-    if (show == 1 || captures) layers(y, drawn);
+    static std::vector<uint16_t> fine;
+    fine.clear();
+    if (show == 1 || captures) layers(y, drawn, !e && fineness > 1 && show == 1 ? &fine : nullptr);
     if (captures) capture(y, drawn);
     switch (show) {
       case 1: out = drawn; break;
@@ -285,16 +331,29 @@ struct Engine {
       default: out.fill(0xFFFF);
     }
     const uint32_t bright = r[0x36] >> 14, by = std::min(16, r[0x36] & 31);
-    for (size_t x = 0; x < 256; ++x) {
+    const auto seen = [&](uint16_t from) {
       uint32_t rgba = 0xFF000000;
       for (int i = 0; i < 3 && lit; ++i) {
-        uint32_t v = out[x] >> (5 * i) & 31;
+        uint32_t v = from >> (5 * i) & 31;
         v = v << 3 | v >> 2;
         if (bright == 1) v += (255 - v) * by / 16;
         if (bright == 2) v -= v * by / 16;
         rgba |= v << (8 * i);
       }
-      pixels[x] = rgba;
+      return rgba;
+    };
+    for (size_t x = 0; x < 256; ++x) pixels[x] = seen(out[x]);
+    if (e) return;
+    if (y == 0) fine_picture.screen = 0, fine_picture.scale = fineness;
+    if (fineness == 1) return;
+    const size_t k = size_t(fineness), wide = 256 * k;
+    fine_picture.pixels.resize(wide * 192 * k);
+    uint32_t* const to = fine_picture.pixels.data() + size_t(y) * k * wide;
+    if (!fine.empty()) {
+      fine_picture.screen = screen;
+      for (size_t n = 0; n < fine.size(); ++n) to[n] = seen(fine[n]);
+    } else {
+      for (size_t n = 0; n < wide * k; ++n) to[n] = pixels[n % wide / k];
     }
   }
 };
@@ -322,7 +381,7 @@ void draw_line(int y, Picture& picture) {
   for (int e = 0; e < 2; ++e) {
     if (y == 0)
       for (int n = 0; n < 2; ++n) take_reference(e, n, 0), take_reference(e, n, 1);
-    Engine(e).line(y, ((e == 0) == above ? picture.top : picture.bottom).data() + y * 256);
+    Engine(e).line(y, ((e == 0) == above ? picture.top : picture.bottom).data() + y * 256, (e == 0) == above ? 1 : 2);
     for (int n = 0; n < 2; ++n)
       for (int axis = 0; axis < 2; ++axis) reference[e][n][axis] += int16_t(io[0][e * 0x800 + 0x10 + n * 8 + 1 + axis * 2]);
   }

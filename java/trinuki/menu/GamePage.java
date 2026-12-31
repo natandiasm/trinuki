@@ -32,7 +32,7 @@ final class GamePage extends Page {
     for (File one : f) bytes += one.length();
     saves = f.isEmpty() ? "No saves yet" : (f.size() == 1 ? "1 file" : f.size() + " files") + "  ·  " + SaveFiles.sizeText(bytes);
     Settings a = Settings.of(t.owner, j);
-    if (j.rom.ds) settings = "Screens, touch controls  ·  FPS " + (a.value("show_fps").equals("on") ? "on screen" : "hidden");
+    if (j.rom.ds) settings = "3D " + (a.value("ds_scale").equals("auto") ? "automatic" : a.value("ds_scale") + "×") + "  ·  FPS " + (a.value("show_fps").equals("on") ? "on screen" : "hidden");
     else settings = "Picture " + (a.value("scale").equals("auto") ? "automatic" : a.value("scale") + "×") + "  ·  FPS " + (a.value("show_fps").equals("on") ? "on screen" : "hidden");
   }
 
