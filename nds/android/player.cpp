@@ -222,7 +222,7 @@ JNIEXPORT jint JNICALL Java_trinuki_menu_DsActivity_finer(JNIEnv* env, jclass, j
 // The last picture for the graphics chip, one of those to show: to be drawn, then given back. 0: no more of them
 JNIEXPORT jlong JNICALL Java_trinuki_menu_DsActivity_take(JNIEnv*, jclass, jint which) {
   if (!ds::to_gpu || which < 0 || which >= ds::solid_views || !ds::gpu_pictures[size_t(which)] || !ds::gpu_pictures[size_t(which)]->layers) return 0;
-  return reinterpret_cast<jlong>(new Taken{ds::gpu_pictures[size_t(which)], ds::gpu_repeated});
+  return reinterpret_cast<jlong>(new Taken{ds::gpu_pictures[size_t(which)], ds::gpu_repeated[size_t(which)]});
 }
 
 JNIEXPORT void JNICALL Java_trinuki_menu_DsActivity_giveBack(JNIEnv*, jclass, jlong taken) { delete reinterpret_cast<Taken*>(taken); }

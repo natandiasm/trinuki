@@ -9,7 +9,10 @@
 namespace ds {
 
 std::array<FinePicture, kMostPictures> fine_pictures;
-Repeated gpu_repeated;
+std::array<Repeated, 4> gpu_repeated;
+std::shared_ptr<const Planned> gpu_planned;
+int64_t solid_drawn;
+std::array<int64_t, 2> copied_at;
 
 namespace {
 
@@ -25,6 +28,8 @@ bool has_solid_here;             // in this line
 struct Kept {
   std::array<uint16_t, 256 * 192> points;
   Repeated of;
+  std::shared_ptr<const Planned> planned;  // how it moves, if it does
+  bool fills = false;                      // about all of the screen: of less, only its last shape is known
 };
 Kept kept[2];
 Kept* keeping;                   // the one under way, if it can be used
@@ -501,7 +506,7 @@ struct Engine {
     if (!e && y == 0) {
       const uint32_t c = r[0x32] | uint32_t(r[0x33]) << 16;
       keeping = to_gpu && captures && (c >> 20 & 3) == 3 && !(c >> 29 & 3) ? &kept[kept_last ^= 1] : nullptr;
-      if (keeping) keeping->of = {};
+      if (keeping) keeping->of = {}, keeping->planned = nullptr;
       only_solid = c >> 24 & 1, hidden = keeping && show != 1 && !only_solid ? std::make_shared<Layers>() : nullptr;
     }
     if (!e && !captures) keeping = nullptr;
@@ -587,8 +592,8 @@ std::shared_ptr<const Layers> bare() {
 
 // Is a screen, or a part of it, one of those kept before? Then it is shown as it was drawn
 void look_for_kept(Layers& l) {
-  gpu_repeated = {};
-  size_t most = 256 * 192 / 8;
+  gpu_repeated.fill({});
+  size_t most = 0;
   const Kept* found = nullptr;
   const auto whole_one = [](uint16_t c) {
     uint32_t v = 0xFF000000;
@@ -599,15 +604,25 @@ void look_for_kept(Layers& l) {
     for (int screen = 1; screen <= 2; ++screen) {
       if (!k.of.picture || screen == l.screen) continue;
       const uint32_t* const shown = l.both.data() + (screen == 2 ? 256 * 192 : 0);
-      size_t same = 0;
-      for (size_t i = 0; i < k.points.size(); ++i) same += k.points[i] & 0x7FFF && shown[i] == whole_one(k.points[i]);
-      if (same > most) most = same, found = &k, l.repeated = screen;
+      size_t same = 0, drawn = 0;
+      for (size_t i = 0; i < k.points.size(); ++i) {
+        const bool some = k.points[i] & 0x7FFF;
+        drawn += some, same += some && shown[i] == whole_one(k.points[i]);
+      }
+      // a large part of the screen, or about all of something small
+      if (same > most && (same > 256 * 192 / 8 || (same >= 256 && same * 4 >= drawn * 3))) most = same, found = &k, l.repeated = screen;
     }
   if (!found) return;
   uint32_t* const shown = l.both.data() + (l.repeated == 2 ? 256 * 192 : 0);
   for (size_t i = 0; i < found->points.size(); ++i)
     if (found->points[i] & kSolid && shown[i] == whole_one(found->points[i])) shown[i] &= 0xFFFFFF;
-  gpu_repeated = found->of;
+  gpu_repeated.fill(found->of);
+  if (found->fills) copied_at[size_t(l.repeated == 1)] = solid_drawn;
+  if (!found->planned || found->planned->each != pictures_each) return;
+  if (solid_views == 1)
+    for (int i = 1; i < pictures_each; ++i) gpu_pictures[size_t(i)] = gpu_pictures[0];
+  solid_views = pictures_each;
+  for (int i = 0; i < solid_views; ++i) gpu_repeated[size_t(i)].picture = found->planned->at(solid_drawn, i);
 }
 
 void take_reference(int e, int n, int axis) {
@@ -619,8 +634,9 @@ void take_reference(int e, int n, int axis) {
 
 void video_reset() {
   std::memset(reference, 0, sizeof reference);
-  for (Kept& k : kept) k.of = {};
-  keeping = nullptr, hidden = nullptr, gpu_repeated = {};
+  for (Kept& k : kept) k.of = {}, k.planned = nullptr;
+  copied_at.fill(-100);
+  keeping = nullptr, hidden = nullptr, gpu_repeated.fill({});
 }
 
 void video_register_written(int engine, uint32_t offset) {
@@ -647,10 +663,16 @@ void draw_line(int y, Picture& picture) {
       if (gpu_pictures[size_t(i)]) gpu_pictures[size_t(i)]->layers = mixing;
     if (!mixing->screen) solid_views = 1;  // it was not shown: nothing moved
     look_for_kept(*mixing);
-    if (keeping && solid_views == 1 && gpu_pictures[0]) {
+    const auto whole = gpu_planned ? gpu_planned->pictures.back() : solid_views == 1 ? gpu_pictures[0] : nullptr;
+    if (keeping && whole) {
       const std::shared_ptr<const Layers> around = only_solid ? bare() : hidden ? hidden : mixing;
       const bool plain = std::all_of(around->lines.begin(), around->lines.end(), [](const auto& line) { return line[0] == 1 && line[1] == 0; });
-      if (around->screen && plain) keeping->of = {gpu_pictures[0], around};
+      if (around->screen && plain) {
+        keeping->of = {whole, around};
+        const auto covered = std::count_if(keeping->points.begin(), keeping->points.end(), [](uint16_t v) { return v & kSolid; });
+        keeping->fills = covered * 20 >= 256 * 192 * 19;
+        if (keeping->fills) keeping->planned = gpu_planned;
+      }
     }
     keeping = nullptr, hidden = nullptr;
     mixing = nullptr;

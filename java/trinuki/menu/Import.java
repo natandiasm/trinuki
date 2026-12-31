@@ -91,7 +91,14 @@ abstract class Import {
     f.read(0, h.array(), 0, n);
     if (Source.magic(h, 0, "7z\274\257\47\34") || Source.magic(h, 0, "Rar!") || Source.magic(h, 0, "\37\213") || Source.magic(h, 0, "\3757zXZ") || Source.magic(h, 0, "(\265/\375"))
       return "This is a compressed archive Trinuki does not open. Extract the game from it, or make it a .zip.";
-    if (isDs(h)) return "This is a game for the DSi alone, or DSiWare. Trinuki runs DS and 3DS games.";
+    if (isDs(h)) {
+      ByteBuffer kind = ByteBuffer.allocate(4); // the upper half of the DSi title's number: a cartridge, a download, the console's own
+      if (f.size() >= 0x238) f.read(0x234, kind.array(), 0, 4);
+      boolean of = kind.get(2) == 3 && kind.get(1) == 0 && kind.get(3) == 0;
+      if (of && kind.get(0) == 4) return "This is DSiWare, a download for the DSi alone. Trinuki runs DS and 3DS games, and those made for both the DS and the DSi.";
+      if (of && kind.get(0) != 0) return "This is a part of the DSi itself, not a game.";
+      return "This is a game for the DSi alone. Trinuki does not run these yet, only DS games and those made for both the DS and the DSi.";
+    }
     if (h.get(0xB2) == (byte) 0x96 && Source.magic(h, 4, "\44\377\256\121")) return "This is a Game Boy Advance game. Trinuki runs DS and 3DS games.";
     if (Source.magic(h, 0, "SMDH")) return "This is only a program's icon and title (.smdh). Choose the .3dsx beside it.";
     if (Source.magic(h, 0, "FIRM")) return "This is a console's firmware, not a game.";

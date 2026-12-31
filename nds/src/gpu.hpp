@@ -83,7 +83,20 @@ struct Repeated {
   std::shared_ptr<const GpuPicture> picture;
   std::shared_ptr<const Layers> layers;
 };
-extern Repeated gpu_repeated;  // of the last picture; often none
+extern std::array<Repeated, 4> gpu_repeated;  // for each of `gpu_pictures`; often none
+
+// Of a scene that is shown first by itself, then as a copy: how it is reached from the one before, picture by picture
+struct Planned {
+  std::vector<std::shared_ptr<GpuPicture>> pictures;  // the last is the scene as the game made it
+  int64_t from = 0;                                   // when the first is shown, as `solid_drawn`
+  int each = 1;                                       // how many for one of the console's
+  const std::shared_ptr<GpuPicture>& at(int64_t now, int which) const {
+    return pictures[size_t(std::min<int64_t>((now - from) * each + which, int64_t(pictures.size()) - 1))];
+  }
+};
+extern std::shared_ptr<const Planned> gpu_planned;    // the scene's now; often none
+extern std::array<int64_t, 2> copied_at;              // when each screen (1: the upper) last had a copy that can move
+extern int64_t solid_drawn;                           // the console's pictures so far
 
 extern bool to_gpu;     // the 3D is not drawn but handed over; what a game reads back is still drawn, at the console's size
 extern int gpu_scale;

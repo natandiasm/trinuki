@@ -60,6 +60,8 @@ struct Figure {  // a polygon as the game sent it, nothing cut off yet
 struct Scene {
   std::vector<Figure> figures;
   std::vector<Matrix> matrices;
+  int screen = -1;   // where it was shown: 1 the upper; and since which picture
+  int64_t from = 0;
   void clear() { figures.clear(), matrices.clear(); }
 };
 
@@ -82,7 +84,8 @@ int32_t test_position[4];
 int16_t test_direction[3];
 
 std::vector<Polygon> made, shown;
-Scene scene_made, scene_shown, scene_before;  // only for the pictures in between
+Scene scene_made, scene_shown, scene_before, scene_older;  // only for the pictures in between
+const Scene* earlier = &scene_before;  // the one the scene shown comes from
 int matrix_number, matrix_kept = -1;
 int vertices_made;
 uint32_t swap_with;
@@ -813,7 +816,11 @@ class Hands {
 
 // ---- the pictures in between: each figure part of the way from where it was to where it is
 int still, since_swap, swap_every = 1;  // in the console's pictures
-bool paired;
+bool paired, fresh;       // fresh: the scene shown was not drawn yet
+int period;               // from the scene it comes from to this one
+// A game with 3D on both screens draws one, then the other, and shows a copy of the one before: a scene comes from the
+// one before the last
+bool turns;
 std::vector<int> partner;  // of each figure shown: the one it was, or -1
 bool camera_known;
 using Wide = std::array<double, 16>;
@@ -889,7 +896,7 @@ double half_of(std::vector<double>& v) {
 // Finds what each figure was in the picture before. The game says nothing of it: the same points of a model are the same
 // figure, and among copies of a model, the one that is where the camera's move takes it
 void pair_up() {
-  const auto &was = scene_before.figures, &is = scene_shown.figures;
+  const auto &was = earlier->figures, &is = scene_shown.figures;
   paired = camera_known = false;
   partner.assign(is.size(), -1);
   if (was.empty() || is.empty()) return;
@@ -924,13 +931,13 @@ void pair_up() {
     for (size_t k = 0; k < 12; ++k) {
       const auto [from, to] = sure[k * (sure.size() - 1) / 11];
       Wide m;
-      if (!way(scene_before.matrices[size_t(was[size_t(from)].matrix)], scene_shown.matrices[size_t(is[size_t(to)].matrix)], m)) continue;
+      if (!way(earlier->matrices[size_t(was[size_t(from)].matrix)], scene_shown.matrices[size_t(is[size_t(to)].matrix)], m)) continue;
       off.clear();
       for (size_t n = 0, step = std::max<size_t>(1, sure.size() / 64); n < sure.size(); n += step)
         off.push_back(apart(moved(places_was[size_t(sure[n].first)], m), places[size_t(sure[n].second)]));
       if (const double d = half_of(off); d < best) {
         Wide back;
-        if (!way(scene_shown.matrices[size_t(is[size_t(to)].matrix)], scene_before.matrices[size_t(was[size_t(from)].matrix)], back)) continue;
+        if (!way(scene_shown.matrices[size_t(is[size_t(to)].matrix)], earlier->matrices[size_t(was[size_t(from)].matrix)], back)) continue;
         best = d, camera = m, camera_back = back;
       }
     }
@@ -957,13 +964,36 @@ void pair_up() {
         if (const double d = apart(places_was[j], places[i]); d < nearest) nearest = d, best = int(j);
     if (best >= 0) take(i, best);
   }
-  // points the game made anew: the one after its neighbor's, if it looks the same and is about there
+  // points the game made anew: the one after its neighbor's, if it looks the same and is about there, or went where its
+  // neighbor did; or the only one that looks so, now and before
+  const auto looks = [](const Figure& f) { return ((uint64_t(f.texture) << 32 | f.palette) ^ uint64_t(f.count) << 61) + f.deep; };
+  static std::vector<std::pair<uint64_t, int>> left, left_now;
+  left.clear(), left_now.clear();
+  for (size_t j = 0; j < was.size(); ++j) left.emplace_back(looks(was[j]), int(j));
+  for (size_t i = 0; i < is.size(); ++i) left_now.emplace_back(looks(is[i]), int(i));
+  std::sort(left.begin(), left.end()), std::sort(left_now.begin(), left_now.end());
+  const auto only = [](const std::vector<std::pair<uint64_t, int>>& in, uint64_t look) {
+    const auto it = std::lower_bound(in.begin(), in.end(), std::pair<uint64_t, int>(look, -1));
+    return it != in.end() && it->first == look && (it + 1 == in.end() || it[1].first != look) ? it->second : -1;
+  };
   for (size_t i = 0; i < is.size(); ++i) {
     if (partner[i] >= 0) continue;
+    const uint64_t look = looks(is[i]);
     const size_t j = i ? size_t(partner[i - 1] + 1) : 0;
-    if ((i && !j) || j >= was.size() || taken[j]) continue;
-    const Figure &a = was[j], &b = is[i];
-    if (a.count == b.count && a.texture == b.texture && a.palette == b.palette && a.deep == b.deep && apart(places_was[j], places[i]) < 0.15) take(i, int(j));
+    if ((!i || j) && j < was.size() && !taken[j] && looks(was[j]) == look) {
+      Place there = places_was[j];
+      if (i) {
+        const Place &a = places_was[j - 1], &b = places[i - 1];
+        if (a[3] >= 1 && b[3] >= 1)
+          for (size_t k = 0; k < 2; ++k) there[k] += (b[k] / b[3] - a[k] / a[3]) * there[3];
+      }
+      if (apart(places_was[j], places[i]) < 0.15 || (apart(there, places[i]) < 0.15 && apart(places_was[j], places[i]) < 0.6)) {
+        take(i, int(j));
+        continue;
+      }
+    }
+    if (is[i].texture >> 26 & 7 && only(left_now, look) >= 0)
+      if (const int one = only(left, look); one >= 0 && !taken[size_t(one)] && apart(places_was[size_t(one)], places[i]) < 0.6) take(i, one);
   }
 
   // another place, or another camera: nothing goes from one to the other
@@ -986,7 +1016,7 @@ void part_way(double k, std::vector<Polygon>& out) {
     Figure f = scene_shown.figures[i];
     const auto toward = [k](double from, int32_t to) { return int32_t(std::lround(from + (to - from) * k)); };
     if (partner[i] >= 0) {
-      const Figure& was = scene_before.figures[size_t(partner[i])];
+      const Figure& was = earlier->figures[size_t(partner[i])];
       // a texture that starts over does not run back
       bool slides = true;
       for (int c = 0; c < f.count; ++c)
@@ -1024,7 +1054,8 @@ void solid_reset() {
   std::memset(view, 0, sizeof view), view[2] = 255, view[3] = 191;
   std::memset(test_position, 0, sizeof test_position), std::memset(test_direction, 0, sizeof test_direction);
   made.clear(), shown.clear(), textures.clear(), vertices_made = 0;
-  scene_made.clear(), scene_shown.clear(), scene_before.clear(), matrix_kept = -1, still = 0, since_swap = 0, swap_every = 1;
+  for (Scene* s : {&scene_made, &scene_shown, &scene_before, &scene_older}) s->clear(), s->screen = -1, s->from = 0;
+  fresh = turns = paired = false, gpu_planned = nullptr, solid_drawn = 0, matrix_kept = -1, still = 0, since_swap = 0, swap_every = 1;
   swap_asked = false, shown_changed = true, swap_with = 0, packed = 0, parameters_got = 0, single = -1;
   tex_s = tex_t = raw_s = raw_t = 0;
   solid.fill(0);
@@ -1077,9 +1108,8 @@ void solid_swap() {
   ++since_swap;
   if (!swap_asked) return;
   if (pictures_each || !scene_shown.figures.empty()) {
-    std::swap(scene_before, scene_shown), std::swap(scene_shown, scene_made), scene_made.clear(), matrix_kept = -1;
-    swap_every = since_swap;
-    pair_up();
+    std::swap(scene_older, scene_before), std::swap(scene_before, scene_shown), std::swap(scene_shown, scene_made), scene_made.clear(), matrix_kept = -1;
+    swap_every = since_swap, fresh = true;
   }
   since_swap = 0;
   swap_asked = false, shown_changed = true;
@@ -1327,6 +1357,34 @@ void solid_draw() {
   solid_views = 1, solid_view[0] = &solid_fine;
   if (io[0][0x66 / 2] & 0x8000) still = 30;  // a game that keeps its 3D shows it on both screens by turns, or stops it
   else if (still) --still;
+  ++solid_drawn;
+  if (fresh) {
+    fresh = false, gpu_planned = nullptr;
+    scene_shown.screen = power >> 15 & 1, scene_shown.from = solid_drawn;
+    const int64_t all = solid_drawn - scene_older.from, half = solid_drawn - scene_before.from;
+    turns = to_gpu && still && scene_older.screen == scene_shown.screen && scene_before.screen != scene_shown.screen && all == 2 * half && all <= 4 &&
+            solid_drawn - copied_at[size_t(scene_shown.screen)] <= 8;
+    earlier = turns ? &scene_older : &scene_before;
+    period = turns ? int(all) : swap_every;
+    pair_up();
+    if (turns && pictures_each && paired) {
+      // all of them now: half of them are shown as a copy, when the game may have changed the textures
+      const auto all_of_it = std::make_shared<Planned>();
+      const int of = period * n;
+      static std::vector<Polygon> list;
+      for (int i = 1; i < of; ++i) part_way(double(i) / of, list), all_of_it->pictures.push_back(hand_over(list));
+      all_of_it->pictures.push_back(hand_over(shown)), all_of_it->from = solid_drawn, all_of_it->each = n;
+      gpu_planned = all_of_it;
+    }
+  }
+  if (gpu_planned && (!to_gpu || gpu_planned->each != pictures_each)) gpu_planned = nullptr;
+  if (gpu_planned) {
+    if (still) draw_all(shown, solid_fine, side, true);
+    solid_views = n;
+    for (int i = 0; i < n; ++i) gpu_pictures[size_t(i)] = gpu_planned->at(solid_drawn, i), solid_view[size_t(i)] = &solid_fine;
+    gpu_beyond = side ? beyond_covered(shown) : 0;
+    return;
+  }
   bool real = !pictures_each || still || !paired || swap_every > 4;
   if (!real) {
     solid_views = n;

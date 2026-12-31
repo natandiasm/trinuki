@@ -23,7 +23,11 @@ ninja -C build-nds
 
 Both processors, memory, timers, DMA, the cartridge, the 2D screens, the 3D part, sound, saves of any size, buttons, touch, microphone and clock.
 
-Missing: the wireless, and pictures in between when a game shows its 3D on both screens by turns (sharper there by the graphics chip only). Games for the DSi alone do not run.
+Missing: the wireless. When a game shows its 3D on both screens by turns, it is sharper and has pictures in between by the graphics chip only.
+
+Games for the DSi alone do not run. Those for both the DS and the DSi run as on a DS. What the DSi ones need: their two further programs
+(their header's 0x1C0 to 0x1DF), 16 MB of memory, the faster ARM9, the three new blocks of shared memory, and the new devices: SCFG, NDMA, I2C,
+AES, the other sound and touch chip, the SD card and the cameras. A copy that is still encrypted cannot be used: no key is here.
 
 ## Where it comes from
 
