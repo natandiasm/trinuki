@@ -133,11 +133,24 @@ void main() {
 }
 )";
 
+// a screen of 2D with a picture done before where it was repeated
+const char* const kJoinFragment = R"(
+uniform sampler2D both, sharp;
+uniform int each, side, first;
+out vec4 color;
+void main() {
+  ivec2 p = ivec2(gl_FragCoord.xy);
+  vec4 plain = texelFetch(both, ivec2(p.x / each, p.y / each + first), 0);
+  vec4 its = texelFetch(sharp, ivec2(p.x + side * each, p.y), 0);
+  color = vec4(plain.a < 0.5 ? its.rgb + plain.rgb * (1.0 - its.a) : plain.rgb, 1);
+}
+)";
+
 const char* const kComposeFragment = R"(
 uniform sampler2D solid, marks, plains, mores, unders, lines;
 uniform highp sampler2D depths;
 uniform int scale, part, side, control, thick;
-uniform bool sides;
+uniform bool sides, alone;
 uniform vec4 outline[8], fog_color, clear_mark;
 uniform float fog[32], far, fog_from;
 out vec4 color;
@@ -185,6 +198,7 @@ void main() {
   vec4 plain = texelFetch(plains, at, 0), more = texelFetch(mores, at, 0), under = texelFetch(unders, at, 0);
   int what = int(plain.a * 255.0 + 0.5);
   vec3 all = vec3(0);
+  float covered = 0.0;
   int from = (x + moved) & 511;
   bool none = what == 0 || (beyond ? moved != 0 : from > 255);
   if (none) all = plain.rgb;
@@ -192,6 +206,7 @@ void main() {
     ivec2 first = ivec2(beyond ? p.x : p.x + (from - x) * scale, p.y) * part;
     for (int i = 0; i < part * part; ++i) {
       vec4 s = dot_at(first + ivec2(i & 1, i >> 1));
+      if (s.a > 0.0) covered += 1.0;
       if (s.a <= 0.0) all += plain.rgb;
       else if (what == 3 && s.a < 0.99) all += s.rgb * s.a + under.rgb * (1.0 - s.a);
       else all += min(s.rgb * more.a * 255.0 / 16.0 + more.rgb, 1.0);
@@ -199,6 +214,7 @@ void main() {
     all /= float(part * part);
   }
   color.rgb = all * line.x + line.y;
+  if (alone) color.a = covered / float(part * part);
 }
 )";
 
@@ -274,7 +290,8 @@ void Gpu::close() {
   display_ = surface_ = context_ = nullptr;
   for (auto& two : programs_)
     for (Program& p : two) p = {};
-  compose_ = copy_ = behind_ = {}, behinds_[0] = behinds_[1] = 0, target_ = {}, textures_.clear(), uploaded_ = nullptr;
+  for (Out& o : outs_) o = {};
+  joined_ = {}, solid_of_ = 0, compose_ = copy_ = behind_ = join_ = {}, behinds_[0] = behinds_[1] = 0, target_ = {}, textures_.clear(), uploaded_ = nullptr;
 }
 
 bool Gpu::prepare() {
@@ -348,11 +365,14 @@ unsigned Gpu::texture(const Pixels& p) {
 bool Gpu::resize(int wide, int tall, int out_wide, int out_tall) {
   Target& t = target_;
   if (t.wide == wide && t.tall == tall && t.out_wide == out_wide && t.out_tall == out_tall) return true;
-  const GLuint frames[] = {t.frame, t.bare, t.out_frame}, textures[] = {t.color, t.marks, t.depth, t.out};
-  glDeleteFramebuffers(3, frames), glDeleteTextures(4, textures);
+  const GLuint frames[] = {t.frame, t.bare, outs_[0].frame, outs_[1].frame, outs_[2].frame, joined_.frame};
+  const GLuint textures[] = {t.color, t.marks, t.depth, outs_[0].out, outs_[1].out, outs_[2].out, joined_.out};
+  glDeleteFramebuffers(6, frames), glDeleteTextures(7, textures);
+  solid_of_ = 0, joined_ = {};
+  for (Out& o : outs_) o = {};
   t = {0, 0, 0, 0, 0, 0, 0, wide, tall, out_wide, out_tall};
   const auto make = [](unsigned& name, GLenum format, int w, int h) { glGenTextures(1, &name), plain_texture(name, GL_NEAREST), glTexStorage2D(GL_TEXTURE_2D, 1, format, w, h); };
-  make(t.color, GL_RGBA8, wide, tall), make(t.marks, GL_RG8, wide, tall), make(t.depth, GL_DEPTH24_STENCIL8, wide, tall), make(t.out, GL_RGBA8, out_wide, out_tall);
+  make(t.color, GL_RGBA8, wide, tall), make(t.marks, GL_RG8, wide, tall), make(t.depth, GL_DEPTH24_STENCIL8, wide, tall);
   const auto part = [](GLenum where, unsigned name) { glFramebufferTexture2D(GL_FRAMEBUFFER, where, GL_TEXTURE_2D, name, 0); };
   static constexpr GLenum kBoth[] = {GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT1};
   bool good = true;
@@ -362,7 +382,9 @@ bool Gpu::resize(int wide, int tall, int out_wide, int out_tall) {
   glGenFramebuffers(1, &t.bare), glBindFramebuffer(GL_FRAMEBUFFER, t.bare);  // while the marks are read
   part(GL_COLOR_ATTACHMENT0, t.color), part(GL_DEPTH_STENCIL_ATTACHMENT, t.depth);
   good &= glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
-  glGenFramebuffers(1, &t.out_frame), glBindFramebuffer(GL_FRAMEBUFFER, t.out_frame), part(GL_COLOR_ATTACHMENT0, t.out);
+  for (Out& o : outs_) {
+    make(o.out, GL_RGBA8, out_wide, out_tall), glGenFramebuffers(1, &o.frame), glBindFramebuffer(GL_FRAMEBUFFER, o.frame), part(GL_COLOR_ATTACHMENT0, o.out);
+  }
   return good && glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
 }
 
@@ -456,8 +478,7 @@ void Gpu::solid(const GpuPicture& p) {
   glColorMask(true, true, true, true), glDepthMask(true), glStencilMask(0xFF);
 }
 
-void Gpu::compose(const GpuPicture& p) {
-  const Layers& l = *p.layers;
+void Gpu::compose(const GpuPicture& p, const Layers& l) {
   const int part = p.edges ? 2 : 1;
   glBindFramebuffer(GL_FRAMEBUFFER, target_.out_frame), glViewport(0, 0, target_.out_wide, target_.out_tall);
   glUseProgram(compose_.name), glBindVertexArray(empty_);
@@ -469,7 +490,7 @@ void Gpu::compose(const GpuPicture& p) {
   for (size_t i = 0; i < 32; ++i) fog[i] = float((p.fog[i] & 127) == 127 ? 128 : p.fog[i] & 127) / 128;
   color_of(p.fog_color, fog_color);
   glUniform1i(place(compose_, "scale"), p.scale), glUniform1i(place(compose_, "part"), part), glUniform1i(place(compose_, "side"), p.side);
-  glUniform1i(place(compose_, "control"), int(p.control)), glUniform1i(place(compose_, "thick"), p.scale * part), glUniform1i(place(compose_, "sides"), l.sides);
+  glUniform1i(place(compose_, "control"), int(p.control)), glUniform1i(place(compose_, "thick"), p.scale * part), glUniform1i(place(compose_, "sides"), l.sides), glUniform1i(place(compose_, "alone"), l.alone);
   glUniform4fv(place(compose_, "outline"), 8, colors[0]), glUniform4fv(place(compose_, "fog_color"), 1, fog_color), glUniform1fv(place(compose_, "fog"), 32, fog);
   glUniform4f(place(compose_, "clear_mark"), float(p.clear >> 24 & 63) / 255, 0, 0, 0);
   glUniform1f(place(compose_, "far"), float(p.far) / 16777215), glUniform1f(place(compose_, "fog_from"), float(p.fog_from));
@@ -478,7 +499,31 @@ void Gpu::compose(const GpuPicture& p) {
   glActiveTexture(GL_TEXTURE0);
 }
 
-bool Gpu::draw(const GpuPicture& p, const float* places, int filter, int wide, int tall, bool show) {
+void Gpu::upload(const std::shared_ptr<const Layers>& its) {
+  if (uploaded_ == its) return;
+  const Layers& l = *its;
+  uploaded_ = its, set_ = (set_ + 1) % 3;
+  glActiveTexture(GL_TEXTURE0);
+  const auto fill = [&](int i, int w, int h, GLenum kind, const void* from) { glBindTexture(GL_TEXTURE_2D, layers_[set_][i]), glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, w, h, GL_RGBA, kind, from); };
+  if (l.screen) fill(0, Layers::kWide, 192, GL_UNSIGNED_BYTE, l.plain.data()), fill(1, Layers::kWide, 192, GL_UNSIGNED_BYTE, l.more.data()), fill(2, Layers::kWide, 192, GL_UNSIGNED_BYTE, l.under.data()), fill(3, 192, 1, GL_FLOAT, l.lines.data());
+  fill(4, 256, 384, GL_UNSIGNED_BYTE, l.both.data());
+}
+
+unsigned Gpu::done(const GpuPicture& p, const std::shared_ptr<const Layers>& l) {
+  Out* to = &outs_[0];
+  for (Out& o : outs_) {
+    if (o.picture == p.number && o.layers == l->number) return o.used = turn_, o.out;
+    if (o.used < to->used) to = &o;
+  }
+  upload(l);
+  if (solid_of_ != p.number) solid(p), solid_of_ = p.number;
+  target_.out = to->out, target_.out_frame = to->frame;
+  compose(p, *l);
+  to->picture = p.number, to->layers = l->number, to->used = turn_;
+  return to->out;
+}
+
+bool Gpu::draw(const GpuPicture& p, const float* places, int filter, int wide, int tall, bool show, const Repeated* repeated) {
   if (!context_ || !p.layers) return false;
   const Layers& l = *p.layers;
   using Clock = std::chrono::steady_clock;
@@ -507,20 +552,30 @@ bool Gpu::draw(const GpuPicture& p, const float* places, int filter, int wide, i
       }
       glDeleteTextures(1, &it->second.name), it = textures_.erase(it);
     }
-  if (uploaded_ != p.layers) {
-    uploaded_ = p.layers, set_ = (set_ + 1) % 3;
-    glActiveTexture(GL_TEXTURE0);
-    const auto fill = [&](int i, int w, int h, GLenum kind, const void* from) { glBindTexture(GL_TEXTURE_2D, layers_[set_][i]), glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, w, h, GL_RGBA, kind, from); };
-    if (l.screen) fill(0, Layers::kWide, 192, GL_UNSIGNED_BYTE, l.plain.data()), fill(1, Layers::kWide, 192, GL_UNSIGNED_BYTE, l.more.data()), fill(2, Layers::kWide, 192, GL_UNSIGNED_BYTE, l.under.data()), fill(3, 192, 1, GL_FLOAT, l.lines.data());
-    fill(4, 256, 384, GL_UNSIGNED_BYTE, l.both.data());
-  }
   const int across = 256 + 2 * p.side, part = p.edges ? 2 : 1;
-  if (l.screen) {
+  const bool repeats = l.repeated && repeated && repeated->picture && repeated->layers && repeated->picture->scale == p.scale && repeated->picture->side == p.side && repeated->picture->edges == p.edges;
+  if (l.screen || repeats) {
     if (!resize(across * p.scale * part, 192 * p.scale * part, across * p.scale, 192 * p.scale)) {
       if (asks) glEndQuery(kElapsed);
       return false;
     }
-    solid(p), compose(p);
+  }
+  const GLuint earlier = repeats ? done(*repeated->picture, repeated->layers) : 0;
+  const GLuint its = l.screen ? done(p, p.layers) : 0;
+  upload(p.layers);
+  if (repeats) {
+    if (!join_.name) join_.name = compiled("", kAllVertex, kJoinFragment);
+    if (!joined_.out) {
+      glGenTextures(1, &joined_.out), plain_texture(joined_.out, GL_NEAREST), glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, 256 * p.scale, 192 * p.scale);
+      glGenFramebuffers(1, &joined_.frame), glBindFramebuffer(GL_FRAMEBUFFER, joined_.frame), glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, joined_.out, 0);
+    }
+    glBindFramebuffer(GL_FRAMEBUFFER, joined_.frame), glViewport(0, 0, 256 * p.scale, 192 * p.scale);
+    glUseProgram(join_.name), glBindVertexArray(empty_);
+    glActiveTexture(GL_TEXTURE1), glBindTexture(GL_TEXTURE_2D, earlier), glActiveTexture(GL_TEXTURE0), glBindTexture(GL_TEXTURE_2D, layers_[set_][4]);
+    glUniform1i(place(join_, "both"), 0), glUniform1i(place(join_, "sharp"), 1), glUniform1i(place(join_, "each"), p.scale), glUniform1i(place(join_, "side"), p.side);
+    glUniform1i(place(join_, "first"), l.repeated == 2 ? 192 : 0);
+    glUniform4f(place(join_, "to"), -1, -1, 1, 1), glUniform4f(place(join_, "from"), 0, 0, 1, 1);
+    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
   }
   glBindFramebuffer(GL_FRAMEBUFFER, 0), glViewport(0, 0, wide, tall);
   glClearColor(0, 0, 0, 1), glClear(GL_COLOR_BUFFER_BIT);
@@ -530,15 +585,15 @@ bool Gpu::draw(const GpuPicture& p, const float* places, int filter, int wide, i
     const float top = places[i * 4 + 1], bottom = places[i * 4 + 3];
     if (right <= left || bottom <= top) continue;
     // a picture and its place may not be of the same width: the wide view is only for the upper screen
-    const bool finer = l.screen == i + 1;
-    const float has = float(finer ? across : 256), room = (right - left) * 192 / (bottom - top);
+    const bool joined = repeats && l.repeated == i + 1, finer = l.screen == i + 1 || joined;
+    const float has = float(finer && !joined ? across : 256), room = (right - left) * 192 / (bottom - top);
     float cut = 0;
     if (has > room + 1) cut = (1 - room / has) / 2;
     else if (has < room - 1) {
       const float off = (right - left) * (1 - has / room) / 2;
       left += off, right -= off;
     }
-    glBindTexture(GL_TEXTURE_2D, finer ? target_.out : layers_[set_][4]);
+    glBindTexture(GL_TEXTURE_2D, joined ? joined_.out : finer ? its : layers_[set_][4]);
     const GLint near = filter == Raw ? GL_NEAREST : GL_LINEAR;
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, near), glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, near);
     glUniform4f(place(copy_, "to"), left * 2 / float(wide) - 1, 1 - top * 2 / float(tall), right * 2 / float(wide) - 1, 1 - bottom * 2 / float(tall));

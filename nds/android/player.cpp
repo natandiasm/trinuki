@@ -37,6 +37,10 @@ struct Painted {     // since the last line of the log, by the graphics chip
   double drawing = 0, waiting = 0, chip = 0;
 } painted;
 int slow_chip_seconds;
+struct Taken {      // for the drawing's thread
+  std::shared_ptr<const ds::GpuPicture> picture;
+  ds::Repeated repeated;
+};
 struct {            // from the microphone's thread
   std::mutex its;
   std::vector<int16_t> sound;
@@ -218,10 +222,10 @@ JNIEXPORT jint JNICALL Java_trinuki_menu_DsActivity_finer(JNIEnv* env, jclass, j
 // The last picture for the graphics chip, one of those to show: to be drawn, then given back. 0: no more of them
 JNIEXPORT jlong JNICALL Java_trinuki_menu_DsActivity_take(JNIEnv*, jclass, jint which) {
   if (!ds::to_gpu || which < 0 || which >= ds::solid_views || !ds::gpu_pictures[size_t(which)] || !ds::gpu_pictures[size_t(which)]->layers) return 0;
-  return reinterpret_cast<jlong>(new std::shared_ptr<const ds::GpuPicture>(ds::gpu_pictures[size_t(which)]));
+  return reinterpret_cast<jlong>(new Taken{ds::gpu_pictures[size_t(which)], ds::gpu_repeated});
 }
 
-JNIEXPORT void JNICALL Java_trinuki_menu_DsActivity_giveBack(JNIEnv*, jclass, jlong taken) { delete reinterpret_cast<std::shared_ptr<const ds::GpuPicture>*>(taken); }
+JNIEXPORT void JNICALL Java_trinuki_menu_DsActivity_giveBack(JNIEnv*, jclass, jlong taken) { delete reinterpret_cast<Taken*>(taken); }
 
 // The three below from the drawing's thread. False: this device's graphics chip is not to be used, the processor draws
 JNIEXPORT jboolean JNICALL Java_trinuki_menu_DsActivity_openGpu(JNIEnv* env, jclass, jobject surface) {
@@ -244,7 +248,8 @@ JNIEXPORT jboolean JNICALL Java_trinuki_menu_DsActivity_paintGpu(JNIEnv* env, jc
 #ifdef __ANDROID__
   wide = ANativeWindow_getWidth(window), tall = ANativeWindow_getHeight(window);
 #endif
-  if (!gpu.draw(**reinterpret_cast<std::shared_ptr<const ds::GpuPicture>*>(taken), at, filter, wide, tall)) return false;
+  const Taken& its = *reinterpret_cast<const Taken*>(taken);
+  if (!gpu.draw(*its.picture, at, filter, wide, tall, true, &its.repeated)) return false;
   const std::lock_guard<std::mutex> hold(painted.its);
   ++painted.pictures, painted.drawing += gpu.drawing, painted.waiting += gpu.waiting, painted.chip += gpu.chip;
   return true;

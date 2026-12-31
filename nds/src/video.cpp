@@ -9,6 +9,7 @@
 namespace ds {
 
 std::array<FinePicture, kMostPictures> fine_pictures;
+Repeated gpu_repeated;
 
 namespace {
 
@@ -19,6 +20,17 @@ bool sides_shown, sides_now;  // the wider view: in this picture, and in the nex
 int in_front, deep;           // (counted for that)
 std::shared_ptr<Layers> mixing;  // this picture's, for the graphics chip
 bool has_solid_here;             // in this line
+
+// The last two pictures a game kept of its 3D (a capture of the whole screen), and what they were made of
+struct Kept {
+  std::array<uint16_t, 256 * 192> points;
+  Repeated of;
+};
+Kept kept[2];
+Kept* keeping;                   // the one under way, if it can be used
+int kept_last;
+bool only_solid;                 // it is of the 3D part alone
+std::shared_ptr<Layers> hidden;  // around a 3D part that is kept and not shown
 int32_t reference[2][2][2];  // [engine][background - 2][x, y]: where a turned background's line starts
 
 template <class T>
@@ -471,6 +483,7 @@ struct Engine {
         v = uint16_t((mix(one, of_one, other, of_other, 4) & 0x7FFF) | (of_one || of_other ? kSolid : 0));
       }
       std::memcpy(memory + to + (((c >> 18 & 3) * 0x8000 + row + x * 2) & 0x1FFFF), &v, 2);
+      if (keeping && x < 256) keeping->points[size_t(y) * 256 + x] = v;
     }
   }
 
@@ -485,7 +498,18 @@ struct Engine {
     const bool better = fineness > 1 || side || pictures_each || to_gpu;
     if (to_gpu && !e && y == 0) mixing = std::make_shared<Layers>();
     has_solid_here = false;
-    if (show == 1 || captures) layers(y, drawn, !e && better && show == 1 ? &finer : nullptr);
+    if (!e && y == 0) {
+      const uint32_t c = r[0x32] | uint32_t(r[0x33]) << 16;
+      keeping = to_gpu && captures && (c >> 20 & 3) == 3 && !(c >> 29 & 3) ? &kept[kept_last ^= 1] : nullptr;
+      if (keeping) keeping->of = {};
+      only_solid = c >> 24 & 1, hidden = keeping && show != 1 && !only_solid ? std::make_shared<Layers>() : nullptr;
+    }
+    if (!e && !captures) keeping = nullptr;
+    if (hidden && keeping && !e) {
+      mixing.swap(hidden), layers(y, drawn, &finer), mixing.swap(hidden);
+      hidden->screen = has_solid_here ? 1 : hidden->screen, hidden->lines[size_t(y)][0] = 1, hidden->lines[size_t(y)][1] = 0;
+      has_solid_here = false;
+    } else if (show == 1 || captures) layers(y, drawn, !e && better && show == 1 ? &finer : nullptr);
     if (captures) capture(y, drawn);
     switch (show) {
       case 1: out = drawn; break;
@@ -550,6 +574,42 @@ struct Engine {
   }
 };
 
+// a 3D part and nothing else
+std::shared_ptr<const Layers> bare() {
+  static const std::shared_ptr<const Layers> its = [] {
+    const auto l = std::make_shared<Layers>();
+    l->screen = 1, l->alone = true, l->both.fill(0xFF000000), l->plain.fill(2u << 24), l->more.fill(16u << 24), l->under.fill(0);
+    for (auto& line : l->lines) line = {1, 0, 0, 0};
+    return l;
+  }();
+  return its;
+}
+
+// Is a screen, or a part of it, one of those kept before? Then it is shown as it was drawn
+void look_for_kept(Layers& l) {
+  gpu_repeated = {};
+  size_t most = 256 * 192 / 8;
+  const Kept* found = nullptr;
+  const auto whole_one = [](uint16_t c) {
+    uint32_t v = 0xFF000000;
+    for (int i = 0; i < 3; ++i) v |= ((c >> (5 * i) & 31) << 3 | (c >> (5 * i + 2) & 7)) << (8 * i);
+    return v;
+  };
+  for (const Kept& k : kept)
+    for (int screen = 1; screen <= 2; ++screen) {
+      if (!k.of.picture || screen == l.screen) continue;
+      const uint32_t* const shown = l.both.data() + (screen == 2 ? 256 * 192 : 0);
+      size_t same = 0;
+      for (size_t i = 0; i < k.points.size(); ++i) same += k.points[i] & 0x7FFF && shown[i] == whole_one(k.points[i]);
+      if (same > most) most = same, found = &k, l.repeated = screen;
+    }
+  if (!found) return;
+  uint32_t* const shown = l.both.data() + (l.repeated == 2 ? 256 * 192 : 0);
+  for (size_t i = 0; i < found->points.size(); ++i)
+    if (found->points[i] & kSolid && shown[i] == whole_one(found->points[i])) shown[i] &= 0xFFFFFF;
+  gpu_repeated = found->of;
+}
+
 void take_reference(int e, int n, int axis) {
   const uint16_t* r = io[0] + e * 0x800 + 0x14 + n * 8 + axis * 2;
   reference[e][n][axis] = int32_t((r[0] | uint32_t(r[1]) << 16) << 4) >> 4;
@@ -557,7 +617,11 @@ void take_reference(int e, int n, int axis) {
 
 }  // namespace
 
-void video_reset() { std::memset(reference, 0, sizeof reference); }
+void video_reset() {
+  std::memset(reference, 0, sizeof reference);
+  for (Kept& k : kept) k.of = {};
+  keeping = nullptr, hidden = nullptr, gpu_repeated = {};
+}
 
 void video_register_written(int engine, uint32_t offset) {
   if (offset >= 0x28 && offset < 0x40 && offset & 8) take_reference(engine, offset >= 0x38, offset >> 2 & 1);
@@ -582,6 +646,13 @@ void draw_line(int y, Picture& picture) {
     for (int i = 0; i < solid_views; ++i)
       if (gpu_pictures[size_t(i)]) gpu_pictures[size_t(i)]->layers = mixing;
     if (!mixing->screen) solid_views = 1;  // it was not shown: nothing moved
+    look_for_kept(*mixing);
+    if (keeping && solid_views == 1 && gpu_pictures[0]) {
+      const std::shared_ptr<const Layers> around = only_solid ? bare() : hidden ? hidden : mixing;
+      const bool plain = std::all_of(around->lines.begin(), around->lines.end(), [](const auto& line) { return line[0] == 1 && line[1] == 0; });
+      if (around->screen && plain) keeping->of = {gpu_pictures[0], around};
+    }
+    keeping = nullptr, hidden = nullptr;
     mixing = nullptr;
   }
   io[0][0x66 / 2] = y == 191 && capturing ? asked & 0x7FFF : asked;

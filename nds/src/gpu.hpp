@@ -1,6 +1,7 @@
 // The 3D part drawn by the graphics chip: what the engine hands over for each picture, and who draws it
 #pragma once
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <unordered_map>
@@ -35,7 +36,14 @@ struct Batch {
 };
 
 // The 2D part around the 3D: what each point of the screen is, given the 3D's there
+inline uint64_t new_number() {
+  static std::atomic<uint64_t> last;
+  return ++last;
+}
 struct Layers {
+  uint64_t number = new_number();
+  bool alone = false;                // only the 3D: what is behind it is not known here
+  int repeated = 0;                  // the screen with a copy of an earlier 3D picture, as `screen`; where, `both` has no opacity
   static constexpr int kWide = 258;  // one more on each side, for a wider view
   int screen = 0;                    // the one with the 3D: 0 none, 1 upper, 2 lower
   bool sides = false;                // a wider view is shown
@@ -53,6 +61,7 @@ struct Behind {
 };
 
 struct GpuPicture {
+  uint64_t number = new_number();
   std::shared_ptr<const Behind> behind;  // often none
   std::vector<GpuPoint> points;
   std::vector<uint32_t> order;
@@ -68,6 +77,13 @@ struct GpuPicture {
   std::array<uint32_t, 8> outline;
   std::array<uint8_t, 32> fog;
 };
+
+// What a game kept of its 3D, to show it on the other screen while it draws the next one: as it was drawn
+struct Repeated {
+  std::shared_ptr<const GpuPicture> picture;
+  std::shared_ptr<const Layers> layers;
+};
+extern Repeated gpu_repeated;  // of the last picture; often none
 
 extern bool to_gpu;     // the 3D is not drawn but handed over; what a game reads back is still drawn, at the console's size
 extern int gpu_scale;
@@ -86,10 +102,11 @@ class Gpu {
   // where the two screens go: left, top, right, bottom of the upper, then of the lower; nothing: 0, 0, 0, 0
   // how long, in ms: the last picture's drawing, its wait for the window, and the newest the chip told of its own (0: it does not tell)
   double drawing = 0, waiting = 0, chip = 0;
-  bool draw(const GpuPicture& p, const float* places, int filter, int wide, int tall, bool show = true);
+  bool draw(const GpuPicture& p, const float* places, int filter, int wide, int tall, bool show = true, const Repeated* repeated = nullptr);
 
  private:
   struct Target { unsigned frame = 0, bare = 0, color = 0, marks = 0, depth = 0, out_frame = 0, out = 0; int wide = 0, tall = 0, out_wide = 0, out_tall = 0; };
+  struct Out { unsigned frame = 0, out = 0; uint64_t picture = 0, layers = 0, used = 0; };  // a picture done, and which
   struct Kept { unsigned name; uint64_t used; };
   struct Program { unsigned name = 0; std::unordered_map<const char*, int> places; };
   bool prepare();
@@ -99,16 +116,20 @@ class Gpu {
   bool resize(int wide, int tall, int out_wide, int out_tall);
   void solid(const GpuPicture& p);
   void behind(const Behind& b, const GpuPicture& p);
-  void compose(const GpuPicture& p);
+  void compose(const GpuPicture& p, const Layers& l);
+  void upload(const std::shared_ptr<const Layers>& l);
+  unsigned done(const GpuPicture& p, const std::shared_ptr<const Layers>& l);  // the texture with it
 
   void *display_ = nullptr, *surface_ = nullptr, *context_ = nullptr;
-  Program programs_[4][2], compose_, copy_, behind_;
+  Program programs_[4][2], compose_, copy_, behind_, join_;
   int set_ = 0;                      // of the layers: the chip may still be reading those of the picture before
   bool tells_ = false;               // the chip measures its time
   unsigned clocks_[4] = {};
   unsigned asked_ = 0, answered_ = 0;
   unsigned vertices_ = 0, points_ = 0, order_ = 0, empty_ = 0, behinds_[2] = {}, samplers_[2][9] = {}, layers_[3][5] = {};
   Target target_;
+  Out outs_[3], joined_;             // the last ones: what a game repeats is among them. And one put together with the 2D around it
+  uint64_t solid_of_ = 0;            // whose 3D part is in `target_`
   std::unordered_map<uint64_t, Kept> textures_;
   std::shared_ptr<const Layers> uploaded_;
   uint64_t turn_ = 0;
