@@ -58,6 +58,42 @@ std::vector<uint8_t> read_file(const std::filesystem::path& path) {
   return all;
 }
 
+namespace {
+
+// Packed from its end to its start, so that it can be unpacked where it lies. The last 8 bytes: how much of it is packed
+// (24 bits) with how long this ending is (8), and how much larger it gets
+bool unpack(std::vector<uint8_t>& bytes, uint32_t size) {
+  if (bytes.size() < 8) return false;
+  uint32_t lengths, more;
+  std::memcpy(&lengths, bytes.data() + bytes.size() - 8, 4), std::memcpy(&more, bytes.data() + bytes.size() - 4, 4);
+  const size_t packed = lengths & 0xFFFFFF, ending = lengths >> 24;
+  if (more == 0) return true;
+  if (packed > bytes.size() || ending < 8 || ending > packed || bytes.size() + uint64_t(more) != size) return false;
+  const size_t start = bytes.size() - packed;  // what is before it is as it was
+  size_t from = bytes.size() - ending, to = size;
+  bytes.resize(size);
+  while (from > start && to > start) {
+    const uint8_t what = bytes[--from];
+    for (int bit = 7; bit >= 0 && from > start && to > start; --bit) {
+      if (!(what >> bit & 1)) {
+        bytes[--to] = bytes[--from];
+        continue;
+      }
+      if (from < start + 2) return false;
+      const uint32_t pair = uint32_t(bytes[from - 1]) << 8 | bytes[from - 2];
+      from -= 2;
+      const size_t far = (pair & 0xFFF) + 3;
+      for (size_t n = (pair >> 12) + 3; n && to > start; --n) {
+        if (to - 1 + far >= size) return false;
+        --to, bytes[to] = bytes[to + far];
+      }
+    }
+  }
+  return true;
+}
+
+}  // namespace
+
 std::optional<Rom> load_rom(const std::filesystem::path& path, std::string& why) {
   if (!std::ifstream(path)) {
     why = "the file cannot be opened";
@@ -87,6 +123,20 @@ std::optional<Rom> load_rom(const std::filesystem::path& path, std::string& why)
   };
   if (!binary(0x20, 0x02000000, 0x02400000, rom.arm9) || !binary(0x30, 0x02000000, 0x03810000, rom.arm7)) return {};
   why.clear();
+  for (int core = 0; core < 2; ++core) {
+    const uint64_t table = word(0x50 + size_t(core) * 8), size = word(0x54 + size_t(core) * 8), files = word(0x48), files_size = word(0x4C);
+    if (table + size > rom.file.size() || files + files_size > rom.file.size()) continue;
+    for (uint64_t at = table; at + 32 <= table + size; at += 32) {
+      const uint32_t address = word(at + 4), unpacked = word(at + 8), file = word(at + 24), how = word(at + 28);
+      if (uint64_t(file) * 8 + 8 > files_size || unpacked == 0 || unpacked > 0x400000 || address >> 24 < 1 || address >> 24 > 3) continue;
+      const uint32_t from = word(files + file * 8), to = word(files + file * 8 + 4);
+      if (from >= to || to > rom.file.size()) continue;
+      std::vector<uint8_t> bytes(rom.file.begin() + from, rom.file.begin() + to);
+      if (how >> 24 & 1 && !unpack(bytes, unpacked)) continue;
+      bytes.resize(unpacked);
+      rom.overlays.push_back({core, address, std::move(bytes)});
+    }
+  }
   rom.sha256 = sha256(rom.file);
   return rom;
 }

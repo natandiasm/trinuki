@@ -236,7 +236,7 @@ bool plausible(const Code& code) {
 
 }  // namespace
 
-Converted write_code(const std::string& rom_sha256, const std::vector<Seen>& seen, const std::filesystem::path& folder) {
+Converted write_code(const Rom& rom, const std::vector<Seen>& seen, const std::filesystem::path& folder) {
   std::vector<Piece> pieces;
   // [core, address, Thumb]: the pieces an instruction is in
   std::map<std::tuple<int, uint32_t, bool>, std::vector<size_t>> inside;
@@ -307,12 +307,16 @@ Converted write_code(const std::string& rom_sha256, const std::vector<Seen>& see
 
   // what is surely called first, then the guesses
   std::stable_partition(ahead.begin(), ahead.end(), [](const auto& x) { return std::get<2>(x); });
+  const std::pair<uint32_t, uint32_t> everywhere{0, 0xFFFFFFFF};
   std::set<std::pair<int, uint32_t>> done;
+  // only what lies in `range`
+  const auto reach = [&](std::pair<uint32_t, uint32_t> range, bool brought) {
   while (!ahead.empty()) {
     const auto [core, at, guess] = ahead.back();
     ahead.pop_back();
+    if (at < range.first || at >= range.second) continue;
     if (at >> 24 > 3 && at < 0xFFFF0000) continue;
-    if (guess && at >> 24 == 2 && whose(at) != core) continue;
+    if (guess && !brought && at >> 24 == 2 && whose(at) != core) continue;
     if (!done.emplace(core, at).second) continue;
     Code code = find_code([core = core](uint32_t a) { return code_at(core, a); }, at & ~1u, at & 1);
     if (code.instructions.empty() || code.instructions[0].is_undefined) continue;
@@ -325,7 +329,60 @@ Converted write_code(const std::string& rom_sha256, const std::vector<Seen>& see
     if (!credible(code, bytes) || (guess && !plausible(code))) continue;
     const auto calls = code.calls, literals = code.literals, entries = code.entries;
     if (add(core, std::move(code), std::move(bytes), entries)) follow(core, calls, literals, guess);
+   }
+  };
+  reach(everywhere, false);
+
+  // What is brought in later is put where it will run, one at a time: many take the same place. What is reached from the
+  // rest is found by how functions start
+  for (const Overlay& o : rom.overlays) {
+    const uint32_t end = o.address + uint32_t(o.bytes.size());
+    std::vector<uint8_t> before;
+    const auto put = [&](const std::vector<uint8_t>& bytes) {
+      for (uint32_t i = 0; i < bytes.size(); ++i)
+        if (const uint8_t* p = code_at(o.core, o.address + i)) const_cast<uint8_t*>(p)[0] = bytes[i];
+    };
+    for (uint32_t a = o.address; a < end; ++a) {
+      const uint8_t* p = code_at(o.core, a);
+      before.push_back(p ? *p : 0);
+    }
+    put(o.bytes);
+    done.clear();
+    for (size_t i = 0; i + 4 <= o.bytes.size(); i += 2) {
+      const uint8_t* p = o.bytes.data() + i;
+      const uint32_t at = o.address + uint32_t(i);
+      if (p[1] == 0xB5) ahead.emplace_back(o.core, at | 1, true);
+      if (at & 2) continue;
+      uint32_t w;
+      std::memcpy(&w, p, 4);
+      if (w >> 16 == 0xE92D && w & 0x4000) ahead.emplace_back(o.core, at, true);
+      else if (w & 1 || !(w & 3)) ahead.emplace_back(o.core, w, true);  // it points to a short one, perhaps
+    }
+    for (const Piece& p : pieces)
+      if (p.core == o.core)
+        for (uint32_t c : p.code.calls)
+          if ((c & ~1u) >= o.address && (c & ~1u) < end) ahead.emplace_back(o.core, c, true);
+    reach({o.address, end}, true);
+    put(before);
   }
+
+  // the same code found from halfway before it was found from its start: once is enough
+  std::vector<bool> spare(pieces.size());
+  for (size_t i = 0; i < pieces.size(); ++i) {
+    Piece& p = pieces[i];
+    for (size_t in : inside[{p.core, p.code.start, p.code.thumb}]) {
+      Piece& larger = pieces[in];
+      if (in == i || spare[in] || larger.code.end < p.code.end || larger.bytes.size() <= p.bytes.size() || !same(larger, p.code.start, p.bytes)) continue;
+      if (!std::all_of(p.entries.begin(), p.entries.end(), [&](uint32_t e) { return has(larger.code, e); })) continue;
+      larger.entries.insert(p.entries.begin(), p.entries.end());
+      spare[i] = true;
+      break;
+    }
+  }
+  std::vector<Piece> kept;
+  for (size_t i = 0; i < pieces.size(); ++i)
+    if (!spare[i]) kept.push_back(std::move(pieces[i]));
+  pieces = std::move(kept);
 
   std::filesystem::create_directories(folder);
   Converted result{pieces.size(), 0};
@@ -368,7 +425,7 @@ Converted write_code(const std::string& rom_sha256, const std::vector<Seen>& see
     rows += "  {" + hex(p.code.start) + ", " + hex(p.code.end) + ", " + std::to_string(p.core) + ", " + (p.code.thumb ? "1" : "0") + ", " +
             std::to_string(p.entries.size()) + ", e" + std::to_string(n) + ", b" + std::to_string(n) + ", " + names[n] + "},\n";
   }
-  table << "static const DsChunk chunks[] = {\n" << rows << "};\nstatic const DsModule module = {DS_ABI, \"" << rom_sha256 << "\", " << pieces.size()
+  table << "static const DsChunk chunks[] = {\n" << rows << "};\nstatic const DsModule module = {DS_ABI, \"" << rom.sha256 << "\", " << pieces.size()
         << ", chunks};\n__attribute__((visibility(\"default\"))) const DsModule* ds_module(void) { return &module; }\n";
   return result;
 }

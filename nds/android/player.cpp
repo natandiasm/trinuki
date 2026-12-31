@@ -1,5 +1,6 @@
 // What the app's DS screen (java/trinuki/menu/DsActivity.java) calls: a game opened, a picture and its sound at a time.
 #include <dlfcn.h>
+#include <fcntl.h>
 #include <jni.h>
 #include <unistd.h>
 
@@ -10,6 +11,8 @@
 #include <ctime>
 #include <mutex>
 #include <set>
+#include <thread>
+#include <vector>
 
 #include "ds.hpp"
 #include "gpu.hpp"
@@ -61,6 +64,18 @@ bool put(const std::string& path, const std::vector<uint8_t>& bytes) {
   return well && !std::rename(part.c_str(), path.c_str());
 }
 
+// A file read once, by the way, so that it is in memory when it is needed: the game would wait for the storage each time
+// it comes to code that has not run yet
+void read_ahead(const std::string& path) {
+  std::thread([path] {
+    const int f = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (f < 0) return;
+    std::vector<char> some(1 << 20);
+    while (::read(f, some.data(), some.size()) > 0) {}
+    ::close(f);
+  }).detach();
+}
+
 void write_save() {
   until_saved = 0;
   if (!put(save_path, ds::save)) std::fprintf(stderr, "ds: the save could not be written\n");
@@ -90,6 +105,7 @@ JNIEXPORT jstring JNICALL Java_trinuki_menu_DsActivity_open(JNIEnv* env, jclass,
   const auto its = library ? reinterpret_cast<const DsModule* (*)()>(dlsym(library, "ds_module")) : nullptr;
   if (!its) return no(library ? "this is not a game's code" : dlerror());
   if (!ds::attach(its(), game->sha256, why)) return no(why);
+  read_ahead(text(env, module));
   std::fprintf(stderr, "[host] Nintendo DS game, %u pieces of code\n", its()->count);
   second = {};
   return nullptr;

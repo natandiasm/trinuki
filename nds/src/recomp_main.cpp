@@ -36,7 +36,7 @@ std::string hash_of(const fs::path& file, const std::string& how) {
 }  // namespace
 
 int main(int argc, char** argv) {
-  std::string rom_path, out_path, seen_path, kept_path, compiler = "clang", flags = "-O2", link_flags, headers = DS_INCLUDE, core_headers = DS_CORE_INCLUDE;
+  std::string rom_path, out_path, seen_path, kept_path, compiler = "clang", flags = "-O1", link_flags, headers = DS_INCLUDE, core_headers = DS_CORE_INCLUDE;
   int frames = 600;
   for (int i = 1; i < argc; ++i) {
     const std::string a = argv[i];
@@ -54,7 +54,7 @@ int main(int argc, char** argv) {
   }
   if (rom_path.empty() || out_path.empty()) {
     std::fputs("dsrecomp game.nds -o game.so [--seen game.seen] [--frames 600] [--keep folder of what is compiled]\n"
-               "         [--cc clang] [--cflags -O2] [--ldflags ...] [--include folder of the headers]\n", stderr);
+               "         [--cc clang] [--cflags -O1] [--ldflags ...] [--include folder of the headers]\n", stderr);
     return 2;
   }
   std::setvbuf(stdout, nullptr, _IOLBF, 4096);
@@ -82,7 +82,7 @@ int main(int argc, char** argv) {
   const fs::path folder = out_path + ".c", kept = kept_path.empty() ? folder : fs::path(kept_path);
   fs::remove_all(folder);
   fs::create_directories(kept);
-  const auto made = ds::write_code(rom->sha256, seen, folder);
+  const auto made = ds::write_code(*rom, seen, folder);
   std::printf("%zu pieces of code, %zu instructions\n", made.chunks, made.instructions);
 
   const std::string options = " " + flags + " -std=gnu11 -fPIC -fvisibility=hidden -w -I '" + headers + "' -I '" + core_headers + "' ";
@@ -122,7 +122,7 @@ int main(int argc, char** argv) {
       }
     });
   for (auto& w : workers) w.join();
-  std::string link = "'" + compiler + "' -shared -o '" + out_path + "'";
+  std::string link = "'" + compiler + "' -shared -Wl,-s -o '" + out_path + "'";
   for (const auto& p : parts) link += " '" + p.object.string() + "'";
   if (failed || std::system((link + " " + link_flags).c_str())) {
     std::fputs("dsrecomp: the code could not be compiled\n", stderr);

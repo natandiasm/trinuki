@@ -22,9 +22,16 @@ struct Binary {
   uint32_t entry = 0, address = 0;
   std::span<const uint8_t> bytes;
 };
+// code the game brings in when it needs it, over what was there
+struct Overlay {
+  int core = 0;
+  uint32_t address = 0;
+  std::vector<uint8_t> bytes;  // unpacked
+};
 struct Rom {
   std::vector<uint8_t> file;
   Binary arm9, arm7;
+  std::vector<Overlay> overlays;
   std::string sha256;
 };
 std::optional<Rom> load_rom(const std::filesystem::path& path, std::string& why);

@@ -34,6 +34,15 @@ T fetch(const std::array<int32_t, N>& view, uint32_t at, uint32_t slots) {
   return base < 0 ? T(0) : fetch<T>(uint32_t(base) + (at & 0x3FFF & ~uint32_t(sizeof(T) - 1)));
 }
 
+// 8 bits of each part, from 5
+constexpr uint32_t larger(uint32_t v) { return v * 1053 >> 7; }
+static_assert([] {
+  for (uint32_t v = 0; v < 32; ++v)
+    if (larger(v) != v * 255 / 31) return false;
+  return true;
+}());
+uint32_t whole(uint16_t c) { return larger(c & 31) | larger(c >> 5 & 31) << 8 | larger(c >> 10 & 31) << 16; }
+
 struct Engine {
   int e;
   const uint16_t* r;  // its registers
@@ -60,18 +69,21 @@ struct Engine {
     const uint32_t row = map + (sy >> 3 & 31) * 64 + (tall && sy & 256 ? (wide ? 0x1000 : 0x800) : 0);
     const bool deep = c & 0x80, own = control >> 30 & 1;
     const uint32_t slot = uint32_t(n) + (n < 2 && c & 0x2000 ? 2 : 0);
-    uint32_t last = ~0u;
-    uint16_t entry = 0;
-    for (uint32_t x = 0; x < 256; ++x) {
-      const uint32_t px = sx + x, tile = px >> 3 & 63;
-      if (tile != last) entry = background<uint16_t>(row + (tile & 31) * 2 + (wide && tile & 32 ? 0x800 : 0)), last = tile;
-      const uint32_t tx = entry & 0x400 ? 7 - (px & 7) : px & 7, ty = entry & 0x800 ? 7 - (sy & 7) : sy & 7;
+    const uint32_t ty = sy & 7;
+    // a tile at a time: its eight points lie side by side
+    for (uint32_t x = 0u - (sx & 7), tile = sx >> 3; int32_t(x) < 256; x += 8, ++tile) {
+      const uint16_t entry = background<uint16_t>(row + (tile & 31) * 2 + (wide && tile & 32 ? 0x800 : 0));
+      const uint32_t down = entry & 0x800 ? 7 - ty : ty, turn = entry & 0x400 ? 7 : 0;
       if (deep) {
-        const uint8_t i = background<uint8_t>(chars + (entry & 1023) * 64 + ty * 8 + tx);
-        if (i) out[x] = own ? extended(slot, (entry >> 12) * 256u + i) : color(i);
+        const uint64_t points = background<uint64_t>(chars + (entry & 1023) * 64 + down * 8);
+        if (!points) continue;
+        for (uint32_t i = 0; i < 8; ++i)
+          if (const uint8_t v = uint8_t(points >> (i ^ turn) * 8); v && x + i < 256) out[x + i] = own ? extended(slot, (entry >> 12) * 256u + v) : color(v);
       } else {
-        const uint8_t i = background<uint8_t>(chars + (entry & 1023) * 32 + ty * 4 + tx / 2) >> (tx & 1) * 4 & 15;
-        if (i) out[x] = color((entry >> 12) * 16u + i);
+        const uint32_t points = background<uint32_t>(chars + (entry & 1023) * 32 + down * 4);
+        if (!points) continue;
+        for (uint32_t i = 0; i < 8; ++i)
+          if (const uint32_t v = points >> (i ^ turn) * 4 & 15; v && x + i < 256) out[x + i] = color((entry >> 12) * 16u + v);
       }
     }
   }
@@ -108,7 +120,7 @@ struct Engine {
   }
 
   // `sheer`: 1 mixes with what is behind, more than 1 by that less one
-  void sprites(int y, Line& out, std::array<uint8_t, 256>& order, std::array<uint8_t, 256>& sheer, std::array<bool, 256>& cut) const {
+  void sprites(int y, Line& out, std::array<uint8_t, 256>& order, std::array<uint8_t, 256>& sheer, std::array<bool, 256>& cut, bool& any_sheer) const {
     static constexpr uint8_t kSizes[3][4][2] = {{{8, 8}, {16, 16}, {32, 32}, {64, 64}}, {{16, 8}, {32, 8}, {32, 16}, {64, 32}}, {{8, 16}, {8, 32}, {16, 32}, {32, 64}}};
     const uint32_t list = kOam + uint32_t(e) * 0x400;
     for (uint32_t n = 0; n < 128; ++n) {
@@ -125,6 +137,35 @@ struct Engine {
       int16_t m[4] = {256, 0, 0, 256};
       if (turns)
         for (uint32_t i = 0; i < 4; ++i) m[i] = fetch<int16_t>(list + (b >> 9 & 31) * 32u + 6 + i * 8);
+      if (!turns && mode != 3) {  // most of them: a tile at a time
+        const uint32_t uy = uint32_t(b & 0x2000 ? h - 1 - row : row), turn = b & 0x1000 ? 7 : 0, tile = c & 1023, size = deep ? 64 : 32;
+        const uint32_t first = (control & 0x10 ? tile * (32u << (control >> 20 & 3)) + (uy >> 3) * uint32_t(w >> 3) * size : tile * 32 + (uy >> 3) * 1024) + (uy & 7) * (size / 8);
+        for (int t = 0; t < w >> 3; ++t) {
+          const int to = left + t * 8;
+          if (to <= -8 || to >= 256) continue;
+          const uint32_t at = first + uint32_t(turn ? (w >> 3) - 1 - t : t) * size;
+          const uint64_t points = deep ? sprite<uint64_t>(at) : sprite<uint32_t>(at);
+          if (!points) continue;
+          for (uint32_t i = 0; i < 8; ++i) {
+            const size_t x = size_t(to + int(i));
+            const uint32_t index = deep ? uint32_t(points >> (i ^ turn) * 8 & 255) : uint32_t(points >> (i ^ turn) * 4 & 15);
+            if (!index || x >= 256) continue;
+            if (mode == 2) {
+              cut[x] = true;
+              continue;
+            }
+            if (out[x] && order[x] <= priority) continue;
+            if (!deep) out[x] = color(256 + (c >> 12) * 16u + index);
+            else if (control >> 31) {
+              const int32_t base = views.sprite_palettes[e];
+              out[x] = (base < 0 ? 0 : fetch<uint16_t>(uint32_t(base) + ((c >> 12) * 256u + index) * 2)) | kSolid;
+            } else out[x] = color(256 + index);
+            order[x] = priority, sheer[x] = mode == 1, any_sheer |= mode == 1;
+          }
+        }
+        continue;
+      }
+      any_sheer |= mode & 1;
       for (int i = std::max(0, -left); i < w * twice && left + i < 256; ++i) {
         const size_t x = size_t(left + i);
         if (mode != 2 && out[x] && order[x] <= priority) continue;
@@ -183,9 +224,20 @@ struct Engine {
   }
 
   static uint16_t mix(uint16_t a, uint32_t of_a, uint16_t b, uint32_t of_b, int shift) {
-    uint16_t v = kSolid;
-    for (int i = 0; i < 15; i += 5) v |= uint16_t(std::min(31u, ((a >> i & 31) * of_a + (b >> i & 31) * of_b) >> shift) << i);
-    return v;
+    // the three parts side by side, with room between them
+    const uint32_t v = (apart(a) * of_a + apart(b) * of_b) >> shift, over = shift == 5 ? 0 : v & 0x04008020;  // (by 32nds they always add up to 32)
+    const uint32_t most = ((v & 0x03E07C1F) | (over - (over >> 5)));  // no more than 31 each
+    return uint16_t(most | most >> 16) | kSolid;
+  }
+  static uint32_t apart(uint16_t c) { return (c | uint32_t(c) << 16) & 0x03E07C1F; }
+
+  // `from` over what was the uppermost, where it has something and is allowed
+  static void lay(const Line& from, const Line& where, uint16_t layer, Line& top, Line& its, Line& under, Line& of) {
+    for (size_t x = 0; x < 256; ++x) {
+      const uint16_t yes = where[x], no = uint16_t(~yes);
+      under[x] = (under[x] & no) | (top[x] & yes), of[x] = (of[x] & no) | (its[x] & yes);
+      top[x] = (top[x] & no) | (from[x] & yes), its[x] = (its[x] & no) | (layer & yes);
+    }
   }
 
   // fine: the same line with the finer 3D part, if it has one
@@ -198,6 +250,7 @@ struct Engine {
     Line drawn[4], figures{};
     std::array<uint8_t, 256> order{}, sheer{}, opacity{}, allowed;
     std::array<bool, 256> cut{};
+    bool any_sheer = false, sees_through = false;  // (the second: the 3D part, somewhere)
     const bool has_solid = !e && control & 8 && control & 0x100;
     for (int n = 0; n < 4; ++n) {
       if (!(control >> (8 + n) & 1)) continue;
@@ -207,7 +260,7 @@ struct Engine {
         for (uint32_t x = 0; x < 256; ++x) {
           const uint32_t sx = (x + from) & 511;
           const uint32_t v = sx < 256 ? solid[size_t(y) * 256 + sx] : 0;
-          if (v >> 16) drawn[0][x] = uint16_t(v) | kSolid, opacity[x] = uint8_t(v >> 16);
+          if (v >> 16) drawn[0][x] = uint16_t(v) | kSolid, opacity[x] = uint8_t(v >> 16), sees_through |= v >> 16 < 31;
         }
         continue;
       }
@@ -217,29 +270,35 @@ struct Engine {
       if (kind == 4) turned(n, 4, drawn[n]);
       if (kind == 3) turned(n, !(r[4 + n] & 0x80) ? 1 : r[4 + n] & 4 ? 3 : 2, drawn[n]);
     }
-    if (control & 0x1000) sprites(y, figures, order, sheer, cut);
+    if (control & 0x1000) sprites(y, figures, order, sheer, cut, any_sheer);
     windows(y, cut, allowed);
 
     // the two uppermost of each point
-    Line under;
-    std::array<uint8_t, 256> who, whose;
-    out.fill(color(0)), under.fill(kSolid), who.fill(5), whose.fill(6);
-    const auto put = [&](const Line& from, uint8_t layer, size_t x) {
-      under[x] = out[x], whose[x] = who[x], out[x] = from[x], who[x] = layer;
+    Line under, who, whose, where[5];
+    for (int n = 0; n < 5; ++n) {
+      if (!(control >> (8 + n) & 1)) continue;
+      const Line& from = n < 4 ? drawn[n] : figures;
+      for (size_t x = 0; x < 256; ++x) where[n][x] = uint16_t(-int(from[x] != 0 && allowed[x] >> n & 1));
+    }
+    const auto figures_of = [&](int priority, Line& those) {
+      for (size_t x = 0; x < 256; ++x) those[x] = where[4][x] & uint16_t(-int(order[x] == priority));
     };
+    uint32_t priorities = 0;  // those the sprites of this line have
+    if (control & 0x1000)
+      for (size_t x = 0; x < 256; ++x) priorities |= (where[4][x] & 1u) << order[x];
+    out.fill(color(0)), under.fill(kSolid), who.fill(5), whose.fill(6);
+    Line those;
     for (int priority = 3; priority >= 0; --priority) {
       for (int n = 3; n >= 0; --n)
-        if (control >> (8 + n) & 1 && (r[4 + n] & 3) == priority)
-          for (size_t x = 0; x < 256; ++x)
-            if (drawn[n][x] && allowed[x] >> n & 1) put(drawn[n], uint8_t(n), x);
-      if (control & 0x1000)
-        for (size_t x = 0; x < 256; ++x)
-          if (figures[x] && order[x] == priority && allowed[x] & 16) put(figures, 4, x);
+        if (control >> (8 + n) & 1 && (r[4 + n] & 3) == priority) lay(drawn[n], where[n], uint16_t(n), out, who, under, whose);
+      if (priorities >> priority & 1) figures_of(priority, those), lay(figures, those, 4, out, who, under, whose);
     }
 
     const uint32_t how = r[0x28], effect = how >> 6 & 3;
     const uint32_t first = std::min(16, r[0x29] & 31), second = std::min(16, r[0x29] >> 8 & 31), by = std::min(16, r[0x2A] & 31);
-    const auto mixed = [&](uint16_t over, uint8_t its, uint16_t below, uint8_t of, size_t x, uint8_t opaque) -> uint16_t {
+    const bool mixes = any_sheer || (effect && how & 63);  // or every point stays as it is, but for the 3D part's
+    const auto mixed = [&](uint16_t over, uint16_t its, uint16_t below, uint16_t of, size_t x, uint8_t opaque) -> uint16_t {
+      if (!mixes && (opaque >= 31 || its != 0 || !has_solid)) return over;
       const bool can_mix = how >> (8 + of) & 1 && of < 6;
       if (its == 4 && sheer[x] && can_mix) {
         if (sheer[x] == 1) return mix(over, first, below, second, 4);
@@ -254,27 +313,40 @@ struct Engine {
       }
       return over;
     };
+    // a whole line of it, the 3D part as if nothing showed through
+    const auto all_mixed = [&](const Line& over, const Line& its, const Line& below, const Line& of, Line& to) {
+      to = over;
+      if (effect && how & 63) {
+        const uint32_t firsts = effect == 1 && has_solid ? how & 62 : how & 63, seconds = effect == 1 ? how >> 8 & 63 : 127;
+        const uint32_t of_over = effect == 1 ? first : 16 - by, of_below = effect == 1 ? second : by;
+        const uint32_t instead = effect == 2 ? 0x7FFF : 0, keeps = effect == 1 ? 0xFFFF : 0;
+        for (size_t x = 0; x < 256; ++x) {
+          const uint32_t yes = 0u - (uint32_t(allowed[x]) >> 5 & firsts >> its[x] & seconds >> of[x] & 1);
+          to[x] = uint16_t((to[x] & ~yes) | (mix(over[x], of_over, uint16_t((below[x] & keeps) | instead), of_below, 4) & yes));
+        }
+      }
+      if (any_sheer)
+        for (size_t x = 0; x < 256; ++x)
+          if (sheer[x] && its[x] == 4) to[x] = mixed(over[x], 4, below[x], of[x], x, 31);
+    };
     if (finer && has_solid) {
       has_solid_here = true;
       if (y == 0) sides_shown = sides_now, sides_now = false, in_front = deep = 0;
       // the two uppermost without the 3D part, and how many are over it
-      Line over, below;
-      std::array<uint8_t, 256> its, of, above;
+      Line over, below, its, of, above;
       over.fill(color(0)), below.fill(kSolid), its.fill(5), of.fill(6), above.fill(2);
-      const auto lay = [&](const Line& from, uint8_t layer, size_t x) {
-        below[x] = over[x], of[x] = its[x], over[x] = from[x], its[x] = layer, ++above[x];
+      const auto another = [&](const Line& from, const Line& there, uint16_t layer) {
+        lay(from, there, layer, over, its, below, of);
+        for (size_t x = 0; x < 256; ++x) above[x] = uint16_t(above[x] + (there[x] & 1));
       };
       for (int priority = 3; priority >= 0; --priority) {
         for (int n = 3; n >= 0; --n)
-          if (control >> (8 + n) & 1 && (r[4 + n] & 3) == priority)
-            for (size_t x = 0; x < 256; ++x)
-              if (allowed[x] >> n & 1) {
-                if (n == 0) above[x] = 0;
-                else if (drawn[n][x]) lay(drawn[n], uint8_t(n), x);
-              }
-        if (control & 0x1000)
-          for (size_t x = 0; x < 256; ++x)
-            if (figures[x] && order[x] == priority && allowed[x] & 16) lay(figures, 4, x);
+          if (control >> (8 + n) & 1 && (r[4 + n] & 3) == priority) {
+            if (n) another(drawn[n], where[n], uint16_t(n));
+            else
+              for (size_t x = 0; x < 256; ++x) above[x] = allowed[x] & 1 ? 0 : above[x];
+          }
+        if (priorities >> priority & 1) figures_of(priority, those), another(figures, those, 4);
       }
       const size_t k = size_t(fineness);
       const size_t across = size_t(256 + 2 * side);
@@ -287,20 +359,25 @@ struct Engine {
           return v;
         };
         // what a point takes of a 3D part over all other layers
-        const auto uppermost = [&](size_t to, size_t x, uint16_t next, uint8_t of) {
+        const auto uppermost = [&](size_t to, size_t x, uint16_t next, uint16_t of) {
           const bool can_mix = how >> (8 + of) & 1 && of < 6, changes = allowed[x] & 32 && how & 1;
           uint32_t more = 0, stays = 16;
           if (changes && effect == 2) more = part(0x7FFF, by), stays = 16 - by;
           if (changes && effect == 3) stays = 16 - by;
-          mixing->plain[to] = (mixing->plain[to] & 0xFFFFFF) | (can_mix ? 3u : 2u) << 24, mixing->more[to] = more | stays << 24, mixing->under[to] = part(next, 16);
+          mixing->plain[to] = (mixing->plain[to] & 0xFFFFFF) | (can_mix ? 3u : 2u) << 24, mixing->more[to] = more | stays << 24, mixing->under[to] = whole(next);
         };
+        Line without;
+        all_mixed(over, its, below, of, without);
+        uint32_t* const plain = mixing->plain.data() + row + 1;
+        for (size_t x = 0; x < 256; ++x) plain[x] = whole(without[x]);
+        std::fill_n(mixing->more.data() + row + 1, 256, 0), std::fill_n(mixing->under.data() + row + 1, 256, 0);
         for (size_t x = 0; x < 256; ++x) {
+          if (above[x] > 1) continue;
           const size_t to = row + x + 1;
-          mixing->plain[to] = part(mixed(over[x], its[x], below[x], of[x], x, 31), 16), mixing->more[to] = mixing->under[to] = 0;
           if (above[x] == 0) uppermost(to, x, over[x], its[x]), ++in_front;
           if (above[x] != 1) continue;
           const bool can_mix = how >> 8 & 1, changes = allowed[x] & 32 && how >> its[x] & 1;
-          uint32_t more = part(over[x], 16), stays = 0;
+          uint32_t more = whole(over[x]), stays = 0;
           if (its[x] == 4 && sheer[x] && can_mix) more = part(over[x], sheer[x] == 1 ? first : sheer[x] - 1u), stays = sheer[x] == 1 ? second : 17u - sheer[x];
           else if (changes && effect == 1 && can_mix) more = part(over[x], first), stays = second;
           else if (changes && effect == 2) more = part(over[x], 16 - by, 0x7FFF, by);
@@ -309,7 +386,7 @@ struct Engine {
         }
         for (const size_t x : {size_t(0), size_t(255)}) {
           const size_t to = row + (x ? 257 : 0);
-          mixing->plain[to] = part(mixed(over[x], its[x], below[x], of[x], x, 31), 16), uppermost(to, x, color(0), 5);
+          mixing->plain[to] = whole(mixed(over[x], its[x], below[x], of[x], x, 31)), uppermost(to, x, color(0), 5);
         }
         mixing->lines[size_t(y)][2] = float(from), mixing->sides = sides_shown;
       }
@@ -350,7 +427,14 @@ struct Engine {
       // a wider view is only shown where there is one: the 3D is what the screen shows, and it goes on beyond its sides
       if (y == 191) sides_now = side && in_front * 4 > 256 * 192 && (to_gpu ? gpu_beyond * 3 > 1 : size_t(deep) * 3 > size_t(2 * side) * 192 * k * k);
     }
-    for (size_t x = 0; x < 256; ++x) out[x] = mixed(out[x], who[x], under[x], whose[x], x, opacity[x]);
+    if (mixes) {
+      const Line over = out;
+      all_mixed(over, who, under, whose, out);
+      if (sees_through)
+        for (size_t x = 0; x < 256; ++x)
+          if (who[x] == 0 && opacity[x] < 31) out[x] = mixed(over[x], 0, under[x], whose[x], x, opacity[x]);
+    } else if (sees_through)
+      for (size_t x = 0; x < 256; ++x) out[x] = mixed(out[x], who[x], under[x], whose[x], x, opacity[x]);
   }
 
   // what this engine draws goes to video memory as well
@@ -415,9 +499,7 @@ struct Engine {
     if (to_gpu) {
       if (!has_solid_here)
         for (size_t x = 0; x < 256; ++x) {
-          uint32_t v = 0;
-          for (int i = 0; i < 3; ++i) v |= (out[x] >> (5 * i) & 31) * 255 / 31 << (8 * i);
-          mixing->plain[size_t(y) * Layers::kWide + x + 1] = v;
+          mixing->plain[size_t(y) * Layers::kWide + x + 1] = whole(out[x]);
         }
       else mixing->screen = screen;
       mixing->lines[size_t(y)][0] = !lit ? 0 : bright == 1 || bright == 2 ? float(16 - by) / 16 : 1, mixing->lines[size_t(y)][1] = lit && bright == 1 ? float(by) / 16 : 0;
