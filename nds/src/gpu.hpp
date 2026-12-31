@@ -24,7 +24,7 @@ struct GpuPoint {
   uint8_t kind, id, fog, bits;  // bits: 1 a texture, 2 its see-through points are half so, not holes
 };
 
-enum class Way : uint8_t { Whole, Holes, Lines, Through, Mask, Shadow };  // in this order
+enum class Way : uint8_t { Whole, Holes, Lines, Through, Again, Mask, Shadow };  // in this order; Again: what is not see-through of a polygon that is, over those before it
 
 struct Batch {
   uint32_t first, count;  // of `order`

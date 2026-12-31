@@ -1236,8 +1236,9 @@ std::shared_ptr<GpuPicture> hand_over(const std::vector<Polygon>& list) {
       const bool whole = !t || t->whole;
       b.way = whole ? Way::Whole : Way::Holes, solid.push_back({key | uint64_t(!whole) << 60 | uint64_t(b.same_depth) << 61, n, b});
     } else {
-      if (opacity == 31) b.way = Way::Holes, holes.push_back({key, n, b});
-      b.way = Way::Through, b.keeps_depth = p.attributes & 0x800, through.push_back({0, n, b});
+      const bool opaque = opacity == 31, all = opaque && t && t->whole;
+      if (opaque) b.way = Way::Holes, holes.push_back({key, n, b});
+      b.way = Way::Through, b.keeps_depth = p.attributes & 0x800, through.push_back({uint64_t(opaque) | uint64_t(all) << 1, n, b});
     }
 
     float least_s = -1e6f, most_s = 1e6f, least_t = -1e6f, most_t = 1e6f, by_s = 1, by_t = 1;
@@ -1266,6 +1267,19 @@ std::shared_ptr<GpuPicture> hand_over(const std::vector<Polygon>& list) {
   const auto alike = [](const Batch& a, const Batch& b) {
     return a.texture == b.texture && a.wrap == b.wrap && a.way == b.way && a.same_depth == b.same_depth && a.keeps_depth == b.keeps_depth && (a.way < Way::Through || a.id == b.id);
   };
+  // what is not see-through of these must also cover those that came before
+  std::vector<One> in_order;
+  for (size_t i = 0, end; i < through.size(); i = end) {
+    for (end = i + 1; end < through.size() && through[end].key == through[i].key && alike(through[end].batch, through[i].batch);) ++end;
+    if (through[i].key & 1 && i)
+      for (size_t n = i; n < end; ++n) {
+        in_order.push_back(through[n]);
+        Batch& b = in_order.back().batch;
+        b.way = Way::Again, b.same_depth = b.keeps_depth = true;
+      }
+    if (!(through[i].key & 2)) in_order.insert(in_order.end(), through.begin() + std::ptrdiff_t(i), through.begin() + std::ptrdiff_t(end));
+  }
+  through = std::move(in_order);
   for (auto* part : {&solid, &holes, &through}) {
     if (part != &through) std::stable_sort(part->begin(), part->end(), [](const One& a, const One& b) { return a.key < b.key; });
     for (const One& o : *part) {

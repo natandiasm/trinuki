@@ -354,10 +354,10 @@ void Gpu::solid(const GpuPicture& p) {
   glBufferData(GL_ARRAY_BUFFER, GLsizeiptr(p.points.size() * sizeof(GpuPoint)), p.points.data(), GL_STREAM_DRAW);
   glBufferData(GL_ELEMENT_ARRAY_BUFFER, GLsizeiptr(p.order.size() * 4), p.order.data(), GL_STREAM_DRAW);
   glEnable(GL_DEPTH_TEST);
-  int now = -1;
+  int now = -1, set = 0;
   bool through = false;
   for (const Batch& b : p.batches) {
-    const int way = b.way == Way::Whole || b.way == Way::Lines ? 0 : b.way == Way::Holes ? 1 : b.way == Way::Shadow ? 3 : 2;
+    const int way = b.way == Way::Whole || b.way == Way::Lines ? 0 : b.way == Way::Holes || b.way == Way::Again ? 1 : b.way == Way::Shadow ? 3 : 2;
     if (b.way >= Way::Through && !through) {
       through = true;
       glBindFramebuffer(GL_FRAMEBUFFER, target_.bare), glEnable(GL_STENCIL_TEST);
@@ -369,6 +369,10 @@ void Gpu::solid(const GpuPicture& p) {
       Program& its = program(way, p.by_w);
       if (!its.name) return;
       glUseProgram(its.name);
+    }
+    if (!(set >> way & 1)) {
+      set |= 1 << way;
+      Program& its = program(way, p.by_w);
       float toon[32][4];
       for (size_t i = 0; i < 32; ++i) color_of(p.toon[i], toon[i]);
       glUniform1i(place(its, "picture"), 0), glUniform1i(place(its, "marks"), 1), glUniform1f(place(its, "least"), float(p.least));
@@ -377,6 +381,7 @@ void Gpu::solid(const GpuPicture& p) {
     }
     glDepthFunc(b.same_depth ? GL_LEQUAL : GL_LESS), glDepthMask(b.keeps_depth);
     if (b.way == Way::Through) glStencilMask(0x7F), glStencilFunc(GL_NOTEQUAL, b.id + 1, 0x7F), glStencilOp(GL_KEEP, GL_KEEP, GL_REPLACE);  // once for each object
+    if (b.way == Way::Again) glStencilMask(0x7F), glStencilFunc(GL_ALWAYS, 0, 0x7F), glStencilOp(GL_KEEP, GL_KEEP, GL_REPLACE);
     if (b.way == Way::Mask) glStencilMask(0x80), glStencilFunc(GL_ALWAYS, 0x80, 0x80), glStencilOp(GL_KEEP, GL_REPLACE, GL_KEEP);
     if (b.way == Way::Shadow) glStencilMask(0x80), glStencilFunc(GL_EQUAL, 0x80, 0x80), glStencilOp(GL_KEEP, GL_ZERO, GL_ZERO);
     const bool seen = b.way != Way::Mask;

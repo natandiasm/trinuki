@@ -247,7 +247,8 @@ struct Engine {
       }
       if (its == 0 && has_solid && can_mix && opaque < 31) return mix(over, opaque + 1u, below, 31u - opaque, 5);
       if (allowed[x] & 32 && how >> its & 1) {
-        if (effect == 1 && can_mix) return mix(over, first, below, second, 4);
+        // (the 3D part mixes by its own opacity alone, as above)
+        if (effect == 1 && can_mix && !(its == 0 && has_solid)) return mix(over, first, below, second, 4);
         if (effect == 2) return mix(over, 16 - by, 0x7FFF, by, 4);
         if (effect == 3) return mix(over, 16 - by, 0, 0, 4);
       }
@@ -289,7 +290,6 @@ struct Engine {
         const auto uppermost = [&](size_t to, size_t x, uint16_t next, uint8_t of) {
           const bool can_mix = how >> (8 + of) & 1 && of < 6, changes = allowed[x] & 32 && how & 1;
           uint32_t more = 0, stays = 16;
-          if (changes && effect == 1 && can_mix) more = part(next, second), stays = first;
           if (changes && effect == 2) more = part(0x7FFF, by), stays = 16 - by;
           if (changes && effect == 3) stays = 16 - by;
           mixing->plain[to] = (mixing->plain[to] & 0xFFFFFF) | (can_mix ? 3u : 2u) << 24, mixing->more[to] = more | stays << 24, mixing->under[to] = part(next, 16);
