@@ -49,7 +49,7 @@ L=$STAGE/lib/arm64-v8a; mkdir -p "$L"; cp "$W"/base/lib/arm64-v8a/*.so "$L"
 # official APK's engine alone
 H=$STAGE/host; mkdir -p "$H/src" "$H/engine/SDL3"
 git -C "$W/ctrnative" archive HEAD | tar x -C "$H/src"
-for p in class-loader frame-rate device-script touch-controls fast-cores guard-maperr close-application wait-shaders game-menu new-3ds log-file hardware-float prepare-again keep-learned image-cap new-code interrupt-queue watch-memory transfer-ahead stand-by new-pictures stall-report; do patch -s -d "$H/src" -p1 < "$ROOT/patches/ctrnative-$p.patch"; done
+for p in class-loader frame-rate device-script touch-controls fast-cores guard-maperr close-application wait-shaders game-menu new-3ds log-file hardware-float prepare-again keep-learned image-cap new-code interrupt-queue watch-memory transfer-ahead stand-by new-pictures stall-report screen-ready native-marks; do patch -s -d "$H/src" -p1 < "$ROOT/patches/ctrnative-$p.patch"; done
 if [ $ENGINE = ponpoko ]; then
   # for any 64-bit ARM (the NDK's own calls take the newer atomics where the processor has them), and linked to the
   # official APK's SDL, which stays: its Java side is in that APK's classes
@@ -107,6 +107,7 @@ patch -s -d "$P" -p1 < "$ROOT/patches/ctrnative-known-states.patch" # the draw s
 patch -s -d "$P" -p1 < "$ROOT/patches/ctrnative-material-states.patch" # and those read in its files, or that most games use
 cp "$ROOT/native/material_states.py" "$P/tools/"
 mkdir "$P/ds"; cp "$ROOT/nds/include/abi.h" "$ROOT"/nds/third_party/arm-recomp-core/common/*.h "$P/ds/" # what a DS game's code includes
+cp "$ROOT"/native/overrides/*.c "$P/tools/engine_overrides/" # a game's own changes the tools lack (its region's, from another's)
 # the shaders translated ahead only save a wait: the engine translates what is missing as the game runs
 sed -i 's/\(subprocess.run(\[str(translator), str(translated), str(shaders)\], \)check=True)/\1check=False)/' "$P/tools/ctrn.py"
 grep -q 'str(shaders)\], check=False)' "$P/tools/ctrn.py"

@@ -49,6 +49,8 @@ Layout decode(const pica::State& state);
 std::vector<uint32_t> vertices(const pica::State& state, Memory& memory, bool indexed);
 // the index buffer's alone, in the room `out` has
 void indices(const pica::State& state, Memory& memory, std::vector<uint32_t>& out);
+// the same into `out`, as many as the draw has (regs[kRegVertexCount])
+void indices(const pica::State& state, Memory& memory, uint32_t* out);
 
 // The shader inputs of each vertex, read from memory (unmapped bytes read 0).
 void fetch(const Layout& layout, Memory& memory, const std::vector<uint32_t>& vertices, std::vector<Inputs>& out);

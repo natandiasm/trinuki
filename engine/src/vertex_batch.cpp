@@ -443,9 +443,39 @@ struct Pool {
     held.unlock();
     if (more) wake.notify_one(); // each wakes the next
     shade(p.work, p.first, p.end, p.native);
+#if defined(__aarch64__) && defined(__linux__)
+    if (p.native) check(p);
+#endif
     held.lock();
     if (--*p.left == 0) done.notify_all();
   }
+#if defined(__aarch64__) && defined(__linux__)
+  // PN_LOG_SLOW (which the app sets): one part in 64 made by the program's own code is made again by execute(), and a
+  // difference told. Only a phone runs that code; a game's objects that came and went on one could be its doing
+  static void check(const Part& p) {
+    static const bool on = std::getenv("PN_LOG_SLOW") != nullptr;
+    static std::atomic<uint64_t> parts{0}, differ{0};
+    if (!on) return;
+    const uint64_t index = parts.fetch_add(1, std::memory_order_relaxed);
+    if (index % 64 != 0) return;
+    constexpr size_t per = draw::kWorkedVectors * 4;
+    std::vector<float> again(size_t{p.end} * per);
+    Work w = p.work;
+    w.out = again.data();
+    shade(w, p.first, p.end, nullptr);
+    const auto bits = [](float q) { uint32_t b; if (q != q) return 0x7FC00000u; if (q == 0) q = 0; std::memcpy(&b, &q, 4); return b; };
+    for (size_t at = size_t{p.first} * per; at < size_t{p.end} * per; ++at) {
+      if (bits(again[at]) == bits(p.work.out[at])) continue;
+      const uint64_t n = differ.fetch_add(1, std::memory_order_relaxed);
+      if (n < 20)
+        std::fprintf(stderr, "[picanative] vertices made by own code differ from execute(): vertex %zu of %u, part %zu, %g against %g (program of %zu words from %u)\n",
+                     at / per, p.work.vertices, at % per, p.work.out[at], again[at], p.work.program->code.size(), p.work.program->entry);
+      break;
+    }
+    const uint64_t checked = index / 64 + 1;
+    if (checked % 4096 == 0) std::fprintf(stderr, "[picanative] vertices made by own code checked: %llu parts, %llu differ\n", (unsigned long long)checked, (unsigned long long)differ.load());
+  }
+#endif
   void serve() {
 #if defined(__linux__)
     cpu_set_t every; // the thread that asks may be kept to some of the cores, and this one began with the same

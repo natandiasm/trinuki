@@ -1,0 +1,128 @@
+--- a/src/host/gfx_native.cpp	2026-12-18 07:45:33.000000000 +0000
++++ b/src/host/gfx_native.cpp	2026-12-31 15:21:01.186995787 +0000
+@@ -133,9 +133,12 @@
+   auto& natives = *static_cast<GfxNatives*>(self);
+   // no lock (fast_): two were taken at each of an image's thousands of marks, a tenth of the rendering thread on the
+   // AYN Thor. CTRN_GFX_PROFILE counts and times under the lock, as before.
++  const uint32_t generation = operation >> 16;
++  operation &= 0xFFFF;
+   if (!kProfile && operation && operation <= kFast)
+     if (pn_operation* native = natives.fast_[operation - 1].load(std::memory_order_acquire))
+-      return pn_operation_run_nested(natives.engine_, native);
++      if (natives.fast_generation_[operation - 1].load(std::memory_order_relaxed) == generation)
++        return pn_operation_run_nested(natives.engine_, native);
+   std::lock_guard lock(natives.ops_mutex_);
+   const bool outer = natives.run_depth_++ == 0;
+   struct Depth {
+@@ -149,6 +152,11 @@
+     ++natives.unknown_marks_;
+     return;
+   }
++  // its number given to another since this mark was written: not that one's values (another object's matrix)
++  if ((natives.ops_[operation - 1].generation & 0x7FFF) != generation) {
++    ++natives.stale_marks_;
++    return;
++  }
+   pn_operation_run(natives.engine_, natives.ops_[operation - 1].native);
+ }
+ 
+@@ -158,12 +166,12 @@
+     if ((w[i] >> 30) == 3) { // one register, many values
+       const uint32_t count = w[i + 1];
+       if ((w[i] & 0xFFFF) == 0x2F0)
+-        for (uint32_t k = 0; k < count && i + 2 + k < w.size(); ++k) f(w[i + 2 + k]);
++        for (uint32_t k = 0; k < count && i + 2 + k < w.size(); ++k) f(w[i + 2 + k] & 0xFFFF);
+       i += 2 + count;
+     } else if (w[i] >> 31) {
+       i += 1 + (w[i] & 0xFF) * 4;
+     } else {
+-      if ((w[i] & 0xFFFF) == 0x2F0) f(w[i + 1]);
++      if ((w[i] & 0xFFFF) == 0x2F0) f(w[i + 1] & 0xFFFF);
+       i += 2;
+     }
+   }
+@@ -179,8 +187,9 @@
+   else ops_.emplace_back(), id = static_cast<uint32_t>(ops_.size());
+   Op& op = ops_[id - 1];
+   op.words = program.words;
++  std::fill(std::begin(op.places), std::end(op.places), 0u), op.next_place = 0;
+   op.native = pn_operation_create(op.words.data(), static_cast<uint32_t>(op.words.size()));
+-  if (id <= kFast) fast_[id - 1].store(op.native, std::memory_order_release);
++  if (id <= kFast) fast_generation_[id - 1].store(op.generation & 0x7FFF, std::memory_order_relaxed), fast_[id - 1].store(op.native, std::memory_order_release);
+   op.refs = 0;
+   op.frame = frame_; // a new one lives at least through this frame
+   op.live = true;
+@@ -220,6 +229,13 @@
+   if (ops_[id - 1].refs) --ops_[id - 1].refs;
+   if (ops_[id - 1].refs || ops_[id - 1].frame + 8 > frame_) return; // still held, or marked in a recent frame
+   Op& op = ops_[id - 1];
++  // a frame's mark in a buffer the game wrote once and runs again (Mario Kart 7's), unchanged: it lives on. Freed,
++  // its number given to another operation, that buffer ran the other one: a kart drawn with another image's camera,
++  // nearer or further, objects with another one's matrix, more often where the game runs ahead of its lists
++  if (still_marked(op, id)) {
++    op.frame = frame_;
++    return;
++  }
+   op.live = false;
+   ++op.generation;
+   known_.erase(op.words);
+@@ -256,6 +272,14 @@
+   }
+ }
+ 
++bool GfxNatives::still_marked(const Op& op, uint32_t id) const {
++  const Memory& m = kernel_.memory();
++  const uint32_t word = mark_word(id);
++  for (const uint32_t place : op.places)
++    if (place && m.read32(place) == word && m.read32(place + 4) == (0x000F0000u | 0x2F0u)) return true;
++  return false;
++}
++
+ uint32_t GfxNatives::mark_at(uint32_t where, uint32_t operation, uint64_t who) {
+   Memory& m = kernel_.memory();
+   if (who == kAtItsPlace) { // kept while the mark is there: a buffer the game builds once and runs many times
+@@ -267,7 +291,11 @@
+   } else {
+     hold(who ? who : holder(), operation);
+   }
+-  m.write32(where, operation);
++  if (operation && operation <= ops_.size()) {
++    Op& op = ops_[operation - 1];
++    op.places[op.next_place++ & 3] = where;
++  }
++  m.write32(where, operation ? mark_word(operation) : 0);
+   m.write32(where + 4, 0x000F0000u | 0x2F0u); // the mark: one register, all bytes
+   return where + 8;
+ }
+@@ -1225,6 +1253,7 @@
+   if (!ops_.empty() || unknown_marks_)
+     std::printf("[gfx] native operations: %zu numbers used, %zu alive at the end; %llu marks naming none\n",
+                 ops_.size(), live_, static_cast<unsigned long long>(unknown_marks_));
++  if (stale_marks_) std::printf("[gfx] marks of an operation since freed, not run: %llu\n", static_cast<unsigned long long>(stale_marks_));
+ }
+ 
+ } // namespace host
+--- a/src/host/gfx_native.hpp	2026-12-18 07:45:33.000000000 +0000
++++ b/src/host/gfx_native.hpp	2026-12-31 15:21:01.187180625 +0000
+@@ -158,6 +158,8 @@
+     uint32_t refs = 0, generation = 0; // refs: holders other than frames, and operations that run it
+     uint64_t frame = 0;                // the last frame a mark of it was made in (frames hold by this stamp)
+     pn_operation* native = nullptr;    // the words made once into picanative's operation: what runs at its marks
++    uint32_t places[4] = {};           // where its last marks were written (keep_marked)
++    uint8_t next_place = 0;
+     bool live = false;
+   };
+   struct WordsHash {
+@@ -185,6 +187,12 @@
+   // run that read its pointer just before ends long before.
+   static constexpr uint32_t kFast = 1u << 16;
+   std::unique_ptr<std::atomic<pn_operation*>[]> fast_ = std::make_unique<std::atomic<pn_operation*>[]>(kFast);
++  std::unique_ptr<std::atomic<uint16_t>[]> fast_generation_ = std::make_unique<std::atomic<uint16_t>[]>(kFast);
++  // a mark's word: the number, and its generation above (a number given again is another operation)
++  uint32_t mark_word(uint32_t id) const { return id | (id <= ops_.size() ? (ops_[id - 1].generation & 0x7FFFu) << 16 : 0); }
++  // one of its marks still where it was written: a buffer the game keeps and runs again
++  bool still_marked(const Op& op, uint32_t id) const;
++  uint64_t stale_marks_ = 0; // marks of an operation since freed, not run
+   std::vector<std::pair<uint64_t, pn_operation*>> graveyard_;
+   static constexpr uint32_t kNatives = 128; // power of two (call() masks with kNatives - 1)
+   std::array<uint64_t, kNatives> calls_{}, done_{};

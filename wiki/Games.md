@@ -4,7 +4,7 @@
 |---|---|---|---|---|---|
 | [Kirby: Planet Robobot](Kirby-Planet-Robobot) | `0004000000183600` | 🟢 **Stable** | 51 (59–60 once shaders are ready) | 60 | v0.1.121 |
 | [Luigi's Mansion: Dark Moon](Luigis-Mansion-Dark-Moon) | `0004000000055F00` | 🟠 **Unstable** | 40 (as low as 33) | 30 | v0.1.141 |
-| [Mario Kart 7](Mario-Kart-7) | `0004000000030700` | 🟢 **Stable** | 59 (as low as 37 while shaders are made) | 60 | v0.1.141 |
+| [Mario Kart 7](Mario-Kart-7) | `0004000000030700` | 🟢 **Stable** | 59 (as low as 37 while shaders are made) | 60 | v0.1.154 |
 | [Mars3DS](Mars3DS) (homebrew) | `0004000000232100` | 🟢 **Stable** | 59 | 60 | v0.1.41 |
 | [Super Mario 3D Land](Super-Mario-3D-Land) | `0004000000054000` | 🟢 **Stable** | 58 with "Always 60 FPS" | 30 | v0.1.121 |
 

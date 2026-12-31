@@ -96,13 +96,17 @@ std::vector<uint32_t> vertices(const pica::State& state, Memory& memory, bool in
 }
 
 void indices(const pica::State& state, Memory& memory, std::vector<uint32_t>& out) {
+  out.resize(state.regs[kRegVertexCount]);
+  indices(state, memory, out.data());
+}
+
+void indices(const pica::State& state, Memory& memory, uint32_t* out) {
   const auto& regs = state.regs;
   const uint32_t count = regs[kRegVertexCount], config = regs[kRegIndexArray];
   const bool wide = config >> 31;
   const uint32_t address = ((regs[kRegAttributeBase] & 0x0FFFFFFF) << 3) + (config & 0x0FFFFFFF);
-  out.resize(count);
   const uint8_t* bytes = memory.map(address, static_cast<uint32_t>(size_t{count} * (wide ? 2 : 1)));
-  if (!bytes) return void(std::fill(out.begin(), out.end(), 0));
+  if (!bytes) return void(std::fill(out, out + count, 0));
   if (wide) for (uint32_t i = 0; i < count; ++i) {
     uint16_t index; // little-endian, as every machine this runs on
     std::memcpy(&index, bytes + size_t{i} * 2, 2);

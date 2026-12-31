@@ -557,7 +557,7 @@ void Renderer::store(Surface& s, const std::vector<uint8_t>& data) {
 
 // so much more in one of the pending draws' arrays, which the threads making vertices are reading: moved to a larger place
 // only once they are done
-void Renderer::make_room(std::vector<uint8_t>& array, size_t more) {
+void Renderer::make_room(gpu::Bytes& array, size_t more) {
   if (array.capacity() - array.size() >= more) return;
   vertices_.finish();
   array.reserve(std::max(array.size() + more, array.capacity() * 2));
@@ -573,7 +573,12 @@ uint32_t Renderer::arena_copy(const Vertices& of) {
   const uint32_t at = static_cast<uint32_t>(arena_.size());
   known->second = at;
   make_room(arena_, total);
-  arena_.resize(arena_.size() + total, 0);
+  if (of.stride % 4 == 0) { // copied whole: only what is past it to clear
+    arena_.resize(arena_.size() + total);
+    std::memset(arena_.data() + at + size, 0, total - size);
+  } else {
+    arena_.resize(arena_.size() + total, 0);
+  }
   if (const uint8_t* bytes = memory_.map(of.address, size)) {
     of.spread(bytes, arena_.data() + at);
   } else {
@@ -2455,7 +2460,7 @@ void Renderer::record(const pica::State& state, bool indexed, const std::vector<
   const bool named = indexed && !immediate;
   uint32_t low = 0, high = 0;
   if (named) {
-    vertex::indices(state, memory_, names_);
+    names_.resize(state.regs[0x228]), vertex::indices(state, memory_, names_.data()); // (not cleared first: all written)
     low = UINT32_MAX;
     for (const uint32_t name : names_) low = std::min(low, name), high = std::max(high, name);
     if (low > high) low = high = 0;
@@ -2564,7 +2569,7 @@ void Renderer::record(const pica::State& state, bool indexed, const std::vector<
     d.wide = (immediate ? count : high - low) > 0xFFFF;
     make_room(arena_, align_up(corners * (d.wide ? 4 : 2), 4));
     d.first_index = static_cast<uint32_t>(arena_.size() / 4);
-    arena_.resize(arena_.size() + align_up(corners * (d.wide ? 4 : 2), 4), 0);
+    arena_.resize(arena_.size() + align_up(corners * (d.wide ? 4 : 2), 4)); // all of it written below
     uint8_t* to = arena_.data() + size_t{d.first_index} * 4;
     const auto put = [&](uint32_t corner, uint32_t i) {
       if (config.flat) corner = corner % 3 == 2 ? corner - 2 : corner + 1;
@@ -2737,7 +2742,7 @@ void Renderer::record(const pica::State& state, bool indexed, const std::vector<
     d.draw_offset = last_draw_offset_;
   } else {
     d.draw_offset = last_draw_offset_ = static_cast<uint32_t>(uniforms_.size());
-    uniforms_.resize(uniforms_.size() + align_up(sizeof du, kUniformAlign), 0);
+    uniforms_.resize(uniforms_.size() + align_up(sizeof du, kUniformAlign)); // past du: read by no one
     std::memcpy(uniforms_.data() + d.draw_offset, &du, sizeof du);
   }
   if (d.program) make_vertices(d);
@@ -3112,6 +3117,7 @@ void Renderer::submit(const std::vector<Surface*>& back) {
   {
     Timed t{stats_.submit_buffers};
     make_room(arena_, 16);
+    if (made_bytes_) vertices_.finish(); // they read the arena, which may move now
     arena_.resize(align_up(static_cast<uint32_t>(arena_.size()), 16), 0); // the whole buffer written: Dawn clears it first otherwise
     arena = empty_buffer(gpu_, arena_.size(), wgpu::BufferUsage::Storage | wgpu::BufferUsage::Index);
     if (!luts_buffer_) {
@@ -4001,6 +4007,13 @@ void Renderer::texture_copy(uint32_t input, uint32_t output, uint32_t size, uint
 
 void Renderer::sync(uint32_t address, uint32_t size) {
   doing_ = {"read", {address, size}};
+  // PN_LOG_SLOW: the first ranges the processor read while the GPU still had them, as a problem report shows them
+  static const bool told = std::getenv("PN_LOG_SLOW") != nullptr;
+  if (told && cached_) {
+    static std::set<std::pair<uint32_t, uint32_t>> kinds;
+    if (kinds.size() < 40 && late_in(address, size) && kinds.insert({address, size}).second)
+      std::fprintf(stderr, "[picanative] read %08x, %u bytes, by the processor while the GPU had it\n", address, size);
+  }
   if (cached_) write_back(address, size, false);
 }
 

@@ -325,7 +325,7 @@ bool Renderer::stand_in(uint32_t address, float part) {
       continue;
     }
     std::vector<PendingDraw> draws = batch.draws;
-    std::vector<uint8_t> uniforms = *batch.uniforms;
+    gpu::Bytes uniforms = *batch.uniforms;
     std::map<std::pair<uint32_t, int64_t>, uint32_t> mixed; // draws that share both blocks share theirs
     for (size_t i = 0; i < draws.size(); ++i) {
       if (batch.before[i] < 0 || !draws[i].reads) continue;

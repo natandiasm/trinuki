@@ -180,10 +180,10 @@ bool create(Context& context, std::string& error, wgpu::BackendType backend) {
   return true;
 }
 
-Held Rooms::hold(std::vector<uint8_t>& bytes) {
+Held Rooms::hold(Bytes& bytes) {
   const size_t room = bytes.size() + bytes.size() / 8;
-  auto* kept = new std::vector<uint8_t>(std::move(bytes));
-  Held held(kept, [spare = spare_](std::vector<uint8_t>* done) {
+  auto* kept = new Bytes(std::move(bytes));
+  Held held(kept, [spare = spare_](Bytes* done) {
     {
       const std::lock_guard lock(spare->lock);
       if (spare->rooms.size() < 4 && done->capacity() <= 4u << 20) spare->rooms.push_back(std::move(*done));

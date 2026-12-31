@@ -7,6 +7,8 @@
 #include <algorithm>
 #include <cstdlib>
 #include <cstring>
+#include <set>
+#include <tuple>
 
 namespace picanative {
 namespace {
@@ -510,6 +512,14 @@ bool Renderer::copy_late(uint32_t input, uint32_t output, uint32_t size, uint32_
   deliver_later(output, out_span, out);
   if (between_) keep_written(output, out_span, size);
   ++stats_.copies_late;
+  // PN_LOG_SLOW: the first kinds of copy done this way, as a problem report shows them
+  static const bool told = std::getenv("PN_LOG_SLOW") != nullptr;
+  if (told) {
+    static std::set<std::tuple<uint32_t, uint32_t, uint32_t>> kinds;
+    if (kinds.size() < 40 && kinds.insert({input, output, size}).second)
+      std::fprintf(stderr, "[picanative] copy %08x to %08x, %u bytes, gaps %08x %08x, without a wait (copy %llu)\n", input, output, size, input_gap,
+                   output_gap, static_cast<unsigned long long>(stats_.copies_late));
+  }
   return true;
 }
 
