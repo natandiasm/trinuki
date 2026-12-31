@@ -33,6 +33,8 @@ struct Rom {
   Binary arm9, arm7;
   std::vector<Overlay> overlays;
   std::string sha256;
+  bool dsi = false;       // for the DSi alone
+  Binary arm9i, arm7i;    // its two further programs, perhaps empty; they have no entry
 };
 std::optional<Rom> load_rom(const std::filesystem::path& path, std::string& why);
 std::string sha256(std::span<const uint8_t> bytes);
@@ -57,7 +59,9 @@ bool is_exception_load(const armv4t::Instr&);
 // ---- memory (memory.cpp)
 constexpr uint32_t kMain = 0, kShared = 0x400000, kWram7 = 0x408000, kItcm = 0x418000, kDtcm = 0x420000, kVram = 0x424000,
                    kBios9 = 0x4C8000, kBios7 = 0x4C9000, kPalette = 0x4CD000, kOam = 0x4CD800, kMemory = 0x4CE000;
-extern uint8_t memory[kMemory];
+// the DSi's, after those: main memory past the first 4 MB, the three new blocks of shared memory, and one with nothing in it
+constexpr uint32_t kMore = kMemory, kNew = kMore + 0xC00000, kNothing = kNew + 0xC0000, kAll = kNothing + 0x8000;
+extern uint8_t memory[kAll];
 
 // where each 16 KB of what an engine draws from is in `memory`, or -1
 struct Views {
@@ -81,6 +85,8 @@ void memory_reset();
 void map_everything();
 void map_video(int bank, uint8_t control);
 void map_shared(uint8_t control);
+void map_new_shared(const uint8_t* slots, const uint32_t (*windows)[3]);  // MBK1 to 5, and 6 to 8 of each processor
+void copy_words(int core, uint32_t from, uint32_t to, uint32_t count);    // as a DMA does, both going up
 const uint8_t* code_at(int core, uint32_t address);
 void mark_code(int core, uint32_t start, uint32_t end);
 extern uint32_t code_version;  // changes when code in memory does
@@ -93,6 +99,7 @@ struct Processor {
   int64_t time = 0;            // its own cycles, from the start
   int64_t budget = 0, cut = 0;  // of the slice under way
   uint64_t executed = 0, interpreted = 0;
+  int fast = 0;                 // 1: the DSi's ARM9 at its full speed, two instructions for each of those cycles
 };
 extern Processor processors[2];
 
@@ -109,6 +116,7 @@ bool attach(const DsModule* module, const std::string& rom_sha256, std::string& 
 void run_until(int core, int64_t time);
 int64_t core_time(int core);
 void cut_slice(int core);
+extern int next_fast;  // Processor::fast of the ARM9, from its next slice on
 extern int running;  // the core whose slice is under way, or -1
 std::vector<Seen> seen_code();
 bool save_seen(const std::filesystem::path&, const std::vector<Seen>&);
@@ -118,7 +126,8 @@ std::vector<Seen> load_seen(const std::filesystem::path&);
 struct Interrupts {
   bool master = false;
   uint32_t enabled = 0, raised = 0;
-  uint32_t pending() const { return enabled & raised; }
+  uint32_t enabled2 = 0, raised2 = 0;  // the DSi's ARM7 has more
+  uint32_t pending() const { return (enabled & raised) | (enabled2 & raised2); }
 };
 extern Interrupts interrupts[2];
 extern uint16_t io[2][0x1080 / 2];  // registers as they were last written, by address / 2
@@ -137,6 +146,7 @@ void set_closed(bool closed);        // the console, folded: some games ask for 
 uint32_t io_read(int core, uint32_t address, int bytes);
 void io_write(int core, uint32_t address, uint32_t value, int bytes);
 void raise(int core, uint32_t bits);
+void raise2(uint32_t bits);  // the ARM7, by the DSi's new devices
 void say_once(const char* format, uint32_t value);
 
 // ---- the cartridge, the save, the settings, the touch screen, the clock (devices.cpp)
@@ -159,8 +169,32 @@ void save_write(uint16_t control, uint8_t value);
 uint8_t save_read();
 void wire_write(uint16_t control, uint8_t value);
 uint8_t wire_read();
+const uint8_t* player_settings();  // 0x70 bytes, as the console keeps them
+int16_t heard_at(int64_t when);               // for the DSi's own door to the microphone
+constexpr uint32_t kDsiChip = 0x40001FC2;
 uint16_t clock_lines();
 void clock_write(uint16_t value, int64_t seconds);
+
+// ---- what only a DSi has (dsi.cpp, nand.cpp)
+extern bool dsi;  // the game under way is for it alone
+void dsi_reset(const Rom& rom);
+void dsi_boot(const Rom& rom);  // what its system leaves in memory, once the game is there
+uint32_t dsi_read(int core, uint32_t at, int bytes);
+void dsi_write(int core, uint32_t at, uint32_t value, int bytes);
+bool dsi_has(uint32_t at);     // whether a register is one of these
+int64_t dsi_next();            // when something of it happens
+void dsi_run(int64_t now);
+void dsi_line(int line);
+bool dsi_bytes_in_video();     // video memory takes single bytes
+bool dsi_call(int core);       // the system's calls that a DS does not have: whether this was one
+// its own DMA, started by something: 0 to 3 timers, 4 the cartridge, 6 the screen's end, 7 a line's, 8 and on by processor.
+// Whether any moved
+bool ndma_start(int core, int why);
+constexpr uint32_t kSectors = 0x77800;  // of its own disk, 512 bytes each
+extern const uint8_t kDiskName[16];     // the disk's CID
+void nand_reset(const Rom& rom);
+void nand_read(uint32_t sector, uint8_t* to);
+void nand_write(uint32_t sector, const uint8_t* from);
 
 // ---- the sound (sound.cpp)
 extern std::vector<int16_t> sound;  // left and right, 32768 pairs a second: whoever plays it empties it

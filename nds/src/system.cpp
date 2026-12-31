@@ -71,6 +71,7 @@ void timer_overflowed(int core, int n, int64_t when) {
   Timer& t = timers[core][n];
   t.value = t.reload, t.since = when;
   if (t.control & 0x40) raise(core, kTimer << n);
+  if (dsi) ndma_start(core, n);
   if (n < 3 && (timers[core][n + 1].control & 0x84) == 0x84 && ++timers[core][n + 1].value == 0) timer_overflowed(core, n + 1, when);
 }
 
@@ -131,6 +132,7 @@ void start_card(uint32_t control) {
     int64_t moved = 0;
     for (int n = 0; n < 4; ++n)
       if (Dma& d = dmas[card_owner()][n]; d.control >> 31 && dma_start(card_owner(), d) == 5 && card_status() >> 31) run_dma(card_owner(), n), ++moved;
+    if (dsi && card_status() >> 31 && ndma_start(card_owner(), 4)) ++moved;
     if (!moved || !(before >> 31)) break;
   }
 }
@@ -237,10 +239,10 @@ uint16_t read16(int core, uint32_t at) {
   switch (at) {
     case 0x004:
       return uint16_t((display_status[core] & 0xFFB8) | (line >= 192 && line < 262) | in_blank << 1 |
-                      (line == (display_status[core] >> 8 | (display_status[core] & 0x80) << 1)) << 2);
+                      (line == (display_status[core] >> 8 | (display_status[core] & 0x80) << 1)) << 2 | dsi << 6);
     case 0x006: return uint16_t(line);
     case 0x130: return uint16_t(~buttons & 0x3FF);
-    case 0x136: return core == Arm7 ? uint16_t(0x3C | (touched() ? 0 : 0x40) | closed << 7 | (~buttons >> 10 & 3)) : 0;
+    case 0x136: return core == Arm7 ? uint16_t(0x3C | (touched() || dsi ? 0 : 0x40) | closed << 7 | (~buttons >> 10 & 3)) : 0;
     case 0x180: return uint16_t(sync_out[core ^ 1] | sync_out[core] << 8 | sync_control[core]);
     case 0x184: return mail_status(core);
     case 0x138: return core == Arm7 ? clock_lines() : 0;
@@ -374,6 +376,7 @@ void start_line() {
     if (line == 192 && status & 8) raise(core, kVBlank);
   }
   if (line == 192) solid_swap(), start_dmas(1);
+  if (dsi) dsi_line(line);
   if (line == 0) solid_draw();
   if (line < 192) send_line();
   if (line >= 2 && line < 194) start_dmas(3);
@@ -389,6 +392,7 @@ void start_blank(Picture& picture) {
   for (int core = 0; core < 2; ++core)
     if (display_status[core] & 0x10) raise(core, kHBlank);
   if (line < 192) start_dmas(2);
+  if (dsi && line < 192) ndma_start(Arm9, 7);
 }
 
 }  // namespace
@@ -404,6 +408,11 @@ void say_once(const char* format, uint32_t value) {
 void raise(int core, uint32_t bits) {
   interrupts[core].raised |= bits;
   look_for_interrupts(core);
+}
+
+void raise2(uint32_t bits) {
+  interrupts[Arm7].raised2 |= bits;
+  look_for_interrupts(Arm7);
 }
 
 // The buttons a game waits for: any of them, or all
@@ -435,6 +444,7 @@ uint32_t io_read(int core, uint32_t address, int bytes) {
   }
   if (address >= 0x04800000) return 0;  // Wi-Fi
   const uint32_t at = address & 0xFFFFFF;
+  if (dsi && dsi_has(at)) return dsi_read(core, at & ~uint32_t(bytes - 1), bytes);
   if (bytes == 4) return read16(core, at) | uint32_t(read16(core, at + 2)) << 16;
   const uint16_t v = read16(core, at & ~1u);
   return bytes == 2 ? v : at & 1 ? v >> 8 : v & 0xFF;
@@ -443,6 +453,7 @@ uint32_t io_read(int core, uint32_t address, int bytes) {
 void io_write(int core, uint32_t address, uint32_t value, int bytes) {
   if (address >= 0x04800000) return;
   const uint32_t at = address & 0xFFFFFF;
+  if (dsi && dsi_has(at)) return dsi_write(core, at & ~uint32_t(bytes - 1), value, bytes);
   if (at == 0x188) return send(core, value);
   if (core == Arm9 && at >= 0x400 && at < 0x600) {
     if (bytes != 4) return;
@@ -457,6 +468,7 @@ void io_write(int core, uint32_t address, uint32_t value, int bytes) {
 }
 
 void reset(const Rom& rom) {
+  dsi = rom.dsi;
   cpu_reset();
   std::memset(io, 0, sizeof io);
   for (int c = 0; c < 2; ++c) {
@@ -470,6 +482,7 @@ void reset(const Rom& rom) {
   solid_reset();
   sound_reset();
   devices_reset(rom);
+  if (dsi) dsi_reset(rom);
 
   // as the system leaves it to a game
   cp15.control = 0x00012078, cp15.dtcm = 0x027C000A;
@@ -482,8 +495,13 @@ void reset(const Rom& rom) {
   };
   copy(Arm9, rom.arm9.address, rom.arm9.bytes);
   copy(Arm7, rom.arm7.address, rom.arm7.bytes);
-  copy(Arm7, 0x027FFE00, std::span(rom.file).first(0x170));
-  devices_boot(memory + kMain);
+  if (dsi) {
+    copy(Arm9, rom.arm9i.address, rom.arm9i.bytes), copy(Arm7, rom.arm7i.address, rom.arm7i.bytes);
+    dsi_boot(rom);
+  } else {
+    copy(Arm7, 0x027FFE00, std::span(rom.file).first(0x170));
+    devices_boot(memory + kMain);
+  }
   const auto start = [](int core, const Binary& b, uint32_t stack) {
     ArmCpuState& cpu = ds_core[core].cpu;
     cpu.cpsr = 0x1F;
@@ -506,6 +524,7 @@ void run_frame(Picture& picture) {
         int64_t until = std::min({end, now + (alone ? kSlice * 4 : kSlice), std::max(now + 1, next_overflow())});
         if ((processors[0].halted && !interrupts[0].pending()) && (processors[1].halted && !interrupts[1].pending()))
           until = std::min(end, std::max(now + 1, next_overflow()));
+        if (dsi) until = std::min(until, std::max(now + 1, dsi_next()));
         run_until(Arm9, until * 2);
         // a slice cut short: the other has something to see
         until = std::clamp(processors[0].time / 2, now + 1, until);
@@ -514,6 +533,7 @@ void run_frame(Picture& picture) {
         for (int core = 0; core < 2; ++core)
           for (int n = 0; n < 4; ++n)
             while (timers[core][n].counts() && timers[core][n].overflow() <= now) timer_overflowed(core, n, timers[core][n].overflow());
+        if (dsi && dsi_next() <= now) dsi_run(now);
       }
       if (end == begin + kBlankAt) start_blank(picture);
     }

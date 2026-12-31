@@ -8,7 +8,7 @@
 
 namespace ds {
 
-alignas(4096) uint8_t memory[kMemory];
+alignas(4096) uint8_t memory[kAll];
 Views views;
 Cp15 cp15;
 uint32_t code_version = 1, texture_version = 1;
@@ -18,14 +18,21 @@ namespace {
 constexpr uint32_t kPages = 1u << 20;
 uint8_t* tables[2][2][kPages];  // [core][0: read, 1: write]
 
-uint8_t code_marks[kMemory / 16];      // 1: code that was run lies in these 16 bytes
-uint16_t code_pages[kMemory / 4096];   // how many of those a page has
+uint8_t code_marks[kAll / 16];      // 1: code that was run lies in these 16 bytes
+uint16_t code_pages[kAll / 4096];   // how many of those a page has
 
 constexpr uint32_t kBankAt[9] = {0, 0x20000, 0x40000, 0x60000, 0x80000, 0x90000, 0x94000, 0x98000, 0xA0000};
 constexpr uint32_t kBankSize[9] = {0x20000, 0x20000, 0x20000, 0x20000, 0x10000, 0x4000, 0x4000, 0x8000, 0x4000};
 uint8_t bank_control[9];
 int32_t for_arm7[2];
 uint8_t shared_control;
+int32_t new_shared[2][512];  // by 32 KB from 0x03000000: where one of the DSi's new blocks shows, or -1
+
+uint32_t main_at(uint32_t address) {
+  if (!dsi) return kMain + (address & 0x3FFFFF);
+  const uint32_t at = address & 0xFFFFFF;
+  return at < 0x400000 ? kMain + at : kMore + at - 0x400000;
+}
 
 struct Place {
   int32_t at;  // in `memory`, or -1
@@ -59,8 +66,9 @@ Place place(int core, uint32_t address, bool tightly_coupled = true) {
       if (cp15.control & 1 << 16 && address >= base && address - base < 512ull << (cp15.dtcm >> 1 & 31))
         return {int32_t(kDtcm + ((address - base) & 0x3FFF)), true};
     }
-    if (region == 2) return {int32_t(kMain + (address & 0x3FFFFF)), true};
+    if (region == 2 || (region == 12 && dsi)) return {int32_t(main_at(address)), true};
     if (region == 3) {
+      if (const int32_t at = new_shared[0][address >> 15 & 511]; at >= 0) return {at + int32_t(address & 0x7FFF), at != int32_t(kNothing)};
       if (shared_control == 0) return {int32_t(kShared + (address & 0x7FFF)), true};
       if (shared_control == 3) return {-1, false};
       return {int32_t(kShared + (address & 0x3FFF) + (shared_control == 1 ? 0x4000 : 0)), true};
@@ -70,8 +78,9 @@ Place place(int core, uint32_t address, bool tightly_coupled = true) {
     return {-1, false};
   }
   if (address < 0x4000) return {int32_t(kBios7 + address), false};
-  if (region == 2) return {int32_t(kMain + (address & 0x3FFFFF)), true};
+  if (region == 2 || (region == 12 && dsi)) return {int32_t(main_at(address)), true};
   if (region == 3) {
+    if (const int32_t at = new_shared[1][address >> 15 & 511]; at >= 0) return {at + int32_t(address & 0x7FFF), at != int32_t(kNothing)};
     if (address >= 0x03800000 || shared_control == 0) return {int32_t(kWram7 + (address & 0xFFFF)), true};
     if (shared_control == 3) return {int32_t(kShared + (address & 0x7FFF)), true};
     return {int32_t(kShared + (address & 0x3FFF) + (shared_control == 2 ? 0x4000 : 0)), true};
@@ -94,7 +103,10 @@ void map_range(int core, uint32_t start, uint32_t end) {
 // every place a page of `memory` shows at
 void map_again(uint32_t page) {
   const uint32_t at = page << 12;
-  if (at < kShared)
+  if (dsi && (at < kShared || (at >= kMore && at < kNew)))
+    for (uint32_t a : {0x02000000u, 0x0C000000u}) a += at < kShared ? at : at - kMore + 0x400000, map_page(0, a >> 12), map_page(1, a >> 12);
+  else if (at >= kNew) map_range(0, 0x03000000, 0x04000000), map_range(1, 0x03000000, 0x04000000);
+  else if (at < kShared)
     for (uint32_t a = 0x02000000 + at; a < 0x03000000; a += 0x400000) map_page(0, a >> 12), map_page(1, a >> 12);
   else if (at < kItcm) map_range(0, 0x03000000, 0x04000000), map_range(1, 0x03000000, 0x04000000);
   else if (at < kDtcm) map_range(0, 0, 0x02000000);
@@ -146,7 +158,7 @@ void slow_write(int core, uint32_t address, uint32_t value, bool tightly_coupled
   const uint32_t region = address >> 24;
   if (region == 4) return io_write(core, address, value, sizeof(T));
   // the ARM9 cannot write single bytes to what is drawn from
-  if (sizeof(T) == 1 && core == Arm9 && region >= 5 && region <= 7) return;
+  if (sizeof(T) == 1 && core == Arm9 && region >= 5 && region <= 7 && !(region == 6 && dsi && dsi_bytes_in_video())) return;
   if (const Place p = place(core, address, tightly_coupled); p.at >= 0) {
     if (!p.writable) return;
     const T now = T(value);
@@ -166,7 +178,7 @@ const uint8_t* code_at(int core, uint32_t address) {
 void mark_code(int core, uint32_t start, uint32_t end) {
   for (uint32_t a = start & ~15u; a < end; a += 16) {
     const int32_t at = place(core, a).at;
-    if (at < 0 || uint32_t(at) >= kBios9 || code_marks[at >> 4]) continue;
+    if (at < 0 || (uint32_t(at) >= kBios9 && uint32_t(at) < kMore) || code_marks[at >> 4]) continue;
     code_marks[at >> 4] = 1;
     if (code_pages[at >> 12]++ == 0) map_again(uint32_t(at) >> 12);
   }
@@ -176,6 +188,7 @@ void map_everything() {
   for (int core = 0; core < 2; ++core) {
     ds_core[core].read = tables[core][0], ds_core[core].write = tables[core][1];
     map_range(core, 0, 0x08000000);
+    map_range(core, 0x0C000000, 0x0D000000);
   }
   map_range(0, 0xFFFF0000, 0xFFFFF000);
 }
@@ -184,6 +197,28 @@ void map_shared(uint8_t control) {
   if ((control & 3) == shared_control) return;
   shared_control = control & 3, ++code_version;
   map_range(0, 0x03000000, 0x04000000), map_range(1, 0x03000000, 0x04000000);
+}
+
+void map_new_shared(const uint8_t* slots, const uint32_t (*windows)[3]) {
+  std::memset(new_shared, -1, sizeof new_shared);
+  for (int core = 0; core < 2; ++core)
+    for (int block = 2; block >= 0; --block) {  // the first has the last word
+      const uint32_t w = windows[core][block], pages = block ? 1 : 2;  // the first goes by 64 KB
+      const uint32_t start = block ? w >> 3 & 511 : (w >> 4 & 255) * 2, end = block ? w >> 19 & 1023 : (w >> 20 & 511) * 2;
+      const uint32_t size = w >> 12 & 3, shown = block ? 1u << size : size < 2 ? 1 : size * 2 - 2;
+      const uint8_t* its = slots + block * 8 - (block ? 4 : 0);
+      for (uint32_t p = start; p < end && p < 512; ++p) {
+        int32_t& at = new_shared[core][p] = int32_t(kNothing);
+        for (uint32_t s = 0; s < (block ? 8u : 4u); ++s)
+          if (its[s] & 0x80 && (its[s] & (block ? 3 : 1)) == core && uint32_t(its[s] >> 2 & (block ? 7 : 3)) == (p / pages & (shown - 1))) {
+            at = int32_t(kNew + uint32_t(block) * 0x40000 + s * pages * 0x8000 + p % pages * 0x8000);
+            break;
+          }
+      }
+    }
+  ++code_version;
+  map_range(0, 0x03000000, 0x04000000), map_range(1, 0x03000000, 0x04000000);
+  if (running >= 0) ds_core[running].unwind = ds_core[running].fell = 1;
 }
 
 void map_video(int bank, uint8_t control) {
@@ -242,11 +277,18 @@ void map_video(int bank, uint8_t control) {
 }
 
 void memory_reset() {
-  std::memset(memory, 0, sizeof memory);
-  std::memset(code_marks, 0, sizeof code_marks);
-  std::memset(code_pages, 0, sizeof code_pages);
+  static bool all = false;  // the DSi's part was used
+  const uint32_t used = dsi || all ? kAll : kMemory;
+  all = dsi;
+  std::memset(memory, 0, used);
+  std::memset(code_marks, 0, used / 16);
+  std::memset(code_pages, 0, used / 4096 * sizeof code_pages[0]);
+  std::memset(new_shared, -1, sizeof new_shared);
   std::memcpy(memory + kBios9, bios_arm9, sizeof bios_arm9);
   std::memcpy(memory + kBios7, bios_arm7, sizeof bios_arm7);
+  // the real ones that halt and sleep leave every register as it was, and there are programs that count on it
+  constexpr uint32_t kHalt[3] = {0xE3A0C301, 0xE3A04080, 0xE5CC4301}, kSleep[3] = {0xE3A0C301, 0xE3A040C0, 0xE5CC4301};
+  std::memcpy(memory + kBios7 + 0x114C, kHalt, 12), std::memcpy(memory + kBios7 + 0x11BC, kSleep, 12);
   cp15 = {};
   shared_control = 0;
   std::memset(bank_control, 0, sizeof bank_control);
@@ -261,6 +303,17 @@ uint32_t dma_read(int core, uint32_t address, bool word) {
 }
 void dma_write(int core, uint32_t address, uint32_t value, bool word) {
   word ? slow_write<uint32_t>(core, address, value, false) : slow_write<uint16_t>(core, address, value, false);
+}
+
+void copy_words(int core, uint32_t from, uint32_t to, uint32_t count) {
+  while (count) {
+    const Place p = place(core, from, false), q = place(core, to, false);
+    const uint32_t most = std::min({count, (0x1000 - (from & 0xFFF)) / 4, (0x1000 - (to & 0xFFF)) / 4});
+    if (p.at >= 0 && q.at >= 0 && q.writable && !code_pages[q.at >> 12] && uint32_t(std::abs(p.at - q.at)) >= most * 4) {
+      std::memcpy(memory + q.at, memory + p.at, most * 4);
+      from += most * 4, to += most * 4, count -= most;
+    } else dma_write(core, to, dma_read(core, from, true), true), from += 4, to += 4, --count;
+  }
 }
 
 }  // namespace ds

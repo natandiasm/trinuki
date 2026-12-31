@@ -49,7 +49,7 @@ engine of their own](nds/README.md), made for Trinuki.
 - **Ponpoko, its own graphics engine.** Draws the 3DS's graphics on the phone's GPU, keeping what it learns about each game so
   that it runs smoother the next time. It is based on picanative.
 - **Nintendo DS games (experimental).** Both screens, 3D, sound, touch and saves. Their 3D is drawn by the phone's GPU (OpenGL ES 3), or by the processor where that fails, at up to
-  4× the resolution, with smooth textures and edges, and in a 16:9 view that shows more of the world at the sides. Frames in between the game's own can bring it to 60 or 120 FPS, also when the 3D is on both screens. 2D stays sharp at any screen size (Pixel AA). Games can hear the microphone. No wireless, and most graphics settings are for 3DS games only.
+  4× the resolution, with smooth textures and edges, and in a 16:9 view that shows more of the world at the sides. Frames in between the game's own can bring it to 60 or 120 FPS, also when the 3D is on both screens. 2D stays sharp at any screen size (Pixel AA). Games can hear the microphone. No wireless or DSi camera, and most graphics settings are for 3DS games only.
 - **Graphics settings:** internal resolution, anti-aliasing, FPS counter and more, for all games or for just one.
 
 ## Requirements
@@ -68,10 +68,11 @@ More memory makes converting a game faster. A phone short of it compiles one fil
 
 Add cartridge dumps, installable games and homebrew just as they are, also when compressed by Azahar or inside a `.zip`;
 `.7z` and `.rar` have to be extracted first. Trinuki comes with no keys: if your game is encrypted, the app asks for the
-keys file of your own console (`aes_keys.txt`, and `seeddb.bin` for some games) and keeps it on your phone only. Updates,
-DLC and games for the DSi alone are not supported. DS games with DSi extras run as on a DS.
+keys file of your own console (`aes_keys.txt`, and `seeddb.bin` for some games) and keeps it on your phone only. Updates
+and DLC are not supported.
 
-DS games are `.nds` files, also inside a `.zip`.
+DS games are `.nds` files, also inside a `.zip`. Those with DSi extras run as on a DS. Games for the DSi alone, cartridges and
+DSiWare, are new and only tried with test programs so far; they need a decrypted copy, as Trinuki has no DSi keys.
 
 ## Installing
 

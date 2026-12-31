@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <bit>
+#include <cmath>
 #include <cstring>
 #include <fstream>
 
@@ -59,6 +60,17 @@ std::vector<uint8_t> read_file(const std::filesystem::path& path) {
 }
 
 namespace {
+
+// Encrypted bytes are as random as they come; code never is
+bool looks_encrypted(std::span<const uint8_t> bytes) {
+  bytes = bytes.first(std::min<size_t>(bytes.size(), 0x4000));
+  if (bytes.size() < 0x800) return false;
+  double count[256] = {}, bits = 0;
+  for (uint8_t b : bytes) ++count[b];
+  for (double c : count)
+    if (c > 0) bits -= c / double(bytes.size()) * std::log2(c / double(bytes.size()));
+  return bits > 7.97 - 184 / double(bytes.size());  // (that many cannot be all even)
+}
 
 // Packed from its end to its start, so that it can be unpacked where it lies. The last 8 bytes: how much of it is packed
 // (24 bits) with how long this ending is (8), and how much larger it gets
@@ -121,7 +133,27 @@ std::optional<Rom> load_rom(const std::filesystem::path& path, std::string& why)
     out.bytes = std::span(rom.file).subspan(offset, size);
     return true;
   };
-  if (!binary(0x20, 0x02000000, 0x02400000, rom.arm9) || !binary(0x30, 0x02000000, 0x03810000, rom.arm7)) return {};
+  rom.dsi = rom.file[0x12] == 3 && rom.file.size() >= 0x1000;
+  if (!binary(0x20, 0x02000000, rom.dsi ? 0x02FFC000 : 0x02400000, rom.arm9) || !binary(0x30, 0x02000000, 0x03810000, rom.arm7)) return {};
+  if (rom.dsi)
+    for (int core = 0; core < 2; ++core) {
+      Binary& its = core ? rom.arm7i : rom.arm9i;
+      const size_t header = core ? 0x1D0 : 0x1C0;
+      const uint32_t offset = word(header), size = word(header + 12);
+      its.address = word(header + 8);
+      if (!size) continue;
+      if (size > 0x400000 || its.address < 0x02000000 || its.address >= 0x04000000) return {};
+      if (uint64_t(offset) + size > rom.file.size()) {
+        why = "the file is cut short";
+        return {};
+      }
+      its.bytes = std::span(rom.file).subspan(offset, size);
+      if (word(0x1C) & 2 && looks_encrypted(its.bytes)) {
+        why = "this copy is still encrypted";
+        return {};
+      }
+      rom.overlays.push_back({core, its.address, {its.bytes.begin(), its.bytes.end()}});  // for who converts it: more code
+    }
   why.clear();
   for (int core = 0; core < 2; ++core) {
     const uint64_t table = word(0x50 + size_t(core) * 8), size = word(0x54 + size_t(core) * 8), files = word(0x48), files_size = word(0x4C);

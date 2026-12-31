@@ -25,9 +25,13 @@ Both processors, memory, timers, DMA, the cartridge, the 2D screens, the 3D part
 
 Missing: the wireless. When a game shows its 3D on both screens by turns, it is sharper and has pictures in between by the graphics chip only.
 
-Games for the DSi alone do not run. Those for both the DS and the DSi run as on a DS. What the DSi ones need: their two further programs
-(their header's 0x1C0 to 0x1DF), 16 MB of memory, the faster ARM9, the three new blocks of shared memory, and the new devices: SCFG, NDMA, I2C,
-AES, the other sound and touch chip, the SD card and the cameras. A copy that is still encrypted cannot be used: no key is here.
+Games for the DSi alone, from a cartridge or DSiWare, run in the DSi's own mode (`src/dsi.cpp`), those for both as on a DS. **Only test
+programs were tried yet, no game.** It has the 16 MB of memory, the faster ARM9, the new shared memory, the new DMA, I2C, AES, the other touch
+and sound chip, the microphone, the system's SHA-1 and RSA calls, and the console's disk (`src/nand.cpp`): made up each time, with the player's
+settings, the game and its saves; only the saves are kept.
+
+Missing there: the sound processor (DSP), the cameras (they see grey), the SD card and the Wi-Fi. A copy that is still encrypted is refused: no
+key of a console is here.
 
 ## Where it comes from
 

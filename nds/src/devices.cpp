@@ -75,8 +75,7 @@ bool listening;
 Wire power_wire;
 uint8_t power_registers[8];
 
-uint16_t microphone() {
-  const int64_t now = clock_now();
+uint16_t microphone(int64_t now = clock_now()) {
   if (now - asked_since >= kSecond) listening = asked >= 200, asked_since = now, asked = 0;
   ++asked, asked_last = now;
   if (asked >= 200) listening = true;  // (once in a while is not listening)
@@ -88,6 +87,7 @@ uint16_t microphone() {
 
 uint8_t power_byte(uint8_t in) {
   if (power_wire.at++ == 0) return power_wire.command = in, uint8_t(0);
+  if (dsi && (power_wire.command & 0x7F) >= 8) return 0;
   uint8_t& its = power_registers[power_wire.command & 7];
   if (power_wire.command & 0x80) return (power_wire.command & 7) == 1 ? 0 : its;  // 1: the battery is full
   its = in;
@@ -109,6 +109,38 @@ uint8_t flash_byte(uint8_t in) {
     case 0x9F: return n == 1 ? 0x20 : n == 2 ? 0x40 : 0x12;
   }
   return 0xFF;
+}
+
+// The DSi's chip for touch and sound: registers by page and number, the first of each page being which page
+struct {
+  bool on = false;  // else it answers as a DS's
+  int at = 0;
+  uint8_t page = 0, index = 0, registers[256][128] = {};
+  bool was = false;  // touched, when last asked
+} codec;
+
+uint8_t codec_byte(uint8_t in) {
+  if (codec.at++ == 0) return codec.index = in, uint8_t(0);
+  const uint8_t n = codec.index >> 1;
+  const bool reads = codec.index & 1;
+  codec.index = uint8_t(((n + 1) & 0x7F) << 1 | reads);
+  if (!reads) {
+    if (n == 0) codec.page = in;
+    else codec.registers[codec.page][n] = in;
+    if (codec.page == 0xFF && n == 5) codec.on = false;
+    return 0;
+  }
+  if (n == 0) return codec.page;
+  const bool pressed = touch_x >= 0;
+  if (codec.page == 3 && n == 9) return pressed ? 0x80 : 0x40;
+  if (codec.page == 3 && n == 14) return uint8_t((codec.registers[3][14] & ~3) | (pressed ? 0 : 3));
+  if (codec.page == 0xFC && n <= 20) {
+    uint32_t v = !pressed ? 0x7000 : uint32_t(n <= 10 ? touch_x : touch_y) * 16;
+    if (n == 1 && pressed != codec.was) v |= 0x8000;
+    if (n == 20) codec.was = pressed;
+    return uint8_t(n & 1 ? v >> 8 : v);
+  }
+  return codec.registers[codec.page][n];
 }
 
 uint8_t touch_byte(uint8_t in) {
@@ -234,7 +266,11 @@ void watch_answer(uint8_t what, int64_t now) {
 
 }  // namespace
 
+const uint8_t* player_settings() { return &firmware[kSettings]; }
+int16_t heard_at(int64_t when) { return int16_t((microphone(when) - 0x800) * 16); }
+
 void devices_reset(const Rom& rom) {
+  codec = {}, codec.on = rom.dsi && rom.file[0x1BF] & 1;
   card = &rom.file;
   card_control = card_left = card_from = 0;
   std::memset(command, 0, sizeof command);
@@ -297,7 +333,7 @@ uint32_t card_read(bool& over) {
   over = false;
   if (!card_left) return 0xFFFFFFFF;
   uint32_t v = 0xFFFFFFFF;
-  if (command[0] == 0xB8) v = kChip;
+  if (command[0] == 0xB8) v = dsi ? kDsiChip : kChip;
   else if (command[0] == 0xB7 && uint64_t(card_from) + 4 <= card->size()) std::memcpy(&v, card->data() + card_from, 4);
   // a page at a time: it goes round
   card_from = (card_from & ~0xFFFu) | ((card_from + 4) & 0xFFF);
@@ -325,8 +361,8 @@ uint8_t save_read() { return save_answer; }
 void wire_write(uint16_t control, uint8_t value) {
   if (!(control & 0x8000)) return;
   const int device = control >> 8 & 3;
-  answer = device == 1 ? flash_byte(value) : device == 2 ? touch_byte(value) : device == 0 ? power_byte(value) : 0;
-  if (!(control & 0x800)) flash.at = power_wire.at = 0;
+  answer = device == 1 ? flash_byte(value) : device == 2 ? (codec.on ? codec_byte(value) : touch_byte(value)) : device == 0 ? power_byte(value) : 0;
+  if (!(control & 0x800)) flash.at = power_wire.at = codec.at = 0;
 }
 uint8_t wire_read() { return answer; }
 

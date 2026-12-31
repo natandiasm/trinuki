@@ -25,7 +25,7 @@ add_library(arm STATIC ${CORE}/common/arm_decode.cpp ${CORE}/common/thumb_decode
   ${CORE}/common/interpreter.cpp ${CORE}/profiles/armv5te_nds/arm_codegen.cpp)
 target_include_directories(arm SYSTEM PUBLIC ${CORE}/common ${CORE}/profiles/armv5te_nds ${CORE}/include)
 
-add_library(nds STATIC src/rom.cpp src/code.cpp src/memory.cpp src/cpu.cpp src/system.cpp src/devices.cpp src/solid.cpp src/sound.cpp src/video.cpp)
+add_library(nds STATIC src/rom.cpp src/code.cpp src/memory.cpp src/cpu.cpp src/system.cpp src/devices.cpp src/dsi.cpp src/nand.cpp src/solid.cpp src/sound.cpp src/video.cpp)
 target_include_directories(nds PUBLIC include src PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
 target_link_libraries(nds PUBLIC arm)
 target_compile_options(nds PRIVATE -Wall -Wextra)

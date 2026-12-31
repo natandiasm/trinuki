@@ -36,7 +36,7 @@ abstract class Import {
 
   /** h: the file's first 0x200 bytes. A cartridge has the console's logo, told by its checksum; a homebrew may not, but both
    * have two programs that go to the console's memory and start in it. */
-  static boolean isDs(ByteBuffer h) { return h.getShort(0x15C) == (short) 0xCF56 || program(h, 0x20, 0x02400000) && program(h, 0x30, 0x03810000); }
+  static boolean isDs(ByteBuffer h) { return h.getShort(0x15C) == (short) 0xCF56 || program(h, 0x20, h.get(0x12) == 3 ? 0x02FFC000 : 0x02400000) && program(h, 0x30, 0x03810000); }
 
   private static boolean program(ByteBuffer h, int at, int end) {
     long from = Source.u32(h, at), entry = Source.u32(h, at + 4), to = Source.u32(h, at + 8), size = Source.u32(h, at + 12);
@@ -54,7 +54,7 @@ abstract class Import {
     if (Source.magic(h, 0, "\177ELF")) return ELF;
     if (h.getInt(0) == 0x2020 && h.getInt(4) == 0 && h.getInt(12) > 0 && h.getInt(16) > 0) return CIA;
     if (Source.magic(h, 0, "PK\3\4") || Source.magic(h, 0, "PK\5\6")) return ZIP;
-    if (n == 0x200 && isDs(h) && h.get(0x12) != 3) return DS; // (3: for the DSi alone)
+    if (n == 0x200 && isDs(h)) return DS;
     return NONE;
   }
 
@@ -69,6 +69,7 @@ abstract class Import {
     case DS: {
       ByteBuffer h = f.chunk(0, 0x200);
       for (int part : new int[] {0x20, 0x30}) if (Source.u32(h, part) + Source.u32(h, part + 12) > f.size()) throw new Refused(Refused.CUT);
+      if (h.get(0x12) == 3) forDsi(f);
       return new Copy(f);
     }
     case PACKED:
@@ -83,6 +84,32 @@ abstract class Import {
     throw new Refused(OTHER);
   }
 
+  /** A game for the DSi alone: the longer header, and two programs more. A part of what is in a cartridge or a download is
+   * encrypted, by the console's own keys. */
+  private static void forDsi(Source f) throws IOException {
+    if (f.size() < 0x1000) throw new Refused(Refused.CUT);
+    ByteBuffer h = f.chunk(0, 0x1000);
+    int title = h.getInt(0x234); // a cartridge, a download, the console's own
+    if (title >>> 8 == 0x300 && title != 0x30000 && title != 0x30004) throw new Refused("This is a part of the DSi itself, not a game.");
+    for (int part : new int[] {0x1C0, 0x1D0}) {
+      long at = Source.u32(h, part), size = Source.u32(h, part + 12);
+      if (at + size > f.size()) throw new Refused(Refused.CUT);
+      if ((h.get(0x1C) & 2) != 0 && random(f, at, (int) Math.min(size, 0x4000)))
+        throw new Refused("This DSi game is encrypted. Trinuki has no keys: add a decrypted copy, made on your own console.");
+    }
+  }
+
+  /** As even as encrypted bytes are; a program never is. */
+  private static boolean random(Source f, long at, int size) throws IOException {
+    if (size < 0x800) return false;
+    ByteBuffer b = f.chunk(at, size);
+    int[] count = new int[256];
+    for (int i = 0; i < size; i++) ++count[b.get(i) & 0xFF];
+    double bits = 0;
+    for (int c : count) if (c > 0) bits -= (double) c / size * Math.log((double) c / size) / Math.log(2);
+    return bits > 7.97 - 184.0 / size;
+  }
+
   // the usual mistakes, told by name
   private static String foreign(Source f) throws IOException {
     int n = (int) Math.min(0x200, f.size());
@@ -91,14 +118,6 @@ abstract class Import {
     f.read(0, h.array(), 0, n);
     if (Source.magic(h, 0, "7z\274\257\47\34") || Source.magic(h, 0, "Rar!") || Source.magic(h, 0, "\37\213") || Source.magic(h, 0, "\3757zXZ") || Source.magic(h, 0, "(\265/\375"))
       return "This is a compressed archive Trinuki does not open. Extract the game from it, or make it a .zip.";
-    if (isDs(h)) {
-      ByteBuffer kind = ByteBuffer.allocate(4); // the upper half of the DSi title's number: a cartridge, a download, the console's own
-      if (f.size() >= 0x238) f.read(0x234, kind.array(), 0, 4);
-      boolean of = kind.get(2) == 3 && kind.get(1) == 0 && kind.get(3) == 0;
-      if (of && kind.get(0) == 4) return "This is DSiWare, a download for the DSi alone. Trinuki runs DS and 3DS games, and those made for both the DS and the DSi.";
-      if (of && kind.get(0) != 0) return "This is a part of the DSi itself, not a game.";
-      return "This is a game for the DSi alone. Trinuki does not run these yet, only DS games and those made for both the DS and the DSi.";
-    }
     if (h.get(0xB2) == (byte) 0x96 && Source.magic(h, 4, "\44\377\256\121")) return "This is a Game Boy Advance game. Trinuki runs DS and 3DS games.";
     if (Source.magic(h, 0, "SMDH")) return "This is only a program's icon and title (.smdh). Choose the .3dsx beside it.";
     if (Source.magic(h, 0, "FIRM")) return "This is a console's firmware, not a game.";
@@ -154,7 +173,7 @@ abstract class Import {
     if (category >>> 16 != 4) return null;
     if ((category & 0xFFFF) == 0x000E) return new Refused("This is a game's update, not the game. Add the game itself: updates are not used yet.");
     if ((category & 0xFFFF) == 0x008C) return new Refused("This is a game's extra content (DLC), not the game. Add the game itself: extra content is not used yet.");
-    if ((category & 0x8000) != 0) return new Refused("This is DSiWare. Trinuki runs DS and 3DS games.");
+    if ((category & 0x8000) != 0) return new Refused("This is DSiWare packed for the 3DS. Add the game's own .nds file instead.");
     return null;
   }
 

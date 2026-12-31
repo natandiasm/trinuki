@@ -20,6 +20,7 @@ using armv4t::PackedCpuStateView;
 
 Processor processors[2];
 int running = -1;
+int next_fast;  // the ARM9's speed from its next slice on
 
 namespace {
 
@@ -221,7 +222,7 @@ void cpu_reset() {
     processors[c] = {};
     std::fill(std::begin(slots[c]), std::end(slots[c]), Slot{});
   }
-  running = -1;
+  running = -1, next_fast = 0;
 }
 
 bool attach(const DsModule* module, const std::string& rom_sha256, std::string& why) {
@@ -248,7 +249,7 @@ bool attach(const DsModule* module, const std::string& rom_sha256, std::string& 
 
 int64_t core_time(int core) {
   const Processor& p = processors[core];
-  return core == running ? p.time + p.budget - p.cut - ds_core[core].left : p.time;
+  return core == running ? p.time + ((p.budget - p.cut - ds_core[core].left) >> p.fast) : p.time;
 }
 
 void cut_slice(int core) {
@@ -284,7 +285,7 @@ void run_until(int core, int64_t time) {
     p.time = time;
     return;
   }
-  p.budget = d.left = time - p.time, p.cut = 0;
+  p.budget = d.left = (time - p.time) << p.fast, p.cut = 0;
   d.fell = 0;
   running = core;
   while (!p.halted && (d.left > 0 || d.fell)) {
@@ -293,8 +294,9 @@ void run_until(int core, int64_t time) {
   }
   const int64_t spent = p.budget - p.cut - d.left;
   running = -1;
-  p.time += spent, p.executed += uint64_t(spent);
+  p.time += (spent + p.fast) >> p.fast, p.executed += uint64_t(spent);
   if (p.halted && p.time < time) p.time = time;
+  p.fast = core == Arm9 ? next_fast : 0;
 }
 
 std::vector<Seen> seen_code() {
@@ -399,6 +401,7 @@ uint32_t* ds_user_register(int core, uint32_t r) {
 }
 
 void ds_software_interrupt(int core) {
+  if (dsi && dsi_call(core)) return;
   ArmCpuState& cpu = ds_core[core].cpu;
   PackedCpuStateView view(cpu);
   Interpreter::enter_swi(view, cpu.R[15], cpu.cpsr & CPSR_T_BIT);
