@@ -592,8 +592,8 @@ private:
 
   // what the pending draws need, uploaded when they run
   std::vector<PendingDraw> pending_;
-  std::vector<uint8_t> arena_;      // vertex arrays and indices, byte-addressed
-  std::vector<uint32_t> names_;     // record()'s: the vertices an index buffer names
+  gpu::Bytes arena_;               // vertex arrays and indices, byte-addressed
+  std::vector<uint32_t, gpu::Unset<uint32_t>> names_; // record()'s: the vertices an index buffer names
   size_t arena_most_ = 0;           // the largest submit's since the last upkeep
   std::unordered_map<Vertices, uint32_t, Vertices::Hash> arena_known_; // where they are in the arena
   // The vertex arrays found the same as the time before stay on the GPU, in a buffer only added to (shapes.cpp): most
@@ -632,12 +632,12 @@ private:
   struct Reach { float distance[8], cone[2][8]; };
   std::unordered_map<uint32_t, Reach> reaches_; // by the tables' place
   gpu::Rooms rooms_;                // for those two, given away at each submit
-  std::vector<uint8_t> uniforms_;   // vertex shader and draw uniform blocks, 256-aligned
+  gpu::Bytes uniforms_;            // vertex shader and draw uniform blocks, 256-aligned
   std::vector<float> made_vertices_, again_; // the pending draws' vertices made on the processor, and the kept ones'
   uint32_t made_bytes_ = 0;                  // of the pending ones
   struct { const vertex_batch::Program* program = nullptr; uint32_t vs_offset = 0, draw_offset = 0, vertices = 0, at = 0; } last_made_;
   vertex_batch::Making vertices_;            // them, under way: reads arena_ and uniforms_ (make_room)
-  void make_room(std::vector<uint8_t>& array, size_t more);
+  void make_room(gpu::Bytes& array, size_t more);
   // what the registers of a draw came to, for the next ones with the same but for what they draw and where: a game
   // draws much the same things from one picture to the next (idea from Pocket Native)
   struct Kept {

@@ -21,14 +21,24 @@ namespace picanative::gpu {
 
 // Bytes given away, read by whoever holds them (the queue's thread, the pictures in between) for as long as they do. Their
 // room then comes back for the next: half a megabyte a picture asked of the system each time, it had to be cleared first.
-using Held = std::shared_ptr<const std::vector<uint8_t>>;
+// Bytes that are not cleared as they are added: what goes there is written over at once (an arena, a block of uniforms),
+// and clearing it first was a twentieth of what a draw cost the processor
+template <typename T> struct Unset : std::allocator<T> {
+  template <typename U> struct rebind { using other = Unset<U>; };
+  Unset() = default;
+  template <typename U> Unset(const Unset<U>&) noexcept {}
+  template <typename U> void construct(U* at) noexcept { ::new (static_cast<void*>(at)) U; }
+  template <typename U, typename... A> void construct(U* at, A&&... a) { ::new (static_cast<void*>(at)) U(std::forward<A>(a)...); }
+};
+using Bytes = std::vector<uint8_t, Unset<uint8_t>>;
+using Held = std::shared_ptr<const Bytes>;
 class Rooms {
 public:
-  Held hold(std::vector<uint8_t>& bytes); // `bytes` is left empty, with as much room again
+  Held hold(Bytes& bytes); // `bytes` is left empty, with as much room again
 private:
   struct Spare {
     std::mutex lock;
-    std::vector<std::vector<uint8_t>> rooms;
+    std::vector<Bytes> rooms;
   };
   std::shared_ptr<Spare> spare_ = std::make_shared<Spare>();
 };
