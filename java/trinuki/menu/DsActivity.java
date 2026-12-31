@@ -82,6 +82,8 @@ public final class DsActivity extends Activity implements GameMenu.Over, Surface
   private boolean opened;                                // (under ENGINE)
   private volatile boolean playing, surface, ended;
   private volatile int fingers, keys, sticks;            // the buttons held: on the screen, on a gamepad, with its sticks
+  private static final int FOLDED = 1 << 12;             // (as the engine takes it, after the buttons)
+  private volatile long folded = System.nanoTime();      // until when the console is closed
   private volatile int touched = -1;                     // y << 8 | x on the lower screen; -1: not touched
   private int pointer = -1;                              // the finger that is on it
 
@@ -276,7 +278,7 @@ public final class DsActivity extends Activity implements GameMenu.Over, Surface
       synchronized (ENGINE) {
         if (now3d != asked || byGpu != gpu) look(now3d & 7, (now3d & 8) != 0, (now3d & 16) != 0, (now3d & 32) != 0, now3d / 64, byGpu = gpu);
         asked = now3d;
-        n = picture(fingers | keys | sticks, at < 0 ? -1 : at & 255, at < 0 ? -1 : at >> 8, pixels, samples);
+        n = picture(fingers | keys | sticks | (folded - before > 0 ? FOLDED : 0), at < 0 ? -1 : at & 255, at < 0 ? -1 : at >> 8, pixels, samples);
         pixels.rewind();
         made.clear();
         if (byGpu && n >= 0) {
@@ -631,6 +633,11 @@ public final class DsActivity extends Activity implements GameMenu.Over, Surface
     if (paused != null) ((ViewGroup) paused.getParent()).removeView(paused);
     paused = null;
     begin();
+  }
+
+  @Override public void fold() {
+    folded = System.nanoTime() + 2_000_000_000L;
+    resumeGame();
   }
 
   @Override public void moveButtons() {

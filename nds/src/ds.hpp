@@ -132,6 +132,8 @@ struct Picture {
 void reset(const Rom& rom);
 void run_frame(Picture& picture);
 void set_buttons(uint32_t pressed);  // A B Select Start Right Left Up Down R L X Y, from bit 0
+extern bool asleep;                  // the ARM7 put the console to sleep: the ARM9 stands still too until something wakes it
+void set_closed(bool closed);        // the console, folded: some games ask for it, most sleep until it is opened
 uint32_t io_read(int core, uint32_t address, int bytes);
 void io_write(int core, uint32_t address, uint32_t value, int bytes);
 void raise(int core, uint32_t bits);

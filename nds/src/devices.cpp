@@ -59,6 +59,9 @@ struct Wire {
 Wire flash, touch, saver;
 uint8_t answer, save_answer;
 bool save_unlocked;
+bool infrared;            // the cartridge has one, on the save's wires
+int infrared_at;
+uint8_t infrared_command;
 uint16_t touch_value;
 
 // ---- the microphone, read through the touch screen's chip; how loud is a matter of the power's
@@ -241,6 +244,7 @@ void devices_reset(const Rom& rom) {
   heard.clear(), heard_since = asked_since = asked_last = asked = 0, heard_enough = listening = false;
   power_wire = {}, std::memset(power_registers, 0, sizeof power_registers);
   save_address = save.empty() ? 0 : save.size() <= 0x200 ? 1 : save.size() <= 0x10000 ? 2 : 3;
+  infrared = rom.file.size() > 0x10 && rom.file[0x0C] == 'I', infrared_at = 0, infrared_command = 0;  // told by the game's code
   make_firmware();
 }
 
@@ -304,7 +308,16 @@ uint32_t card_read(bool& over) {
 
 void save_write(uint16_t control, uint8_t value) {
   if (!(control & 0x8000) || !(control & 0x2000)) return;
-  save_answer = save_byte(value);
+  if (infrared) {
+    // what is said first is whom it is for: 0 the save, else the infrared, that never sees another console
+    const bool first = infrared_at++ == 0;
+    if (first) infrared_command = value;
+    if (first || infrared_command) save_answer = !first && infrared_command == 8 ? 0xAA : 0;
+    else save_answer = save_byte(value);
+    if (control & 0x40) return;
+    infrared_at = 0;
+    if (infrared_command || first) return;
+  } else save_answer = save_byte(value);
   if (!(control & 0x40)) save_done(), saver.at = 0;
 }
 uint8_t save_read() { return save_answer; }

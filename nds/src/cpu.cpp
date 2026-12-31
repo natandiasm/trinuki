@@ -266,8 +266,13 @@ void run_until(int core, int64_t time) {
     p.time = time;
     return;
   }
+  if (asleep && core == Arm9) {
+    p.time = time;
+    return;
+  }
   if (irq.pending()) {
     p.halted = false;
+    if (core == Arm7) asleep = false;
     if (irq.master && !(d.cpu.cpsr & CPSR_I_BIT)) {
       PackedCpuStateView view(d.cpu);
       Interpreter::enter_irq(view, d.cpu.R[15]);

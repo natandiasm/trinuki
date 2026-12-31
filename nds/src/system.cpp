@@ -21,12 +21,13 @@ namespace {
 constexpr int64_t kLine = 2130, kBlankAt = 1608, kSlice = 64;
 constexpr int kLines = 263;
 
-enum : uint32_t { kVBlank = 1, kHBlank = 2, kVCount = 4, kTimer = 8, kDma = 0x100, kSync = 1 << 16, kSent = 1 << 17, kGot = 1 << 18, kCard = 1 << 19, kCommands = 1 << 21, kSpi = 1 << 23 };
+enum : uint32_t { kVBlank = 1, kHBlank = 2, kVCount = 4, kTimer = 8, kDma = 0x100, kKeys = 0x1000, kSync = 1 << 16, kSent = 1 << 17, kGot = 1 << 18, kCard = 1 << 19, kCommands = 1 << 21, kOpened = 1 << 22, kSpi = 1 << 23 };
 
 int64_t now;
 int line;
 bool in_blank;
 uint32_t buttons;
+bool closed;
 uint16_t display_status[2];
 
 struct Timer {
@@ -239,7 +240,7 @@ uint16_t read16(int core, uint32_t at) {
                       (line == (display_status[core] >> 8 | (display_status[core] & 0x80) << 1)) << 2);
     case 0x006: return uint16_t(line);
     case 0x130: return uint16_t(~buttons & 0x3FF);
-    case 0x136: return core == Arm7 ? uint16_t(0x3C | (touched() ? 0 : 0x40) | (~buttons >> 10 & 3)) : 0;
+    case 0x136: return core == Arm7 ? uint16_t(0x3C | (touched() ? 0 : 0x40) | closed << 7 | (~buttons >> 10 & 3)) : 0;
     case 0x180: return uint16_t(sync_out[core ^ 1] | sync_out[core] << 8 | sync_control[core]);
     case 0x184: return mail_status(core);
     case 0x138: return core == Arm7 ? clock_lines() : 0;
@@ -332,7 +333,7 @@ void write16(int core, uint32_t at, uint16_t value, uint16_t mask) {
       return;
     case 0x300:
       if (core == Arm7 && mask & 0xFF00 && (value >> 14) >= 2) {
-        processors[1].halted = true;
+        processors[1].halted = true, asleep = value >> 14 == 3;
         ds_core[1].unwind = ds_core[1].fell = 1;
       }
       return;
@@ -405,7 +406,24 @@ void raise(int core, uint32_t bits) {
   look_for_interrupts(core);
 }
 
-void set_buttons(uint32_t pressed) { buttons = pressed; }
+// The buttons a game waits for: any of them, or all
+static bool keys_asked(int core) {
+  const uint32_t asked = io[core][0x132 / 2], which = asked & 0x3FF, held = buttons & which;
+  return asked & 0x4000 && (asked & 0x8000 ? held == which : held != 0);
+}
+
+void set_buttons(uint32_t pressed) {
+  const bool was[2] = {keys_asked(Arm9), keys_asked(Arm7)};
+  buttons = pressed;
+  for (const int core : {Arm9, Arm7})
+    if (!was[core] && keys_asked(core)) raise(core, kKeys);
+}
+
+bool asleep;
+void set_closed(bool now_closed) {
+  if (closed && !now_closed) raise(Arm7, kOpened);
+  closed = now_closed;
+}
 
 uint32_t io_read(int core, uint32_t address, int bytes) {
   if ((address & ~3u) == 0x04100000) return receive(core);
@@ -445,7 +463,7 @@ void reset(const Rom& rom) {
     interrupts[c] = {}, mail[c] = {}, mail_control[c] = sync_out[c] = sync_control[c] = display_status[c] = 0;
     for (int n = 0; n < 4; ++n) timers[c][n] = {}, dmas[c][n] = {};
   }
-  now = 0, line = 0, in_blank = false, buttons = 0, power = 0x820F;
+  now = 0, line = 0, in_blank = false, buttons = 0, closed = asleep = false, power = 0x820F;
   frames = 0, sent = 0, sent_line.fill(0);
   memory_reset();
   video_reset();

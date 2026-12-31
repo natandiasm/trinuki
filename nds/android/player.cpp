@@ -121,7 +121,7 @@ JNIEXPORT jstring JNICALL Java_trinuki_menu_DsActivity_open(JNIEnv* env, jclass,
 
 // The next picture into `pixels` (256x384, the upper screen first), its sound into `sound`: how many numbers; -1: it stopped
 JNIEXPORT jint JNICALL Java_trinuki_menu_DsActivity_picture(JNIEnv* env, jclass, jint buttons, jint x, jint y, jobject pixels, jshortArray sound) {
-  ds::set_buttons(uint32_t(buttons) & 0xFFF);
+  ds::set_buttons(uint32_t(buttons) & 0xFFF), ds::set_closed(buttons >> 12 & 1);
   ds::set_touch(x, y);
   const auto worked = [] {  // this thread, in ms
     timespec t{};
