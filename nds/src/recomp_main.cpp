@@ -48,6 +48,8 @@ int main(int argc, char** argv) {
   const fs::path folder = out_path + ".c";
   fs::remove_all(folder);
   const auto made = ds::write_code(rom->sha256, seen, folder);
+  std::printf("%zu pieces of code, %zu instructions\n", made.chunks, made.instructions);
+  std::fflush(stdout);
 
   std::vector<std::string> sources;
   for (const auto& e : fs::directory_iterator(folder)) sources.push_back(e.path().string());
@@ -68,5 +70,4 @@ int main(int argc, char** argv) {
     return 1;
   }
   if (!std::getenv("DS_KEEP")) fs::remove_all(folder);
-  std::printf("%zu pieces of code, %zu instructions\n", made.chunks, made.instructions);
 }

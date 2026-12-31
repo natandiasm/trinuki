@@ -204,13 +204,28 @@ std::string function(const Piece& p, size_t number) {
   return out + "    default: __builtin_unreachable();\n  }\n" + body + "}\n\n";
 }
 
-// whether what a word points to looks like a function
+// Whether what was reached without having run looks like code. Zeros do not: as instructions they do nothing at all
+bool sound(const Code& code, const std::vector<uint8_t>& bytes) {
+  if (!code.whole) return false;
+  const size_t step = code.thumb ? 2 : 4;
+  size_t zeros = 0;
+  for (const Instr& i : code.instructions) {
+    const uint8_t* p = bytes.data() + (i.pc - code.start);
+    if (std::all_of(p, p + step, [](uint8_t b) { return !b; }) && ++zeros * step >= 4) return false;
+  }
+  return std::all_of(code.calls.begin(), code.calls.end(), [](uint32_t c) { return (c >> 24 >= 1 && c >> 24 <= 3) || c >= 0xFFFF0000; });
+}
+
+// whether what a word points to looks like a function: it keeps where to return to, or is short and returns
 bool plausible(const Code& code) {
-  if (!code.whole || code.instructions.size() < 2) return false;
-  if (code.thumb) return true;
+  const auto& all = code.instructions;
+  if (all.size() < 2 || all[0].cond != Cond::AL) return false;
+  const bool keeps = all[0].op == IrOp::STM && all[0].block.rn == 13 && all[0].block.reg_list & 0x4000;
+  const bool returns = std::any_of(all.begin(), all.end(), [](const Instr& i) { return i.op == IrOp::BX || (i.op == IrOp::LDM && i.block.reg_list & 0x8000); });
+  if (!returns || (!keeps && all.size() > 48)) return false;
   size_t always = 0;
-  for (const Instr& i : code.instructions) always += i.cond == Cond::AL;
-  return code.instructions[0].cond == Cond::AL && always * 10 >= code.instructions.size() * 6;
+  for (const Instr& i : all) always += i.cond == Cond::AL;
+  return code.thumb || always * 10 >= all.size() * 6;
 }
 
 }  // namespace
@@ -240,8 +255,8 @@ Converted write_code(const std::string& rom_sha256, const std::vector<Seen>& see
   };
 
   std::vector<std::tuple<int, uint32_t, bool>> ahead;  // core, address with bit 0, whether it is only a guess
-  const auto follow = [&](int core, const Code& code) {
-    for (uint32_t c : code.calls) ahead.emplace_back(core, c, false);
+  const auto follow = [&](int core, const Code& code, bool guess) {
+    for (uint32_t c : code.calls) ahead.emplace_back(core, c, guess);
     for (uint32_t w : code.literals)
       if (w & 1 || !(w & 3)) ahead.emplace_back(core, w, true);
   };
@@ -258,7 +273,7 @@ Converted write_code(const std::string& rom_sha256, const std::vector<Seen>& see
     for (uint32_t e : s->entries)
       if (std::any_of(code.instructions.begin(), code.instructions.end(), [e](const Instr& x) { return x.pc == e; })) entries.push_back(e);
     const Code copy = code;
-    if (add(s->core, std::move(code), s->bytes, entries)) follow(s->core, copy);
+    if (add(s->core, std::move(code), s->bytes, entries)) follow(s->core, copy, false);
   }
 
   // main memory is both processors': a word there may be of either, and what it points to is of who runs the code around it
@@ -285,28 +300,25 @@ Converted write_code(const std::string& rom_sha256, const std::vector<Seen>& see
       } else if (std::memcpy(&first, p, 4); first >> 16 == 0xE92D && first & 0x4000) ahead.emplace_back(core, w, true);
     }
 
+  // what is surely called first, then the guesses
+  std::stable_partition(ahead.begin(), ahead.end(), [](const auto& x) { return std::get<2>(x); });
   std::set<std::pair<int, uint32_t>> done;
   while (!ahead.empty()) {
     const auto [core, at, guess] = ahead.back();
     ahead.pop_back();
-    const uint32_t region = at >> 24;
-    if (region > 3 && at < 0xFFFF0000) continue;
+    if (at >> 24 > 3 && at < 0xFFFF0000) continue;
+    if (guess && at >> 24 == 2 && whose(at) != core) continue;
     if (!done.emplace(core, at).second) continue;
     Code code = find_code([core = core](uint32_t a) { return code_at(core, a); }, at & ~1u, at & 1);
     if (code.instructions.empty() || code.instructions[0].is_undefined) continue;
-    if (guess && region == 2 && whose(at) != core) continue;
-    if (guess && !plausible(code)) {
-      done.erase({core, at});  // a real call may still come
-      if (std::none_of(ahead.begin(), ahead.end(), [&, c = core, a = at](const auto& x) { return std::get<0>(x) == c && std::get<1>(x) == a && !std::get<2>(x); })) done.emplace(core, at);
-      continue;
-    }
     std::vector<uint8_t> bytes;
     for (uint32_t a = code.start; a < code.end; ++a) {
       const uint8_t* p = code_at(core, a);
       bytes.push_back(p ? *p : 0);
     }
+    if (!sound(code, bytes) || (guess && !plausible(code))) continue;
     const Code copy = code;
-    if (add(core, std::move(code), std::move(bytes), copy.entries)) follow(core, copy);
+    if (add(core, std::move(code), std::move(bytes), copy.entries)) follow(core, copy, guess);
   }
 
   std::filesystem::create_directories(folder);
