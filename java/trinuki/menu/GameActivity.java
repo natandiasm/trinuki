@@ -125,7 +125,7 @@ public final class GameActivity extends fr.portnatif.sm3dl.MainActivity implemen
       }
     String asked = asked(new File(base, "menu.txt")); // (the engine takes the file away)
     super.onCreate(saved);
-    refresh(asked);
+    refresh(this, asked);
     Settings.displayRate(getWindowManager().getDefaultDisplay());
     settings = Settings.of(this, game);
     fps = pill("– FPS", 0xFF3FEBAA, Gravity.TOP | Gravity.START);
@@ -242,7 +242,7 @@ public final class GameActivity extends fr.portnatif.sm3dl.MainActivity implemen
       return;
     }
     if (key.equals("fps")) {
-      refresh(settings.value("fps"));
+      refresh(this, settings.value("fps"));
       advised = false;
       closeAdvice();
     }
@@ -268,20 +268,20 @@ public final class GameActivity extends fr.portnatif.sm3dl.MainActivity implemen
   // The display at a rate the pictures share evenly: many phones keep an app they do not know at 60. Automatic: the
   // highest multiple of 60 (the game's 30 and 60 are even on it), else the highest. A rate chosen: the lowest multiple of
   // it, which leaves the GPU the longest and spares the battery. Only a wish: the system may keep another.
-  private void refresh(String asked) {
-    android.view.Display.Mode now = getWindowManager().getDefaultDisplay().getMode(), best = null;
+  static void refresh(Activity a, String asked) {
+    android.view.Display.Mode now = a.getWindowManager().getDefaultDisplay().getMode(), best = null;
     int rate = asked.matches("[0-9]+") ? Integer.parseInt(asked) : 60;
     boolean highest = asked.equals("auto");
-    for (android.view.Display.Mode m : getWindowManager().getDefaultDisplay().getSupportedModes()) {
+    for (android.view.Display.Mode m : a.getWindowManager().getDefaultDisplay().getSupportedModes()) {
       if (m.getPhysicalWidth() != now.getPhysicalWidth() || m.getPhysicalHeight() != now.getPhysicalHeight()) continue;
       if (best == null) { best = m; continue; }
       boolean even = even(m, rate), was = even(best, rate), faster = m.getRefreshRate() > best.getRefreshRate();
       if (even != was ? even : (highest || !even) == faster) best = m;
     }
     if (best == null) return;
-    android.view.WindowManager.LayoutParams p = getWindow().getAttributes();
+    android.view.WindowManager.LayoutParams p = a.getWindow().getAttributes();
     p.preferredDisplayModeId = best.getModeId();
-    getWindow().setAttributes(p);
+    a.getWindow().setAttributes(p);
   }
 
   private static boolean even(android.view.Display.Mode m, int rate) {

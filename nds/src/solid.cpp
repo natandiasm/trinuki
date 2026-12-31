@@ -18,6 +18,10 @@ std::vector<uint32_t> solid_fine;
 int fineness = 1;
 bool smooth_textures, smooth_edges;
 int side;
+int pictures_each;
+int solid_views = 1;
+std::array<const std::vector<uint32_t>*, kMostPictures> solid_view = {&solid_fine};
+std::array<std::vector<uint32_t>, kMostPictures> solid_between;
 
 namespace {
 
@@ -28,6 +32,7 @@ struct Vertex {
   int32_t at[4];  // in clip space
   int32_t color[3];  // 0 to 63
   int32_t s, t;   // 4 bits after the point
+  uint64_t model = 0;  // where it is in its model, whatever the matrices
 };
 struct Corner {
   int x, y;        // in 256ths of a point
@@ -39,6 +44,18 @@ struct Polygon {
   int count, top, bottom;  // (in points)
   bool see_through;
   Corner corners[10];
+};
+struct Figure {  // a polygon as the game sent it, nothing cut off yet
+  uint32_t attributes, texture, palette;
+  int count, view[4], beyond, matrix;  // the matrix: which of `matrices`
+  bool deep;       // seen in perspective
+  Vertex corners[4];
+  uint64_t model;  // the same from one picture to the next, unless the game makes its points anew
+};
+struct Scene {
+  std::vector<Figure> figures;
+  std::vector<Matrix> matrices;
+  void clear() { figures.clear(), matrices.clear(); }
 };
 
 // ---- what the commands change
@@ -60,6 +77,8 @@ int32_t test_position[4];
 int16_t test_direction[3];
 
 std::vector<Polygon> made, shown;
+Scene scene_made, scene_shown, scene_before;  // only for the pictures in between
+int matrix_number, matrix_kept = -1;
 int vertices_made;
 uint32_t swap_with;
 bool swap_asked, shown_changed;
@@ -107,7 +126,7 @@ void change(const Matrix& m, bool load) {
 }
 
 const Matrix& clip_matrix() {
-  if (clip_old) clip = times(position, projection), clip_old = false;
+  if (clip_old) clip = times(position, projection), clip_old = false, ++matrix_number;
   return clip;
 }
 
@@ -190,10 +209,13 @@ bool sees_wider() {
   return m[3] || m[7] || m[11];
 }
 
-void finish(const Vertex* from, int n) {
-  if (made.size() >= 2048 || vertices_made + n > 6144) return;
+// What is left of a figure on the screen, if anything
+bool fit(const Figure& f, Polygon& p) {
+  const uint32_t attributes = f.attributes, texture = f.texture;
+  const int* const view = f.view;
+  int n = f.count;
   Vertex v[10];
-  std::copy(from, from + n, v);
+  std::copy(f.corners, f.corners + n, v);
 
   // which side is seen: the sign of the area as projected
   const auto cross = [&](int a, int b, int c) {
@@ -202,19 +224,18 @@ void finish(const Vertex* from, int n) {
   };
   double side = cross(0, 1, 2);
   if (side == 0 && n == 4) side = cross(0, 2, 3);
-  if (side > 0 ? !(attributes & 0x80) : side < 0 ? !(attributes & 0x40) : false) return;
+  if (side > 0 ? !(attributes & 0x80) : side < 0 ? !(attributes & 0x40) : false) return false;
 
   if (!(attributes & 0x1000))  // beyond the far side: whole or not at all
     for (int i = 0; i < n; ++i)
-      if (v[i].at[2] > v[i].at[3]) return;
+      if (v[i].at[2] > v[i].at[3]) return false;
   // what is seen in depth goes on beyond the sides; a flat menu or a score stays where it is
-  const int beyond = sees_wider() ? ds::side : 0;
+  const int beyond = f.beyond;
   for (int axis = 2; axis >= 0; --axis)
     for (int sign : {1, -1})
-      if (n = cut(v, n, axis, sign, axis ? 256 : 256 + 2 * beyond); n < 3) return;
+      if (n = cut(v, n, axis, sign, axis ? 256 : 256 + 2 * beyond); n < 3) return false;
 
-  Polygon p;
-  p.attributes = attributes, p.texture = texture, p.palette = palette, p.count = n;
+  p.attributes = attributes, p.texture = texture, p.palette = f.palette, p.count = n;
   p.top = 1000, p.bottom = -1000;
   const int format = texture >> 26 & 7, alpha = attributes >> 16 & 31;
   p.see_through = (alpha > 0 && alpha < 31) || ((format == 1 || format == 6) && (attributes >> 4 & 3) != 1);
@@ -231,8 +252,22 @@ void finish(const Vertex* from, int n) {
     c.s = float(v[i].s) * c.w, c.t = float(v[i].t) * c.w;
     p.top = std::min(p.top, c.y >> 8), p.bottom = std::max(p.bottom, c.y >> 8);
   }
-  vertices_made += n;
-  made.push_back(p);
+  return true;
+}
+
+void finish(const Vertex* from, int n) {
+  if (made.size() >= 2048 || vertices_made + n > 6144) return;
+  Figure f;
+  f.attributes = attributes, f.texture = texture, f.palette = palette, f.count = n, f.beyond = sees_wider() ? ds::side : 0;
+  std::copy(view, view + 4, f.view), std::copy(from, from + n, f.corners);
+  if (Polygon p; fit(f, p)) vertices_made += p.count, made.push_back(p);
+  if (!pictures_each || scene_made.figures.size() >= 8192) return;
+  const Matrix& m = clip_matrix();
+  if (matrix_kept != matrix_number) scene_made.matrices.push_back(m), matrix_kept = matrix_number;
+  f.matrix = int(scene_made.matrices.size()) - 1, f.deep = m[3] || m[7] || m[11];
+  f.model = uint64_t(n) << 32 | (texture >> 20 & 0x3FF);  // (the picture on it may change)
+  for (int i = 0; i < n; ++i) f.model = (f.model ^ f.corners[i].model) * 0x9E3779B97F4A7C15u, f.model ^= f.model >> 29;
+  scene_made.figures.push_back(f);
 }
 
 void vertex() {
@@ -246,6 +281,7 @@ void vertex() {
     v.at[j] = int32_t((int64_t(last[0]) * m[j] + int64_t(last[1]) * m[4 + j] + int64_t(last[2]) * m[8 + j] + (int64_t(m[12 + j]) << 12)) >> 12);
   for (int i = 0; i < 3; ++i) v.color[i] = color_now[i] ? int32_t(color_now[i] * 2 + 1) : 0;
   v.s = tex_s, v.t = tex_t;
+  v.model = uint64_t(uint16_t(last[0])) | uint64_t(uint16_t(last[1])) << 16 | uint64_t(uint16_t(last[2])) << 32;
   pending[corners++] = v;
   switch (figure) {
     case 0:
@@ -414,9 +450,10 @@ void run(int command, const uint32_t* p) {
 struct Texture {
   int wide = 0, tall = 0;
   std::vector<uint32_t> texels;  // 6 bits a color, the opacity (0 to 31) from bit 24
+  uint32_t version = 0, colors_end = 0;  // of video memory when last looked at; how far its colors go
+  uint64_t made_of = 0;                  // the sum of the bytes it comes from
 };
 std::unordered_map<uint64_t, Texture> textures;
-uint32_t textures_version;
 
 uint32_t wider(uint16_t c, uint32_t alpha) {
   uint32_t out = alpha << 24;
@@ -440,14 +477,43 @@ uint16_t palette_color(uint32_t at) {
   return v;
 }
 
+// A sum of `size` bytes as the 3D part sees them, in the textures or in their palettes
+uint64_t sum_of(uint64_t sum, uint32_t at, uint32_t size, bool palettes) {
+  const uint32_t whole = palettes ? 0x4000 : 0x20000;
+  for (uint32_t end = at + size; at < end;) {
+    const uint32_t slot = palettes ? at >> 14 & 7 : at >> 17 & 3, n = std::min(end - at, whole - (at & (whole - 1)));
+    const int32_t base = !palettes ? views.textures[slot] : slot < 6 ? views.texture_palettes[slot] : -1;
+    if (base < 0) sum = (sum ^ n) * 0x9E3779B97F4A7C15u;
+    for (uint32_t i = 0; base >= 0 && i < n; i += 8) {
+      uint64_t v = 0;
+      std::memcpy(&v, memory + base + (at & (whole - 1)) + i, std::min(8u, n - i));
+      sum = (sum ^ v) * 0x9E3779B97F4A7C15u, sum ^= sum >> 32;
+    }
+    at += n;
+  }
+  return sum;
+}
+
 const Texture& texture_of(uint32_t what, uint32_t colors) {
   const uint64_t key = uint64_t(colors) << 32 | (what & 0x3FF0FFFF);
   Texture& t = textures[key];
-  if (t.wide) return t;
+  if (t.wide && t.version == texture_version) return t;
   t.wide = 8 << (what >> 20 & 7), t.tall = 8 << (what >> 23 & 7);
-  t.texels.resize(size_t(t.wide) * size_t(t.tall));
   const uint32_t from = (what & 0xFFFF) * 8, format = what >> 26 & 7, first = colors * (format == 2 ? 8 : 16);
   const bool hole = what >> 29 & 1;
+  // games put textures in video memory all the time, most of them somewhere else: made again only if its own bytes changed
+  static constexpr uint32_t kBits[8] = {0, 8, 2, 4, 8, 2, 8, 16}, kColors[8] = {0, 32, 4, 16, 256, 0, 8, 0};
+  const uint32_t points = uint32_t(t.wide * t.tall), second_from = 0x20000 + ((from & 0x1FFFF) >> 1) + (from >= 0x40000 ? 0x10000 : 0);
+  const auto look = [&] {
+    uint64_t sum = sum_of(1, from, points * kBits[format] / 8, false);
+    if (format == 5) sum = sum_of(sum, second_from, points / 8, false);
+    return sum_of(sum, first, t.colors_end - first, true);
+  };
+  if (!t.colors_end) t.colors_end = first + kColors[format] * 2;
+  t.version = texture_version;
+  if (!t.texels.empty() && look() == t.made_of) return t;
+  t.colors_end = first + kColors[format] * 2;
+  t.texels.resize(points);
   for (uint32_t y = 0; y < uint32_t(t.tall); ++y)
     for (uint32_t x = 0; x < uint32_t(t.wide); ++x) {
       const uint32_t n = y * uint32_t(t.wide) + x;
@@ -470,6 +536,7 @@ const Texture& texture_of(uint32_t what, uint32_t colors) {
           const uint32_t v = texture_byte(at + (y & 3)) >> ((x & 3) * 2) & 3;
           const uint32_t second = 0x20000 + ((at & 0x1FFFF) >> 1) + (at >= 0x40000 ? 0x10000 : 0);
           const uint32_t info = uint32_t(texture_byte(second) | texture_byte(second + 1) << 8), base = first + (info & 0x3FFF) * 4;
+          t.colors_end = std::max(t.colors_end, base + 8);
           const uint16_t c0 = palette_color(base), c1 = palette_color(base + 2);
           const auto mix = [&](uint32_t a, uint32_t b, int shift) {
             uint16_t r = 0;
@@ -497,6 +564,7 @@ const Texture& texture_of(uint32_t what, uint32_t colors) {
       }
       t.texels[n] = out;
     }
+  t.made_of = look();
   return t;
 }
 
@@ -507,6 +575,11 @@ struct Dot {
   bool fog, stencil;
 };
 std::vector<Dot> dots;  // fineness * fineness for each point
+
+int below(float v) {  // the whole number under it
+  const int n = int(v);
+  return n - (float(n) > v);
+}
 
 int wrapped(int v, int size, bool repeats, bool flips) {
   if (!repeats) return std::clamp(v, 0, size - 1);
@@ -528,15 +601,22 @@ struct Smooth {
     }
     s0 = int(std::floor(a + .01f)), s1 = std::max(s0, int(std::ceil(b - .01f)) - 1), t0 = int(std::floor(c + .01f)), t1 = std::max(t0, int(std::ceil(d - .01f)) - 1);
   }
-  uint32_t of(const Texture& t, uint32_t how, float s, float v) const {
-    s -= .5f, v -= .5f;
-    const int x = int(std::floor(s)), y = int(std::floor(v));
-    const int fx = int((s - float(x)) * 16), fy = int((v - float(y)) * 16);
+  [[gnu::always_inline]] uint32_t of(const Texture& t, uint32_t how, float s, float v) const {
+    constexpr int kFar = 1 << 20;  // more than any texel in 16ths: what is rounded is never negative
+    const int in_16ths = int(s * 16 + float(kFar - 8)) - kFar, down_16ths = int(v * 16 + float(kFar - 8)) - kFar;
+    const int x = in_16ths >> 4, y = down_16ths >> 4, fx = in_16ths & 15, fy = down_16ths & 15;
     const int xs[2] = {wrapped(std::clamp(x, s0, s1), t.wide, how >> 16 & 1, how >> 18 & 1), wrapped(std::clamp(x + 1, s0, s1), t.wide, how >> 16 & 1, how >> 18 & 1)};
     const int ys[2] = {wrapped(std::clamp(y, t0, t1), t.tall, how >> 17 & 1, how >> 19 & 1), wrapped(std::clamp(y + 1, t0, t1), t.tall, how >> 17 & 1, how >> 19 & 1)};
+    const uint32_t *const a = &t.texels[size_t(ys[0] * t.wide)], *const b = &t.texels[size_t(ys[1] * t.wide)];
+    const uint32_t texels[4] = {a[xs[0]], a[xs[1]], b[xs[0]], b[xs[1]]}, part[4] = {uint32_t((16 - fx) * (16 - fy)), uint32_t(fx * (16 - fy)), uint32_t((16 - fx) * fy), uint32_t(fx * fy)};
+    if ((texels[0] & texels[1] & texels[2] & texels[3]) >> 24 == 31) {  // nearly all of them: the same sums, two colors at once
+      uint32_t two = 0x800080, one = 0x80;
+      for (int i = 0; i < 4; ++i) two += (texels[i] & 0x3F003F) * part[i], one += (texels[i] >> 8 & 0x3F) * part[i];
+      return (two >> 8 & 0x3F003F) | (one >> 8) << 8 | 31u << 24;
+    }
     uint32_t color[3] = {0, 0, 0}, all = 0;
     for (int i = 0; i < 4; ++i) {
-      const uint32_t texel = t.texels[size_t(ys[i >> 1] * t.wide + xs[i & 1])], much = uint32_t((i & 1 ? fx : 16 - fx) * (i >> 1 ? fy : 16 - fy)) * (texel >> 24);
+      const uint32_t texel = texels[i], much = part[i] * (texel >> 24);
       for (int n = 0; n < 3; ++n) color[n] += (texel >> (8 * n) & 63) * much;
       all += much;
     }
@@ -547,17 +627,22 @@ struct Smooth {
   }
 };
 
-// The lines from `first` to before `end`, of the finer ones.
-void draw(const Polygon& p, const Texture* t, uint32_t control, bool by_w, int first, int end) {
+using Four = float __attribute__((vector_size(16)));
+using FourWhole = int32_t __attribute__((vector_size(16)));
+
+// The lines from `first` to before `end`, of the finer ones. `plain`: a solid polygon with a texture and no effects,
+// as nearly all are: the same, with less to ask at each point
+template <bool plain> void draw_as(const Polygon& p, const Texture* t, uint32_t control, bool by_w, int first, int end) {
+  if (p.top * fineness >= end || (p.bottom + 1) * fineness < first) return;
   const uint16_t* toon = io[0] + 0x380 / 2;
-  const int kind = p.attributes >> 4 & 3;
-  const uint32_t opacity = p.attributes >> 16 & 31;
-  const bool wire = opacity == 0;
+  const int kind = plain ? 0 : p.attributes >> 4 & 3;
+  const uint32_t opacity = plain ? 31 : p.attributes >> 16 & 31;
+  const bool wire = opacity == 0, same_depth = !plain && p.attributes & 0x4000;
   const uint8_t id = p.attributes >> 24 & 63;
   const uint32_t least = control & 4 ? io[0][0x340 / 2] & 31 : 0;
 
   const int fine = fineness, line = (256 + 2 * side) * fine;
-  const bool smooth = smooth_textures && t;
+  const bool smooth = smooth_textures && (plain || t);
   const float middle = fine > 1 || smooth ? .5f : 0;  // of a point; the console takes its corner
   const Smooth filter = smooth ? Smooth(p) : Smooth(Polygon{});
   struct { int x, y; } at[10];
@@ -597,13 +682,17 @@ void draw(const Polygon& p, const Texture* t, uint32_t control, bool by_w, int f
     if (!found) continue;
     const int width = std::max(1, right.x - left.x);
     const float each = 1.0f / float(width);
-    for (int x = std::max(left.x, 0); x < left.x + width && x < line; ++x) {
+    const Four color = {left.color[0], left.color[1], left.color[2], 0}, more = Four{right.color[0], right.color[1], right.color[2], 0} - color;
+    Dot* const dots_here = &dots[size_t(y * line)];
+    for (int x = std::max(left.x, 0), last = std::min(left.x + width, line); x < last; ++x) {
       if (wire && y >= top + fine && y < bottom - fine && x >= left.x + fine && x < left.x + width - fine) continue;
       const float k = (float(x - left.x) + middle) * each;
+      Dot& d = dots_here[x];
+      const float z = left.z + (right.z - left.z) * k;
+      if (plain && !by_w && !(z < d.depth)) continue;
       const float w = 1.0f / (left.w + (right.w - left.w) * k);
-      const float depth = by_w ? w : left.z + (right.z - left.z) * k;
-      Dot& d = dots[size_t(y * line + x)];
-      const bool near = p.attributes & 0x4000 ? std::fabs(depth - d.depth) <= 0x200 : depth < d.depth;
+      const float depth = by_w ? w : z;
+      const bool near = same_depth ? std::fabs(depth - d.depth) <= 0x200 : depth < d.depth;
       if (kind == 3 && id == 0) {  // where a shadow falls: behind of what is there
         if (!near) d.stencil = true;
         continue;
@@ -614,8 +703,8 @@ void draw(const Polygon& p, const Texture* t, uint32_t control, bool by_w, int f
         if (!falls || d.solid_id == id) continue;
       }
       if (!near) continue;
-      int32_t c[3];
-      for (int n = 0; n < 3; ++n) c[n] = std::clamp(int32_t((left.color[n] + (right.color[n] - left.color[n]) * k) * w + 0.5f), 0, 63);
+      const FourWhole lit = __builtin_convertvector((color + more * k) * w + 0.5f, FourWhole);
+      int32_t c[3] = {std::clamp(lit[0], 0, 63), std::clamp(lit[1], 0, 63), std::clamp(lit[2], 0, 63)};
       int32_t extra[3] = {0, 0, 0};
       if (kind == 2) {
         const uint32_t shade = wider(toon[c[0] >> 1], 0);
@@ -626,10 +715,10 @@ void draw(const Polygon& p, const Texture* t, uint32_t control, bool by_w, int f
         }
       }
       uint32_t alpha = wire ? 31 : opacity;
-      if (t) {
+      if (plain || t) {
         const float s = (left.s + (right.s - left.s) * k) * w / 16.0f, v = (left.t + (right.t - left.t) * k) * w / 16.0f;
         const uint32_t texel = smooth ? filter.of(*t, p.texture, s, v)
-            : t->texels[size_t(wrapped(int(std::floor(v + 1e-4f)), t->tall, p.texture >> 17 & 1, p.texture >> 19 & 1) * t->wide + wrapped(int(std::floor(s + 1e-4f)), t->wide, p.texture >> 16 & 1, p.texture >> 18 & 1))];
+            : t->texels[size_t(wrapped(below(v + 1e-4f), t->tall, p.texture >> 17 & 1, p.texture >> 19 & 1) * t->wide + wrapped(below(s + 1e-4f), t->wide, p.texture >> 16 & 1, p.texture >> 18 & 1))];
         const uint32_t ta = texel >> 24;
         for (int n = 0; n < 3; ++n) {
           const int32_t tc = int32_t(texel >> (8 * n) & 63);
@@ -638,7 +727,8 @@ void draw(const Polygon& p, const Texture* t, uint32_t control, bool by_w, int f
         }
         if (kind != 1) alpha = ((ta + 1) * (alpha + 1) - 1) / 32;
       }
-      for (int n = 0; n < 3; ++n) c[n] = std::min(63, c[n] + extra[n]);
+      if (kind == 2)
+        for (int n = 0; n < 3; ++n) c[n] = std::min(63, c[n] + extra[n]);
       if (alpha <= least) continue;
       if (alpha < 31) {
         if (d.clear_id == id) continue;
@@ -655,6 +745,11 @@ void draw(const Polygon& p, const Texture* t, uint32_t control, bool by_w, int f
       d.color = uint32_t(c[0] | c[1] << 8 | c[2] << 16) | alpha << 24;
     }
   }
+}
+
+void draw(const Polygon& p, const Texture* t, uint32_t control, bool by_w, int first, int end) {
+  const bool plain = t && !(p.attributes & 0x4030) && (p.attributes >> 16 & 31) == 31;
+  (plain ? draw_as<true> : draw_as<false>)(p, t, control, by_w, first, end);
 }
 
 // The picture is made in bands, by a few threads at once: `work` is given each one's number.
@@ -709,6 +804,205 @@ class Hands {
   bool over_ = false;
 } hands;
 
+// ---- the pictures in between: each figure part of the way from where it was to where it is
+int still, since_swap, swap_every = 1;  // in the console's pictures
+bool paired;
+std::vector<int> partner;  // of each figure shown: the one it was, or -1
+bool camera_known;
+using Wide = std::array<double, 16>;
+Wide camera, camera_back;  // what the points of all that stands still are multiplied by, from the picture before to this one; the opposite
+
+void in_order(std::vector<Polygon>& list) {
+  std::stable_sort(list.begin(), list.end(), [](const Polygon& a, const Polygon& b) {
+    if (a.see_through != b.see_through) return b.see_through;
+    if (a.see_through && swap_with & 1) return false;
+    return a.bottom != b.bottom ? a.bottom < b.bottom : a.top < b.top;
+  });
+}
+
+bool inverse(const Matrix& from, Wide& out) {
+  double a[4][8] = {};
+  for (int i = 0; i < 4; ++i) {
+    for (int j = 0; j < 4; ++j) a[i][j] = from[size_t(i * 4 + j)] / 4096.0;
+    a[i][4 + i] = 1;
+  }
+  for (int c = 0; c < 4; ++c) {
+    int best = c;
+    for (int i = c + 1; i < 4; ++i)
+      if (std::fabs(a[i][c]) > std::fabs(a[best][c])) best = i;
+    if (std::fabs(a[best][c]) < 1e-7) return false;
+    std::swap_ranges(a[c], a[c] + 8, a[best]);
+    const double by = 1 / a[c][c];
+    for (double& v : a[c]) v *= by;
+    for (int i = 0; i < 4; ++i)
+      if (const double k = a[i][c]; i != c)
+        for (int j = 0; j < 8; ++j) a[i][j] -= k * a[c][j];
+  }
+  for (int i = 0; i < 16; ++i) out[size_t(i)] = a[i / 4][4 + i % 4];
+  return true;
+}
+
+// from what one matrix gives to what the other does
+bool way(const Matrix& from, const Matrix& to, Wide& out) {
+  Wide back;
+  if (!inverse(from, back)) return false;
+  for (size_t i = 0; i < 4; ++i)
+    for (size_t j = 0; j < 4; ++j) {
+      out[i * 4 + j] = 0;
+      for (size_t k = 0; k < 4; ++k) out[i * 4 + j] += back[i * 4 + k] * to[k * 4 + j] / 4096.0;
+    }
+  return true;
+}
+
+using Place = std::array<double, 4>;
+
+Place moved(const Place& p, const Wide& m) {
+  Place out;
+  for (size_t j = 0; j < 4; ++j) out[j] = p[0] * m[j] + p[1] * m[4 + j] + p[2] * m[8 + j] + p[3] * m[12 + j];
+  return out;
+}
+
+Place middle(const Figure& f) {
+  Place p = {0, 0, 0, 0};
+  for (int i = 0; i < f.count; ++i)
+    for (size_t j = 0; j < 4; ++j) p[j] += double(f.corners[i].at[j]) / f.count;
+  return p;
+}
+
+// about how far apart on the screen, whose half is 1
+double apart(const Place& a, const Place& b) {
+  return (std::fabs(a[0] - b[0]) + std::fabs(a[1] - b[1]) + std::fabs(a[3] - b[3])) / std::max({std::fabs(a[3]), std::fabs(b[3]), 1.0});
+}
+
+double half_of(std::vector<double>& v) {
+  std::nth_element(v.begin(), v.begin() + ptrdiff_t(v.size() / 2), v.end());
+  return v[v.size() / 2];
+}
+
+// Finds what each figure was in the picture before. The game says nothing of it: the same points of a model are the same
+// figure, and among copies of a model, the one that is where the camera's move takes it
+void pair_up() {
+  const auto &was = scene_before.figures, &is = scene_shown.figures;
+  paired = camera_known = false;
+  partner.assign(is.size(), -1);
+  if (was.empty() || is.empty()) return;
+  static std::vector<std::pair<uint64_t, int>> models, models_now;
+  const auto list = [](const std::vector<Figure>& from, auto& to) {
+    to.clear();
+    for (size_t i = 0; i < from.size(); ++i) to.emplace_back(from[i].model, int(i));
+    std::sort(to.begin(), to.end());
+  };
+  list(was, models), list(is, models_now);
+  static std::vector<Place> places_was, places;
+  places_was.clear(), places.clear();
+  for (const Figure& f : was) places_was.push_back(middle(f));
+  for (const Figure& f : is) places.push_back(middle(f));
+
+  // the camera's move: the one most of what is there once agrees with
+  static std::vector<std::pair<int, int>> sure;
+  sure.clear();
+  for (size_t i = 0, j = 0; i < models_now.size();) {
+    const uint64_t model = models_now[i].first;
+    size_t i2 = i, j2;
+    while (i2 < models_now.size() && models_now[i2].first == model) ++i2;
+    while (j < models.size() && models[j].first < model) ++j;
+    for (j2 = j; j2 < models.size() && models[j2].first == model;) ++j2;
+    if (i2 - i == 1 && j2 - j == 1 && is[size_t(models_now[i].second)].deep && was[size_t(models[j].second)].deep) sure.emplace_back(models[j].second, models_now[i].second);
+    i = i2, j = j2;
+  }
+  std::sort(sure.begin(), sure.end(), [](const auto& a, const auto& b) { return a.second < b.second; });
+  if (sure.size() >= 8) {
+    std::vector<double> off;
+    double best = 1e9;
+    for (size_t k = 0; k < 12; ++k) {
+      const auto [from, to] = sure[k * (sure.size() - 1) / 11];
+      Wide m;
+      if (!way(scene_before.matrices[size_t(was[size_t(from)].matrix)], scene_shown.matrices[size_t(is[size_t(to)].matrix)], m)) continue;
+      off.clear();
+      for (size_t n = 0, step = std::max<size_t>(1, sure.size() / 64); n < sure.size(); n += step)
+        off.push_back(apart(moved(places_was[size_t(sure[n].first)], m), places[size_t(sure[n].second)]));
+      if (const double d = half_of(off); d < best) {
+        Wide back;
+        if (!way(scene_shown.matrices[size_t(is[size_t(to)].matrix)], scene_before.matrices[size_t(was[size_t(from)].matrix)], back)) continue;
+        best = d, camera = m, camera_back = back;
+      }
+    }
+    camera_known = best < 0.02;
+  }
+  if (camera_known)
+    for (size_t i = 0; i < was.size(); ++i)
+      if (was[i].deep) places_was[i] = moved(places_was[i], camera);
+
+  static std::vector<char> taken;
+  taken.assign(was.size(), 0);
+  const auto take = [&](size_t i, int j) { partner[i] = j, taken[size_t(j)] = 1; };
+  for (size_t i = 0; i < is.size(); ++i) {
+    // the next one of the same object
+    if (i && partner[i - 1] >= 0 && is[i].matrix == is[i - 1].matrix)
+      if (const size_t j = size_t(partner[i - 1]) + 1; j < was.size() && !taken[j] && was[j].model == is[i].model && was[j].matrix == was[j - 1].matrix) {
+        take(i, int(j));
+        continue;
+      }
+    double nearest = 0.5;
+    int best = -1, seen = 0;
+    for (auto it = std::lower_bound(models.begin(), models.end(), std::pair<uint64_t, int>(is[i].model, -1)); it != models.end() && it->first == is[i].model && seen < 256; ++it)
+      if (const size_t j = size_t(it->second); !taken[j] && ++seen)
+        if (const double d = apart(places_was[j], places[i]); d < nearest) nearest = d, best = int(j);
+    if (best >= 0) take(i, best);
+  }
+  // points the game made anew: the one after its neighbor's, if it looks the same and is about there
+  for (size_t i = 0; i < is.size(); ++i) {
+    if (partner[i] >= 0) continue;
+    const size_t j = i ? size_t(partner[i - 1] + 1) : 0;
+    if ((i && !j) || j >= was.size() || taken[j]) continue;
+    const Figure &a = was[j], &b = is[i];
+    if (a.count == b.count && a.texture == b.texture && a.palette == b.palette && a.deep == b.deep && apart(places_was[j], places[i]) < 0.15) take(i, int(j));
+  }
+
+  // another place, or another camera: nothing goes from one to the other
+  size_t deep = 0, known = 0;
+  std::vector<double> far;
+  for (size_t i = 0; i < is.size(); ++i)
+    if (is[i].deep) {
+      ++deep;
+      if (partner[i] >= 0) ++known, far.push_back(apart(middle(was[size_t(partner[i])]), places[i]));
+    }
+  // a flat game's ground is of the 2D part, which only moves with the game: its figures would slide on it
+  paired = deep * 4 >= is.size() && known * 3 >= deep && !far.empty() && half_of(far) < 0.6;
+}
+
+// The polygons as they are at `k`, from 0 (the picture before) to 1 (this one)
+void part_way(double k, std::vector<Polygon>& out) {
+  out.clear();
+  int vertices = 0;
+  for (size_t i = 0; i < scene_shown.figures.size() && out.size() < 2048 && vertices < 6144; ++i) {
+    Figure f = scene_shown.figures[i];
+    const auto toward = [k](double from, int32_t to) { return int32_t(std::lround(from + (to - from) * k)); };
+    if (partner[i] >= 0) {
+      const Figure& was = scene_before.figures[size_t(partner[i])];
+      // a texture that starts over does not run back
+      bool slides = true;
+      for (int c = 0; c < f.count; ++c)
+        slides &= std::abs(f.corners[c].s - was.corners[c].s) <= 32 << (f.texture >> 20 & 7) && std::abs(f.corners[c].t - was.corners[c].t) <= 32 << (f.texture >> 23 & 7);
+      for (int c = 0; c < f.count; ++c) {
+        Vertex& v = f.corners[c];
+        const Vertex& from = was.corners[c];
+        for (int j = 0; j < 4; ++j) v.at[j] = toward(from.at[j], v.at[j]);
+        for (int j = 0; j < 3; ++j) v.color[j] = toward(from.color[j], v.color[j]);
+        if (slides) v.s = toward(from.s, v.s), v.t = toward(from.t, v.t);
+      }
+    } else if (camera_known && f.deep) {  // just come into sight: it was there, and stood still
+      for (int c = 0; c < f.count; ++c) {
+        Vertex& v = f.corners[c];
+        const Place from = moved({double(v.at[0]), double(v.at[1]), double(v.at[2]), double(v.at[3])}, camera_back);
+        for (size_t j = 0; j < 4; ++j) v.at[j] = toward(from[j], v.at[j]);
+      }
+    }
+    if (Polygon p; fit(f, p)) vertices += p.count, out.push_back(p);
+  }
+  in_order(out);
+}
+
 }  // namespace
 
 void solid_reset() {
@@ -723,6 +1017,7 @@ void solid_reset() {
   std::memset(view, 0, sizeof view), view[2] = 255, view[3] = 191;
   std::memset(test_position, 0, sizeof test_position), std::memset(test_direction, 0, sizeof test_direction);
   made.clear(), shown.clear(), textures.clear(), vertices_made = 0;
+  scene_made.clear(), scene_shown.clear(), scene_before.clear(), matrix_kept = -1, still = 0, since_swap = 0, swap_every = 1;
   swap_asked = false, shown_changed = true, swap_with = 0, packed = 0, parameters_got = 0, single = -1;
   tex_s = tex_t = raw_s = raw_t = 0;
   solid.fill(0);
@@ -772,34 +1067,38 @@ uint32_t solid_read(uint32_t at) {
 
 // the screens begin to go blank: what was sent becomes what is shown
 void solid_swap() {
+  ++since_swap;
   if (!swap_asked) return;
+  if (pictures_each || !scene_shown.figures.empty()) {
+    std::swap(scene_before, scene_shown), std::swap(scene_shown, scene_made), scene_made.clear(), matrix_kept = -1;
+    swap_every = since_swap;
+    pair_up();
+  }
+  since_swap = 0;
   swap_asked = false, shown_changed = true;
   shown.swap(made);
   made.clear(), vertices_made = 0;
-  std::stable_sort(shown.begin(), shown.end(), [](const Polygon& a, const Polygon& b) {
-    if (a.see_through != b.see_through) return b.see_through;
-    if (a.see_through && swap_with & 1) return false;
-    return a.bottom != b.bottom ? a.bottom < b.bottom : a.top < b.top;
-  });
+  in_order(shown);
 }
 
-void solid_draw() {
+namespace {
+// The 3D part made of `shown`, into `out`. `kept`: into `solid` as well
+void draw_all(const std::vector<Polygon>& shown, std::vector<uint32_t>& finer, bool better, bool kept) {
   const uint32_t control = io[0][0x60 / 2];
-  if (textures_version != texture_version) textures.clear(), textures_version = texture_version;
+  if (textures.size() > 2048) textures.clear();  // (of places left long ago)
   const uint32_t clear = io[0][0x350 / 2] | uint32_t(io[0][0x352 / 2]) << 16, far = io[0][0x354 / 2] & 0x7FFF;
   Dot empty;
   empty.color = wider(uint16_t(clear), clear >> 16 & 31), empty.depth = float(far * 0x200 + (far == 0x7FFF ? 0x1FF : 0));
   empty.solid_id = clear >> 24 & 63, empty.clear_id = 255, empty.fog = clear & 0x8000, empty.stencil = false;
   if (control & 0x4000) say_once("a picture behind the 3D is not drawn yet", 0);
   const int fine = fineness, line = (256 + 2 * side) * fine;
-  const bool better = fine > 1 || side;
   dots.resize(size_t(line * 192 * fine));
-  if (better) solid_fine.resize(dots.size());
+  if (better) finer.resize(dots.size());
   std::vector<const Texture*> its;  // before the threads: this fills the table
   its.reserve(shown.size());
   for (const Polygon& p : shown) its.push_back(control & 1 && p.texture >> 26 & 7 ? &texture_of(p.texture, p.palette) : nullptr);
   constexpr int kBand = 12;
-  const auto bands = [](const std::function<void(int)>& work) {
+  const auto bands = [&](const std::function<void(int)>& work) {
     if (shown.empty()) for (int i = 0; i < 192 / kBand; ++i) work(i);
     else hands.share(192 / kBand, work);
   };
@@ -812,7 +1111,7 @@ void solid_draw() {
   const auto far_from = [&](const Dot& d) { return std::min(0x7FFF, int(d.depth / 0x200)); };
   const uint32_t fog_color = wider(io[0][0x358 / 2], io[0][0x35A / 2] & 31);
   const uint8_t* fog_table = reinterpret_cast<const uint8_t*>(io[0] + 0x360 / 2);
-  uint32_t* const out = better ? solid_fine.data() : solid.data();
+  uint32_t* const out = better ? finer.data() : solid.data();
   bands([&](int band) {
   const size_t wide = size_t(line), thick_line = size_t(fine), high = 192 * thick_line;
   for (size_t n = size_t(band * kBand * fine) * wide, end = n + size_t(kBand * fine) * wide; n < end; ++n) {
@@ -841,7 +1140,7 @@ void solid_draw() {
     }
     out[n] = (color >> 1 & 31) | (color >> 9 & 31) << 5 | (color >> 17 & 31) << 10 | (color >> 24 & 31) << 16;
   }
-  if (!better) return;
+  if (!better || !kept) return;
   // the console's own picture of it, which a game may keep: each point the middle of its finer ones
   for (int y = band * kBand; y < (band + 1) * kBand; ++y)
     for (int x = 0; x < 256; ++x) {
@@ -858,6 +1157,32 @@ void solid_draw() {
       solid[size_t(y * 256 + x)] = v;
     }
   });
+}
+}  // namespace
+
+void solid_draw() {
+  const int n = std::clamp(pictures_each, 1, kMostPictures);
+  solid_views = 1, solid_view[0] = &solid_fine;
+  if (io[0][0x66 / 2] & 0x8000) still = 30;  // a game that keeps its 3D shows it on both screens by turns, or stops it
+  else if (still) --still;
+  bool real = !pictures_each || still || !paired || swap_every > 4;
+  if (!real) {
+    solid_views = n;
+    int moved = 0;
+    static std::vector<Polygon> list;
+    for (int i = 0; i < n; ++i) {
+      const int at = since_swap * n + i + 1, of = swap_every * n;
+      if (at >= of) {
+        solid_view[size_t(i)] = &solid_fine, real = true;
+        continue;
+      }
+      part_way(double(at) / of, list);
+      draw_all(list, solid_between[size_t(moved)], true, false);
+      solid_view[size_t(i)] = &solid_between[size_t(moved++)];
+    }
+    if (!moved) solid_views = 1;
+  }
+  if (real) draw_all(shown, solid_fine, fineness > 1 || side || pictures_each, true);
 }
 
 }  // namespace ds

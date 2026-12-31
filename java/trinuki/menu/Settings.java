@@ -21,7 +21,7 @@ final class Settings {
 
   // what the engine takes during a game (patches/ctrnative-game-menu.patch), and what the app itself draws over it
   private static final List<String> LIVE = Arrays.asList("show_fps", "touch", "touch_size", "touch_seen", "scale", "ssaa", "fps",
-      "texture_upscale", "anisotropy", "layout", "swap", "sharpen", "lcd", "scanlines", "stereo", "ds_scale", "ds_smooth", "ds_edges", "ds_wide");
+      "texture_upscale", "anisotropy", "layout", "swap", "sharpen", "lcd", "scanlines", "stereo", "ds_scale", "ds_smooth", "ds_edges", "ds_wide", "ds_rate");
 
   static final class Option {
     final String key, name, over;
@@ -65,6 +65,8 @@ final class Settings {
         "Blends the large squares of the textures of a DS game's 3D. Off shows them as the console did."),
     new Option("ds_edges", "Smooth edges (DS)", 0, NO_YES, OFF_ON,
         "Draws a DS game's 3D twice as fine, then scales it down: no more jagged edges. Quite heavy."),
+    new Option("ds_rate", "Frame rate (DS)", 0, v("own", "60", "120"), v("As the game", "60 FPS", "120 FPS"),
+        "Makes a DS game's 3D move more smoothly, with frames in between its own. The game keeps its speed. Its picture comes a little later, and small faults may show. 2D games stay as they are."),
     new Option("ds_wide", "Wide view (DS)", 0, NO_YES, v("Off", "16:9"),
         "The top screen shows more of a DS game's 3D world at its sides, without stretching it. Menus and 2D games stay as they are. In some games, things may appear late at the sides."),
     new Option("ssaa", "Smooth edges", 0, v("1", "2"), v("Off", "2×"),
@@ -137,7 +139,7 @@ final class Settings {
   }
 
   private static boolean offered(Option o, int i) {
-    return !o.key.equals("fps") || !o.values[i].matches("[0-9]+") || Integer.parseInt(o.values[i]) <= displayRate + 1; // (59.94 is 60)
+    return !o.key.equals("fps") && !o.key.equals("ds_rate") || !o.values[i].matches("[0-9]+") || Integer.parseInt(o.values[i]) <= displayRate + 1; // (59.94 is 60)
   }
 
   private static Option option(String key) {
@@ -203,7 +205,7 @@ final class Settings {
   }
 
   // what a DS game has of them
-  private static final List<String> DS = Arrays.asList("show_fps", "touch", "touch_size", "touch_seen", "pad", "layout", "turn", "sharpen", "ds_scale", "ds_smooth", "ds_edges", "ds_wide");
+  private static final List<String> DS = Arrays.asList("show_fps", "touch", "touch_size", "touch_seen", "pad", "layout", "turn", "sharpen", "ds_scale", "ds_smooth", "ds_edges", "ds_wide", "ds_rate");
 
   /** The rows shown: the small screen's four only with the custom layout. ds: for a DS game; null: for all games. */
   List<Option> visibleOnes(Boolean ds) {

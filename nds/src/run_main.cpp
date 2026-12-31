@@ -71,13 +71,14 @@ int main(int argc, char** argv) {
     else if (a == "--save" && more) saved = argv[++i];
     else if (a == "--seen" && more) seen = argv[++i];
     else if (a == "--fine" && more) ds::fineness = std::clamp(std::atoi(argv[++i]), 1, 8);
+    else if (a == "--each" && more) ds::pictures_each = std::clamp(std::atoi(argv[++i]), 0, ds::kMostPictures);
     else if (a == "--smooth") ds::smooth_textures = true;
     else if (a == "--edges") ds::smooth_edges = true;
     else if (a == "--wide") ds::side = ds::kSide;
     else files.push_back(a);
   }
   if (files.empty() || files.size() > 2) {
-    std::fputs("dsrun game.nds [game.so] [--interpret] [--frames 600] [--shot folder] [--every 60] [--press 60:A,65:] [--seen game.seen] [--wave sound.wav] [--save game.sav] [--fine 1-8] [--smooth] [--edges] [--wide]\n", stderr);
+    std::fputs("dsrun game.nds [game.so] [--interpret] [--frames 600] [--shot folder] [--every 60] [--press 60:A,65:] [--seen game.seen] [--wave sound.wav] [--save game.sav] [--fine 1-8] [--each 0-4] [--smooth] [--edges] [--wide]\n", stderr);
     return 2;
   }
   std::string why;
@@ -115,14 +116,16 @@ int main(int argc, char** argv) {
     pictures = ds::sha256({reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size()});
     heard.insert(heard.end(), ds::sound.begin(), ds::sound.end()), ds::sound.clear();
     if (!shots.empty() && (f + 1) % every == 0) {
-      char name[24];
+      char name[32];
       std::snprintf(name, sizeof name, "%05d.ppm", f + 1);
       save(std::filesystem::path(shots) / name, picture);
-      if (ds::fine_picture.screen) {
-        std::snprintf(name, sizeof name, "%05d-fine.ppm", f + 1);
+      for (int view = 0; view < ds::solid_views; ++view) {
+        const ds::FinePicture& fine = ds::fine_pictures[size_t(view)];
+        if (!fine.screen) continue;
+        std::snprintf(name, sizeof name, "%05d-fine%d.ppm", f + 1, view + 1);
         std::ofstream out(std::filesystem::path(shots) / name, std::ios::binary);
-        out << "P6\n" << ds::fine_picture.wide * ds::fine_picture.scale << " " << 192 * ds::fine_picture.scale << "\n255\n";
-        for (uint32_t c : ds::fine_picture.pixels) out.put(char(c)).put(char(c >> 8)).put(char(c >> 16));
+        out << "P6\n" << fine.wide * fine.scale << " " << 192 * fine.scale << "\n255\n";
+        for (uint32_t c : fine.pixels) out.put(char(c)).put(char(c >> 8)).put(char(c >> 16));
       }
     }
   }

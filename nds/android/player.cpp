@@ -102,9 +102,12 @@ JNIEXPORT jint JNICALL Java_trinuki_menu_DsActivity_picture(JNIEnv* env, jclass,
                  did ? 100.0 - 100.0 * double(std::min(slow, did)) / double(did) : 100.0);
     // a picture has 16.7 ms, and the screen's drawing needs some; one slow second (a place that loads) says nothing
     heavy_seconds = second.total / second.pictures > 14 ? heavy_seconds + 1 : 0;
-    if (by_itself && ds::fineness > 1 && heavy_seconds == 3) {
-      ds::fineness = 1, ds::smooth_edges = false;
+    if (heavy_seconds == 3 && by_itself && ds::fineness > 1) {
+      ds::fineness = 1, ds::smooth_edges = false, heavy_seconds = 0;
       std::fprintf(stderr, "ds: the 3D goes to the console's own resolution: too heavy for this device\n");
+    } else if (heavy_seconds == 3 && ds::pictures_each > 1) {  // the game's own speed comes first
+      --ds::pictures_each, heavy_seconds = 0;
+      std::fprintf(stderr, "ds: only %d pictures a second: more are too heavy for this device\n", 60 * ds::pictures_each);
     }
     second = {now, 0, 0, 0, executed, interpreted};
   }
@@ -120,16 +123,20 @@ JNIEXPORT jint JNICALL Java_trinuki_menu_DsActivity_picture(JNIEnv* env, jclass,
   return n;
 }
 
-JNIEXPORT void JNICALL Java_trinuki_menu_DsActivity_look(JNIEnv*, jclass, jint scale, jboolean smooth, jboolean edges, jboolean wide) {
+JNIEXPORT void JNICALL Java_trinuki_menu_DsActivity_look(JNIEnv*, jclass, jint scale, jboolean smooth, jboolean edges, jboolean wide, jint each) {
   by_itself = scale == 0, heavy_seconds = 0;
   const int shown = std::clamp(scale == 0 ? 2 : int(scale), 1, 4);
   ds::fineness = shown * (edges ? 2 : 1), ds::smooth_edges = edges, ds::smooth_textures = smooth, ds::side = wide ? ds::kSide : 0;
-  std::fprintf(stderr, "ds: 3D at %dx%s, textures %s, edges %s, %s\n", shown, by_itself ? " (automatic)" : "", smooth ? "smooth" : "as they are",
-               edges ? "smooth" : "as they are", wide ? "16:9" : "4:3");
+  ds::pictures_each = std::clamp(int(each), 0, ds::kMostPictures);
+  std::fprintf(stderr, "ds: 3D at %dx%s, textures %s, edges %s, %s, %d pictures a second%s\n", shown, by_itself ? " (automatic)" : "", smooth ? "smooth" : "as they are",
+               edges ? "smooth" : "as they are", wide ? "16:9" : "4:3", 60 * std::max(1, ds::pictures_each),
+               ds::pictures_each ? ", with pictures in between" : "");
 }
 
-JNIEXPORT jint JNICALL Java_trinuki_menu_DsActivity_finer(JNIEnv* env, jclass, jobject pixels) {
-  const ds::FinePicture& f = ds::fine_picture;
+// The last picture with its 3D as it is shown; `which`: of the ones in between, the last being the game's own. 0: none
+JNIEXPORT jint JNICALL Java_trinuki_menu_DsActivity_finer(JNIEnv* env, jclass, jobject pixels, jint which) {
+  if (which < 0 || which >= ds::solid_views) return 0;
+  const ds::FinePicture& f = ds::fine_pictures[size_t(which)];
   const size_t size = f.pixels.size() * 4;
   if (!f.screen || size > size_t(env->GetDirectBufferCapacity(pixels))) return 0;
   std::memcpy(env->GetDirectBufferAddress(pixels), f.pixels.data(), size);

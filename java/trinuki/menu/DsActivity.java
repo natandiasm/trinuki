@@ -38,6 +38,9 @@ import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.file.Files;
 import java.nio.file.StandardCopyOption;
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.TimeZone;
 
 // A DS game on the screen: the engine of nds/ gives a picture and its sound at a time; here they are shown and played, and
@@ -51,8 +54,8 @@ public final class DsActivity extends Activity implements GameMenu.Over, Surface
   // nds/android/player.cpp
   private static native String open(String rom, String module, String save, String seen, String log, long clock);
   private static native int picture(int buttons, int x, int y, ByteBuffer pixels, short[] sound);
-  private static native void look(int scale, boolean smooth, boolean edges, boolean wide);  // scale: of the 3D; 0: 2, and 1 where that is too heavy
-  private static native int finer(ByteBuffer pixels);         // the screen with 3D, finer: 4 * its scale + 1 for the upper, 2 for the lower; 0: none
+  private static native void look(int scale, boolean smooth, boolean edges, boolean wide, int each);  // scale: of the 3D; 0: 2, and 1 where that is too heavy
+  private static native int finer(ByteBuffer pixels, int which);  // the screen with 3D, finer, of each picture to show: 4 * its scale + 1 for the upper, 2 for the lower; 0: none
   private static native boolean keep();
 
   private static final Object ENGINE = new Object(); // held by whoever calls it
@@ -72,11 +75,18 @@ public final class DsActivity extends Activity implements GameMenu.Over, Surface
   private int pointer = -1;                              // the finger that is on it
 
   private final Object drawing = new Object();
-  private Bitmap next = Bitmap.createBitmap(WIDE, 2 * TALL, Bitmap.Config.ARGB_8888), shown = Bitmap.createBitmap(WIDE, 2 * TALL, Bitmap.Config.ARGB_8888);
-  private Bitmap nextFine, shownFine;                    // the screen with 3D, when it is finer than the console's
-  private int fineNext, fineShown;                       // (as `finer` says)
-  private volatile int look;                             // how the 3D is drawn: its scale, and 8 smooth textures, 16 smooth edges, 32 a wide view
-  private boolean fresh;                                 // `next` was not drawn yet
+  /** A picture to be shown, once it is its time. */
+  private static final class Shot {
+    final Bitmap both = Bitmap.createBitmap(WIDE, 2 * TALL, Bitmap.Config.ARGB_8888);
+    Bitmap fine;                                         // the screen with 3D, when it is better than the console's
+    int how;                                             // (as `finer` says)
+    long due;                                            // (as System.nanoTime)
+  }
+
+  private final ArrayDeque<Shot> ready = new ArrayDeque<>(), free = new ArrayDeque<>(); // (under `drawing`)
+  private volatile int painted;                          // how many were shown
+  private volatile int look;                             // how the 3D is drawn: its scale, and 8 smooth textures, 16 smooth edges, 32 a wide view, from 64 the pictures for each of the console's, or 0
+  private boolean again;                                 // the screens' places changed: the same picture once more
   private volatile RectF upper = new RectF(), lower = new RectF();
   private volatile boolean crisp;
   private Thread painter;
@@ -89,6 +99,7 @@ public final class DsActivity extends Activity implements GameMenu.Over, Surface
       finish();
       return;
     }
+    Settings.displayRate(getWindowManager().getDefaultDisplay());
     settings = Settings.of(this, new File(base, name));
     if (settings.value("turn").equals("on")) setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_FULL_USER);
     getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
@@ -118,13 +129,28 @@ public final class DsActivity extends Activity implements GameMenu.Over, Surface
     pad = Pads.read(settings.raw("pad"));
     crisp = settings.value("sharpen").equals("on");
     look = (settings.value("ds_scale").equals("auto") ? 0 : Integer.parseInt(settings.value("ds_scale")))
-        | (settings.value("ds_smooth").equals("on") ? 8 : 0) | (settings.value("ds_edges").equals("on") ? 16 : 0) | (settings.value("ds_wide").equals("on") ? 32 : 0);
+        | (settings.value("ds_smooth").equals("on") ? 8 : 0) | (settings.value("ds_edges").equals("on") ? 16 : 0) | (settings.value("ds_wide").equals("on") ? 32 : 0)
+        | (settings.value("ds_rate").equals("own") ? 0 : Integer.parseInt(settings.value("ds_rate")) / 60 * 64);
+    refresh();
     if (touch != null) touch.close();
     String controls = settings.value("touch");
     touch = controls.equals("off") ? null : new TouchControls(this, (buttons, x, y, cx, cy) -> fingers = buttons, new File(getExternalFilesDir(null), "touch-ds.txt"), controls,
         TouchControls.Console.DS, Integer.parseInt(settings.value("touch_size")) / 100f, Integer.parseInt(settings.value("touch_seen")) / 100f);
     if (paused != null) paused.bringToFront();
     arrange(screen.getWidth(), screen.getHeight());
+  }
+
+  // The display as fast as the pictures come; the system's choice when the game's own are enough
+  private void refresh() {
+    int each = Math.max(1, look / 64);
+    if (each > 1) GameActivity.refresh(this, String.valueOf(60 * each));
+    else if (getWindow().getAttributes().preferredDisplayModeId != 0) {
+      WindowManager.LayoutParams p = getWindow().getAttributes();
+      p.preferredDisplayModeId = 0;
+      getWindow().setAttributes(p);
+    }
+    Surface to = screen.getHolder().getSurface();
+    if (Build.VERSION.SDK_INT >= 30 && to != null && to.isValid()) to.setFrameRate((float) (PICTURES * each), Surface.FRAME_RATE_COMPATIBILITY_DEFAULT);
   }
 
   /** The two screens as large as they fit, in the middle. */
@@ -146,7 +172,7 @@ public final class DsActivity extends Activity implements GameMenu.Over, Surface
     synchronized (drawing) {
       upper = placed[0];
       lower = placed[1];
-      fresh = true;
+      again = true;
       drawing.notifyAll();
     }
   }
@@ -217,20 +243,33 @@ public final class DsActivity extends Activity implements GameMenu.Over, Surface
     Hint hint = Build.VERSION.SDK_INT >= 31 ? Hint.of(this) : null;
     ByteBuffer pixels = ByteBuffer.allocateDirect(WIDE * 2 * TALL * 4);
     ByteBuffer finer = null;
+    List<Shot> made = new ArrayList<>();
+    long last = 0, apart = 0;                            // when the last picture is shown, and how long
     int asked = -1;
     short[] samples = new short[8192];
     long due = System.nanoTime(), since = due;
-    int count = 0;
+    int count = painted;
     while (playing) {
       long before = System.nanoTime();
-      int at = touched, n, fine = 0, now3d = look, wide = (now3d & 32) != 0 ? Settings.DS_WIDE : WIDE;
+      int at = touched, n, now3d = look, wide = (now3d & 32) != 0 ? Settings.DS_WIDE : WIDE;
       synchronized (ENGINE) {
-        if (now3d != asked) look(now3d & 7, (now3d & 8) != 0, (now3d & 16) != 0, (now3d & 32) != 0);
+        if (now3d != asked) look(now3d & 7, (now3d & 8) != 0, (now3d & 16) != 0, (now3d & 32) != 0, now3d / 64);
         asked = now3d;
         n = picture(fingers | keys | sticks, at < 0 ? -1 : at & 255, at < 0 ? -1 : at >> 8, pixels, samples);
-        if ((now3d & ~8) != 1) { // (else the picture has all there is)
+        pixels.rewind();
+        made.clear();
+        if (n >= 0) made.add(shot(pixels));
+        if ((now3d & ~8) != 1 && n >= 0) { // (else the picture has all there is)
           if (finer == null) finer = ByteBuffer.allocateDirect(16 * Settings.DS_WIDE * TALL * 4);
-          fine = finer(finer);
+          for (int i = 0, how; (how = finer(finer, i)) != 0; ++i) {
+            if (i > 0) made.add(shot(pixels));
+            Shot s = made.get(i);
+            int w = wide * (how >> 2), h = TALL * (how >> 2);
+            if (s.fine == null || s.fine.getWidth() != w || s.fine.getHeight() != h) s.fine = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
+            finer.rewind();
+            s.fine.copyPixelsFromBuffer(finer);
+            s.how = how;
+          }
         }
       }
       if (hint != null) hint.took(System.nanoTime() - before);
@@ -238,17 +277,17 @@ public final class DsActivity extends Activity implements GameMenu.Over, Surface
         stop();
         break;
       }
-      pixels.rewind();
       synchronized (drawing) {
-        next.copyPixelsFromBuffer(pixels);
-        fineNext = fine;
-        if (fine != 0) {
-          int w = wide * (fine >> 2);
-          if (nextFine == null || nextFine.getWidth() != w || nextFine.getHeight() != TALL * (fine >> 2)) nextFine = Bitmap.createBitmap(w, TALL * (fine >> 2), Bitmap.Config.ARGB_8888);
-          finer.rewind();
-          nextFine.copyPixelsFromBuffer(finer);
+        long now = System.nanoTime(), whole = (long) (1e9 / PICTURES);
+        if (now3d < 64) last = 0;
+        for (Shot s : made) {
+          // evenly, one after another; a little faster than they come, so that they never pile up
+          long next = last + apart;
+          s.due = last == 0 || next < now || next > now + 2 * whole ? now : next;
+          last = s.due;
+          apart = whole / made.size() * 499 / 500;
+          ready.add(s);
         }
-        fresh = true;
         drawing.notifyAll();
       }
       // the sound sets the pace: its writes wait for room. Without it, or were it to take all, the clock does
@@ -260,12 +299,11 @@ public final class DsActivity extends Activity implements GameMenu.Over, Surface
       long now = System.nanoTime();
       due = Math.max(due + (long) (1e9 / PICTURES), now - 50_000_000L); // late: not caught up beyond that
       if (due - now > (sound == null ? 0 : 60_000_000L)) sleep(due - now);
-      ++count;
       if (now - since >= 1_000_000_000L) {
-        String rate = Math.round(count * 1e9 / (now - since)) + " FPS";
+        String rate = Math.round((painted - count) * 1e9 / (now - since)) + " FPS";
         main.post(() -> fps.setText(rate));
         since = now;
-        count = 0;
+        count = painted;
       }
     }
     if (sound != null) {
@@ -274,6 +312,19 @@ public final class DsActivity extends Activity implements GameMenu.Over, Surface
       sound.release();
     }
     if (hint != null) hint.close();
+  }
+
+  // One no longer shown, or new; when the drawing is late, the oldest that waits
+  private Shot shot(ByteBuffer pixels) {
+    Shot s;
+    synchronized (drawing) {
+      s = ready.size() >= 6 ? ready.poll() : free.poll();
+    }
+    if (s == null) s = new Shot();
+    pixels.rewind();
+    s.both.copyPixelsFromBuffer(pixels);
+    s.how = 0;
+    return s;
   }
 
   private static void sleep(long nanoseconds) {
@@ -323,7 +374,7 @@ public final class DsActivity extends Activity implements GameMenu.Over, Surface
   // ---- the drawing's thread ----
 
   @Override public void surfaceCreated(SurfaceHolder holder) {
-    if (Build.VERSION.SDK_INT >= 30) holder.getSurface().setFrameRate((float) PICTURES, Surface.FRAME_RATE_COMPATIBILITY_DEFAULT);
+    refresh();
     surface = true;
     painter = new Thread(() -> paint(holder), "ds picture");
     painter.start();
@@ -346,25 +397,32 @@ public final class DsActivity extends Activity implements GameMenu.Over, Surface
   private void paint(SurfaceHolder holder) {
     Paint p = new Paint();
     Rect one = new Rect(0, 0, WIDE, TALL), two = new Rect(0, TALL, WIDE, 2 * TALL);
+    Shot now = null;
     while (true) {
       RectF up, low;
+      boolean once = false;
       synchronized (drawing) {
-        while (surface && !fresh)
+        while (surface && !(again && now != null)) {
+          long left = ready.isEmpty() ? 0 : ready.peek().due - System.nanoTime();
+          if (!ready.isEmpty() && left <= 0) break;
           try {
-            drawing.wait();
+            if (left == 0) drawing.wait();
+            else drawing.wait(left / 1_000_000, (int) (left % 1_000_000));
           } catch (InterruptedException e) {
             return;
           }
-        if (!surface) return;
-        fresh = false;
-        shown.eraseColor(Color.BLACK);
-        new Canvas(shown).drawBitmap(next, 0, 0, null);
-        fineShown = fineNext;
-        if (fineShown != 0) {
-          if (shownFine == null || shownFine.getWidth() != nextFine.getWidth() || shownFine.getHeight() != nextFine.getHeight()) shownFine = Bitmap.createBitmap(nextFine.getWidth(), nextFine.getHeight(), Bitmap.Config.ARGB_8888);
-          shownFine.eraseColor(Color.BLACK);
-          new Canvas(shownFine).drawBitmap(nextFine, 0, 0, null);
         }
+        if (!surface) {
+          if (now != null) free.add(now);
+          return;
+        }
+        while (!ready.isEmpty() && ready.peek().due <= System.nanoTime()) { // (late: the newest of those whose time came)
+          if (now != null) free.add(now);
+          now = ready.poll();
+          once = true;
+        }
+        if (once) ++painted;
+        again = false;
         up = upper;
         low = lower;
       }
@@ -381,14 +439,14 @@ public final class DsActivity extends Activity implements GameMenu.Over, Surface
         for (int i = 0; i < 2; ++i) {
           RectF to = i == 0 ? up : low;
           if (to.isEmpty()) continue;
-          boolean finer = (fineShown & 3) == i + 1;
+          boolean better = (now.how & 3) == i + 1;
           // a picture and its place may not be of the same width: the wide view is only for the top screen
-          float across = finer ? (float) shownFine.getWidth() * TALL / shownFine.getHeight() : WIDE, room = to.width() * TALL / to.height();
-          if (across > room + 1) c.drawBitmap(shownFine, middle(shownFine, room / across), to, p);
+          float across = better ? (float) now.fine.getWidth() * TALL / now.fine.getHeight() : WIDE, room = to.width() * TALL / to.height();
+          if (across > room + 1) c.drawBitmap(now.fine, middle(now.fine, room / across), to, p);
           else {
             RectF inside = new RectF(to);
             if (across < room - 1) inside.inset(to.width() * (1 - across / room) / 2, 0);
-            c.drawBitmap(finer ? shownFine : shown, finer ? null : i == 0 ? one : two, inside, p);
+            c.drawBitmap(better ? now.fine : now.both, better ? null : i == 0 ? one : two, inside, p);
           }
         }
       } finally {

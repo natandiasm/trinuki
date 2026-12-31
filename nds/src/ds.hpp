@@ -171,7 +171,13 @@ struct FinePicture {
   int scale = 1, wide = 256;     // the points across; more than 256 with a wider view
   std::vector<uint32_t> pixels;  // wide * scale by 192 * scale
 };
-extern FinePicture fine_picture;
+// More pictures than the game makes, by moving its 3D part of the way from one to the next. For each picture of the
+// console: 0 none more, 1 to 4 pictures (60 to 240 a second). The 3D is then shown up to a picture of the game later
+constexpr int kMostPictures = 4;
+extern int pictures_each;
+extern int solid_views;  // the last picture's: 1 when nothing moves
+extern std::array<const std::vector<uint32_t>*, kMostPictures> solid_view;
+extern std::array<FinePicture, kMostPictures> fine_pictures;  // `solid_views` of them
 void solid_reset();
 void solid_command(uint32_t at, uint32_t value);
 uint32_t solid_status();
