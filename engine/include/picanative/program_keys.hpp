@@ -16,7 +16,10 @@ public:
   // unit.key made right, if it is not
   void find(const pica::ShaderUnit& unit) {
     if (!unit.key_stale) return;
-    const uint64_t sum = summed(unit);
+    // a game that names another entry point of the same program, the usual change, has the same words: not summed again
+    const bool same = last_sum_ && last_.program == unit.program && last_.descriptors == unit.descriptors;
+    const uint64_t sum = same ? last_sum_ : summed(unit);
+    if (!same) last_.program = unit.program, last_.descriptors = unit.descriptors, last_sum_ = sum;
     for (size_t i = 0; i < known_.size(); ++i) {
       const Known& k = *known_[i];
       if (k.sum != sum || k.entry_point != unit.entry_point || k.program != unit.program || k.descriptors != unit.descriptors) continue;
@@ -40,7 +43,7 @@ private:
   };
   static uint64_t summed(const pica::ShaderUnit& unit) {
     // four sums side by side, two words at a time
-    uint64_t s[4] = {1, 2, 3, unit.entry_point};
+    uint64_t s[4] = {1, 2, 3, 4}; // (the entry point is compared on its own)
     const auto add = [&s](const auto& words) {
       const auto* at = reinterpret_cast<const uint8_t*>(words.data());
       for (size_t i = 0; i + 32 <= sizeof words; i += 32)
@@ -55,6 +58,11 @@ private:
     return s[0] ^ s[1] * 3 ^ s[2] * 5 ^ s[3] * 7;
   }
   std::vector<std::unique_ptr<Known>> known_;
+  struct Words {
+    decltype(pica::ShaderUnit::program) program;
+    decltype(pica::ShaderUnit::descriptors) descriptors;
+  } last_; // the words last summed, and their sum (0: none yet)
+  uint64_t last_sum_ = 0;
 };
 
 } // namespace picanative::shadergen
