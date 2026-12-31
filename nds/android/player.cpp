@@ -169,6 +169,9 @@ JNIEXPORT jint JNICALL Java_trinuki_menu_DsActivity_picture(JNIEnv* env, jclass,
     if (heavy_seconds == 3 && by_itself && ds::fineness > 1) {
       ds::fineness = 1, ds::smooth_edges = false, heavy_seconds = 0;
       std::fprintf(stderr, "ds: the 3D goes to the console's own resolution: too heavy for this device\n");
+    } else if (heavy_seconds == 3 && ds::round_models) {
+      ds::round_models = false, heavy_seconds = 0;
+      std::fprintf(stderr, "ds: the models are no longer rounder: too heavy for this device\n");
     } else if (heavy_seconds == 3 && ds::pictures_each > 1) {  // the game's own speed comes first
       --ds::pictures_each, heavy_seconds = 0;
       std::fprintf(stderr, "ds: only %d pictures a second: more are too heavy for this device\n", 60 * ds::pictures_each);
@@ -187,15 +190,15 @@ JNIEXPORT jint JNICALL Java_trinuki_menu_DsActivity_picture(JNIEnv* env, jclass,
   return n;
 }
 
-JNIEXPORT void JNICALL Java_trinuki_menu_DsActivity_look(JNIEnv*, jclass, jint scale, jboolean smooth, jboolean edges, jboolean wide, jint each, jboolean gpu) {
+JNIEXPORT void JNICALL Java_trinuki_menu_DsActivity_look(JNIEnv*, jclass, jint scale, jboolean smooth, jboolean edges, jboolean round, jboolean wide, jint each, jboolean gpu) {
   by_itself = scale == 0, heavy_seconds = slow_chip_seconds = 0;
   const int shown = std::clamp(scale == 0 ? 2 : int(scale), 1, 4);
   // the graphics chip draws it at any size; what is left to the processor is what the game reads back
   ds::to_gpu = gpu, ds::gpu_scale = scale == 0 ? 4 : shown;
-  ds::fineness = gpu ? 1 : shown * (edges ? 2 : 1), ds::smooth_edges = edges, ds::smooth_textures = smooth, ds::side = wide ? ds::kSide : 0;
+  ds::fineness = gpu ? 1 : shown * (edges ? 2 : 1), ds::smooth_edges = edges, ds::smooth_textures = smooth, ds::round_models = round, ds::side = wide ? ds::kSide : 0;
   ds::pictures_each = std::clamp(int(each), 0, ds::kMostPictures);
-  std::fprintf(stderr, "ds: 3D at %dx%s by the %s, textures %s, edges %s, %s, %d pictures a second%s\n", gpu ? ds::gpu_scale : shown, by_itself ? " (automatic)" : "", gpu ? "graphics chip" : "processor", smooth ? "smooth" : "as they are",
-               edges ? "smooth" : "as they are", wide ? "16:9" : "4:3", 60 * std::max(1, ds::pictures_each),
+  std::fprintf(stderr, "ds: 3D at %dx%s by the %s, textures %s, edges %s, models %s, %s, %d pictures a second%s\n", gpu ? ds::gpu_scale : shown, by_itself ? " (automatic)" : "", gpu ? "graphics chip" : "processor", smooth ? "smooth" : "as they are",
+               edges ? "smooth" : "as they are", round ? "rounder" : "as they are", wide ? "16:9" : "4:3", 60 * std::max(1, ds::pictures_each),
                ds::pictures_each ? ", with pictures in between" : "");
 }
 

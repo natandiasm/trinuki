@@ -58,7 +58,7 @@ public final class DsActivity extends Activity implements GameMenu.Over, Surface
   // nds/android/player.cpp
   private static native String open(String rom, String module, String save, String seen, String log, long clock);
   private static native int picture(int buttons, int x, int y, ByteBuffer pixels, short[] sound);
-  private static native void look(int scale, boolean smooth, boolean edges, boolean wide, int each, boolean gpu);  // scale: of the 3D; 0: 4 by the graphics chip, else 2, and 1 where that is too heavy
+  private static native void look(int scale, boolean smooth, boolean edges, boolean round, boolean wide, int each, boolean gpu);  // scale: of the 3D; 0: 4 by the graphics chip, else 2, and 1 where that is too heavy
   private static native long take(int which);                 // of the pictures to show, for the graphics chip; 0: no more
   private static native void giveBack(long picture);
   private static native boolean openGpu(Surface surface);
@@ -99,7 +99,7 @@ public final class DsActivity extends Activity implements GameMenu.Over, Surface
 
   private final ArrayDeque<Shot> ready = new ArrayDeque<>(), free = new ArrayDeque<>(); // (under `drawing`)
   private volatile int painted;                          // how many were shown
-  private volatile int look;                             // how the 3D is drawn: its scale, and 8 smooth textures, 16 smooth edges, 32 a wide view, from 64 the pictures for each of the console's, or 0
+  private volatile int look;                             // how the 3D is drawn: its scale, and 8 smooth textures, 16 smooth edges, 32 a wide view, 64 rounder models, from 128 the pictures for each of the console's, or 0
   private volatile boolean gpu;                          // the graphics chip draws the 3D
   private boolean again;                                 // the screens' places changed: the same picture once more
   private volatile RectF upper = new RectF(), lower = new RectF();
@@ -152,7 +152,7 @@ public final class DsActivity extends Activity implements GameMenu.Over, Surface
     filter = pixels.equals("smooth") ? SMOOTH : pixels.equals("raw") ? RAW : EVEN;
     look = (settings.value("ds_scale").equals("auto") ? 0 : Integer.parseInt(settings.value("ds_scale")))
         | (settings.value("ds_smooth").equals("on") ? 8 : 0) | (settings.value("ds_edges").equals("on") ? 16 : 0) | (settings.value("ds_wide").equals("on") ? 32 : 0)
-        | (settings.value("ds_rate").equals("own") ? 0 : Integer.parseInt(settings.value("ds_rate")) / 60 * 64);
+        | (settings.value("ds_rate").equals("own") ? 0 : Integer.parseInt(settings.value("ds_rate")) / 60 * 128) | (settings.value("ds_round").equals("on") ? 64 : 0);
     refresh();
     if (touch != null) touch.close();
     String controls = settings.value("touch");
@@ -276,7 +276,7 @@ public final class DsActivity extends Activity implements GameMenu.Over, Surface
       long before = System.nanoTime();
       int at = touched, n, now3d = look, wide = (now3d & 32) != 0 ? Settings.DS_WIDE : WIDE;
       synchronized (ENGINE) {
-        if (now3d != asked || byGpu != gpu) look(now3d & 7, (now3d & 8) != 0, (now3d & 16) != 0, (now3d & 32) != 0, now3d / 64, byGpu = gpu);
+        if (now3d != asked || byGpu != gpu) look(now3d & 7, (now3d & 8) != 0, (now3d & 16) != 0, (now3d & 64) != 0, (now3d & 32) != 0, now3d / 128, byGpu = gpu);
         asked = now3d;
         n = picture(fingers | keys | sticks | (folded - before > 0 ? FOLDED : 0), at < 0 ? -1 : at & 255, at < 0 ? -1 : at >> 8, pixels, samples);
         pixels.rewind();

@@ -21,7 +21,7 @@ final class Settings {
 
   // what the engine takes during a game (patches/ctrnative-game-menu.patch), and what the app itself draws over it
   private static final List<String> LIVE = Arrays.asList("show_fps", "touch", "touch_size", "touch_seen", "scale", "ssaa", "fps",
-      "texture_upscale", "anisotropy", "layout", "swap", "sharpen", "lcd", "scanlines", "stereo", "ds_scale", "ds_smooth", "ds_edges", "ds_wide", "ds_rate", "ds_pixels", "ds_mic");
+      "texture_upscale", "anisotropy", "layout", "swap", "sharpen", "lcd", "scanlines", "stereo", "ds_scale", "ds_smooth", "ds_edges", "ds_round", "ds_wide", "ds_rate", "ds_pixels", "ds_mic");
 
   static final class Option {
     final String key, name, over;
@@ -67,6 +67,8 @@ final class Settings {
         "Blends the large squares of the textures of a DS game's 3D. Off shows them as the console did."),
     new Option("ds_edges", "Smooth edges (DS)", 0, NO_YES, OFF_ON,
         "Draws a DS game's 3D twice as fine, then scales it down: no more jagged edges. Heavier."),
+    new Option("ds_round", "Rounder models (DS)", 0, NO_YES, OFF_ON,
+        "Rounds the corners of a DS game's characters and objects, in games that light them in 3D. Others stay as they are. New: small faults may show. Heavier."),
     new Option("ds_rate", "Frame rate (DS)", 0, v("own", "60", "120"), v("As the game", "60 FPS", "120 FPS"),
         "Makes a DS game's 3D move more smoothly, with frames in between its own. The game keeps its speed. Its picture comes a little later, and small faults may show. 2D games stay as they are."),
     new Option("ds_wide", "Wide view (DS)", 0, NO_YES, v("Off", "16:9"),
@@ -211,7 +213,7 @@ final class Settings {
   }
 
   // what a DS game has of them
-  private static final List<String> DS = Arrays.asList("show_fps", "touch", "touch_size", "touch_seen", "pad", "layout", "turn", "ds_pixels", "ds_scale", "ds_smooth", "ds_edges", "ds_wide", "ds_rate", "ds_gpu", "ds_mic");
+  private static final List<String> DS = Arrays.asList("show_fps", "touch", "touch_size", "touch_seen", "pad", "layout", "turn", "ds_pixels", "ds_scale", "ds_smooth", "ds_edges", "ds_round", "ds_wide", "ds_rate", "ds_gpu", "ds_mic");
 
   /** The rows shown: the small screen's four only with the custom layout. ds: for a DS game; null: for all games. */
   List<Option> visibleOnes(Boolean ds) {

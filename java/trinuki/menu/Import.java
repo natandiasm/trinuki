@@ -66,12 +66,7 @@ abstract class Import {
     case CIA: return Cia.open(f, keys);
     case HOMEBREW: return Homebrew.of3dsx(f, name);
     case ELF: return Homebrew.ofElf(f, name);
-    case DS: {
-      ByteBuffer h = f.chunk(0, 0x200);
-      for (int part : new int[] {0x20, 0x30}) if (Source.u32(h, part) + Source.u32(h, part + 12) > f.size()) throw new Refused(Refused.CUT);
-      if (h.get(0x12) == 3) forDsi(f);
-      return new Copy(f);
-    }
+    case DS: return ds(f);
     case PACKED:
       if (depth > 1) break;
       return open(new Zstd.Seekable(f), name, keys, 2);
@@ -82,6 +77,13 @@ abstract class Import {
       throw new Refused(foreign(f));
     }
     throw new Refused(OTHER);
+  }
+
+  private static Import ds(Source f) throws IOException {
+    ByteBuffer h = f.chunk(0, 0x200);
+    for (int part : new int[] {0x20, 0x30}) if (Source.u32(h, part) + Source.u32(h, part + 12) > f.size()) throw new Refused(Refused.CUT);
+    if (h.get(0x12) == 3) forDsi(f);
+    return new Copy(f);
   }
 
   /** A game for the DSi alone: the longer header, and two programs more. A part of what is in a cartridge or a download is
@@ -173,7 +175,7 @@ abstract class Import {
     if (category >>> 16 != 4) return null;
     if ((category & 0xFFFF) == 0x000E) return new Refused("This is a game's update, not the game. Add the game itself: updates are not used yet.");
     if ((category & 0xFFFF) == 0x008C) return new Refused("This is a game's extra content (DLC), not the game. Add the game itself: extra content is not used yet.");
-    if ((category & 0x8000) != 0) return new Refused("This is DSiWare packed for the 3DS. Add the game's own .nds file instead.");
+    if ((category & 0x8000) != 0 && (category & 0xFFFF) != 0x8004) return new Refused("This is a part of the DSi itself, not a game."); // 8004: a DSi download
     return null;
   }
 
@@ -331,6 +333,7 @@ abstract class Import {
         }
         if (size < 0x200) throw new Refused(Refused.DAMAGED);
         Source raw = new Source.Part(f, at, size);
+        if (isDs(raw.chunk(0, 0x200))) return ds(raw); // a DSi download, as a 3DS installs it
         if ((type & 1) == 0 || Source.magic(raw.chunk(0x100, 4), 0, "NCCH")) return Ncch.open(raw, keys); // the second: decrypted, the mark left
         ByteBuffer k = f.chunk(ticketAt, (int) ticket).order(ByteOrder.BIG_ENDIAN);
         int inner = signed(k);
@@ -341,9 +344,11 @@ abstract class Import {
         byte[] key = new byte[16];
         new Source.Cbc(new Source.Part(f, ticketAt + inner + 0x7F, 16), keys.ofTitles(which), iv).read(0, key, 0, 16);
         Source.Cbc content = new Source.Cbc(raw, key, new byte[16]); // index 0: a start of zeros
-        if (!Source.magic(content.chunk(0x100, 4), 0, "NCCH"))
+        boolean ds = isDs(content.chunk(0, 0x200));
+        if (!ds && !Source.magic(content.chunk(0x100, 4), 0, "NCCH"))
           throw new Refused.Keys("The keys you added do not open this file: they are not the right ones, or the file is damaged. Choose the aes_keys.txt of your own console.");
-        return Ncch.open(new Checked(content, Arrays.copyOfRange(t.array(), r + 0x10, r + 0x30)), keys);
+        Source checked = new Checked(content, Arrays.copyOfRange(t.array(), r + 0x10, r + 0x30));
+        return ds ? ds(checked) : Ncch.open(checked, keys);
       }
       throw new Refused("There is no game in this .cia: it holds only other content.");
     }

@@ -17,7 +17,7 @@ namespace ds {
 std::array<uint32_t, 256 * 192> solid;  // 5 bits a color, red lowest; the opacity (0 to 31) from bit 16
 std::vector<uint32_t> solid_fine;
 int fineness = 1;
-bool smooth_textures, smooth_edges;
+bool smooth_textures, smooth_edges, round_models;
 int side;
 int pictures_each;
 int solid_views = 1;
@@ -47,7 +47,9 @@ struct Corner {
 struct Polygon {
   uint32_t attributes, texture, palette;
   int count, top, bottom;  // (in points)
+  int first, last;         // the same, of what it is a piece of: they say which is drawn before which
   bool see_through;
+  bool piece = false;
   Corner corners[10];
 };
 struct Figure {  // a polygon as the game sent it, nothing cut off yet
@@ -57,12 +59,23 @@ struct Figure {  // a polygon as the game sent it, nothing cut off yet
   Vertex corners[4];
   uint64_t model;  // the same from one picture to the next, unless the game makes its points anew
 };
+struct Turned {  // a corner before it is seen, for the way its surface bends
+  std::array<float, 3> at, normal;
+  bool lit;        // its color comes from its normal
+  int projection;  // which of `projections`
+};
+struct Bow {  // how far a figure's curve is from it, across, down and in w, at the points between its corners
+  struct Part { std::array<float, 3> sides[3][2], middle; } parts[2];
+};
 struct Scene {
   std::vector<Figure> figures;
-  std::vector<Matrix> matrices;
+  std::vector<Matrix> matrices, projections;
+  std::vector<std::array<Turned, 4>> turned;  // only for rounder models: of each figure; and which of `bows`, or -1
+  std::vector<int> bow;
+  std::vector<Bow> bows;
   int screen = -1;   // where it was shown: 1 the upper; and since which picture
   int64_t from = 0;
-  void clear() { figures.clear(), matrices.clear(); }
+  void clear() { figures.clear(), matrices.clear(), projections.clear(), turned.clear(), bow.clear(), bows.clear(); }
 };
 
 // ---- what the commands change
@@ -78,6 +91,7 @@ uint8_t light_color[4][3], diffuse[3], ambient[3], specular[3], emission[3], shi
 bool shine_table;
 int figure, corners;
 Vertex pending[4];
+Turned pending_turned[4], turned_now;
 bool strip_odd;
 int view[4];
 int32_t test_position[4];
@@ -160,6 +174,7 @@ void set_normal(uint32_t v) {
   }
   int32_t t[3];
   turn(n, t);
+  turned_now.normal = {float(t[0]), float(t[1]), float(t[2])}, turned_now.lit = attributes & 15;
   int32_t sum[3] = {emission[0] << 12, emission[1] << 12, emission[2] << 12};
   for (int l = 0; l < 4; ++l) {
     if (!(attributes >> l & 1)) continue;
@@ -197,6 +212,7 @@ int cut(Vertex* v, int n, int axis, int sign, int64_t more = 256) {
   Vertex out[10];
   int m = 0;
   const auto inside = [&](const Vertex& a) { return a.at[3] * more - int64_t(sign) * a.at[axis] * 256; };
+  if (std::all_of(v, v + n, [&](const Vertex& a) { return inside(a) >= 0; })) return n;
   for (int i = 0; i < n; ++i) {
     const Vertex &a = v[i], &b = v[(i + 1) % n];
     const int64_t da = inside(a), db = inside(b);
@@ -260,22 +276,198 @@ bool fit(const Figure& f, Polygon& p) {
     c.s = float(v[i].s) * c.w, c.t = float(v[i].t) * c.w;
     p.top = std::min(p.top, c.y >> 8), p.bottom = std::max(p.bottom, c.y >> 8);
   }
+  p.first = p.top, p.last = p.bottom;
   return true;
 }
 
-void finish(const Vertex* from, int n) {
+// ---- rounder models: a surface lit by normals says how it bends. Each of its polygons becomes a curved patch (PN triangles,
+// Vlachos and others, 2001) made of small ones. Only where they are on the screen changes: how deep they are does not, so
+// what lies on a surface, as an eye on a face, stays on it.
+// The idea of doing so to a DS game, and of leaving hard edges as they are, is SM64DS DX's (MIT)
+constexpr int kPieces = 3;  // of each side
+
+using Three = std::array<float, 3>;
+Three operator-(const Three& a, const Three& b) { return {a[0] - b[0], a[1] - b[1], a[2] - b[2]}; }
+Three operator*(const Three& a, float k) { return {a[0] * k, a[1] * k, a[2] * k}; }
+float along(const Three& a, const Three& b) { return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]; }
+Three across(const Three& a, const Three& b) { return {a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]}; }
+bool make_unit(Three& v) {
+  const float l = std::sqrt(along(v, v));
+  if (l < 1e-6f) return false;
+  v = v * (1 / l);
+  return true;
+}
+
+// Corners that are at one place are one, whatever strip or bone they came from
+class Places {
+ public:
+  void clear() { all_.clear(), first_.clear(); }
+  int of(const Three& p) {
+    constexpr float kCell = 32, kNear = 4;
+    int from[3], to[3];
+    for (size_t i = 0; i < 3; ++i) from[i] = int(std::floor((p[i] - kNear) / kCell)), to[i] = int(std::floor((p[i] + kNear) / kCell));
+    for (int x = from[0]; x <= to[0]; ++x)
+      for (int y = from[1]; y <= to[1]; ++y)
+        for (int z = from[2]; z <= to[2]; ++z)
+          if (const auto it = first_.find(key(x, y, z)); it != first_.end())
+            for (int i = it->second; i >= 0; i = all_[size_t(i)].next) {
+              const Three d = all_[size_t(i)].at - p;
+              if (std::fabs(d[0]) <= kNear && std::fabs(d[1]) <= kNear && std::fabs(d[2]) <= kNear) return i;
+            }
+    const int n = int(all_.size());
+    const auto [it, added] = first_.try_emplace(key(int(std::floor(p[0] / kCell)), int(std::floor(p[1] / kCell)), int(std::floor(p[2] / kCell))), n);
+    all_.push_back({p, added ? -1 : it->second}), it->second = n;
+    return n;
+  }
+
+ private:
+  static uint64_t key(int x, int y, int z) { return uint64_t(uint32_t(x) & 0x1FFFFF) | uint64_t(uint32_t(y) & 0x1FFFFF) << 21 | uint64_t(uint32_t(z) & 0x1FFFFF) << 42; }
+  struct One { Three at; int next; };
+  std::vector<One> all_;
+  std::unordered_map<uint64_t, int> first_;
+};
+
+// Finds how the figures of a scene bend
+void find_bows(Scene& scene) {
+  scene.bows.clear(), scene.bow.assign(scene.figures.size(), -1);
+  if (scene.turned.size() != scene.figures.size()) return;  // it was asked for midway
+  struct Side { int users; float bends; Three normal[2]; };  // an edge, by the corners it goes between
+  struct Known { int at[4]; Three normal[4]; bool can; };
+  static Places places;
+  static std::vector<Known> known;
+  static std::unordered_map<uint64_t, Side> sides;
+  places.clear(), sides.clear(), known.resize(scene.figures.size());
+  const auto side_of = [](int a, int b) { return uint64_t(uint32_t(std::min(a, b))) << 32 | uint32_t(std::max(a, b)); };
+  for (size_t i = 0; i < scene.figures.size(); ++i) {
+    const Figure& f = scene.figures[i];
+    const auto& t = scene.turned[i];
+    Known& k = known[i];
+    k.can = f.deep && (f.attributes >> 4 & 3) != 3 && f.attributes >> 16 & 31;
+    if (!f.deep) continue;
+    for (int c = 0; c < f.count; ++c) k.at[c] = places.of(t[size_t(c)].at), k.normal[c] = t[size_t(c)].normal, k.can = k.can && t[size_t(c)].lit && f.corners[c].at[3] > 64 && make_unit(k.normal[c]);
+    float bends[4] = {};
+    Three face = across(t[1].at - t[0].at, t[2].at - t[0].at);
+    if (f.count == 4) face = face - across(t[3].at - t[0].at, t[2].at - t[0].at);
+    if (k.can = k.can && make_unit(face); k.can)  // a box lit as if it were a ball stays a box
+      for (int c = 0; c < f.count; ++c) bends[c] = std::clamp((std::fabs(along(k.normal[c], face)) - 0.55f) * 6, 0.f, 1.f);
+    for (int c = 0; c < f.count; ++c) {
+      int a = c, b = (c + 1) % f.count;
+      if (k.at[a] > k.at[b]) std::swap(a, b);
+      const auto [it, added] = sides.try_emplace(side_of(k.at[a], k.at[b]), Side{0, 1, {k.normal[a], k.normal[b]}});
+      Side& s = it->second;
+      ++s.users, s.bends = k.can ? std::min({s.bends, bends[a], bends[b]}) : 0;
+      if (!added && s.bends > 0)  // a hard edge, or a seam, stays straight
+        for (const auto& [mine, its] : {std::pair(k.normal[a], s.normal[0]), std::pair(k.normal[b], s.normal[1])})
+          if (along(mine, its) < 0.995f) s.bends = 0;
+    }
+  }
+  for (size_t i = 0; i < scene.figures.size(); ++i) {
+    const Figure& f = scene.figures[i];
+    const Known& k = known[i];
+    if (!k.can) continue;
+    const auto& t = scene.turned[i];
+    const Matrix& eye = scene.projections[size_t(t[0].projection)];
+    // how far the point a third of the way from a to b goes, on the screen's scale; 0: too little to be seen
+    const auto pull = [&](int a, int b, bool inside) {
+      const Side* s = inside ? nullptr : &sides[side_of(k.at[a], k.at[b])];
+      if (s && (s->users < 2 || s->bends <= 0)) return Three{0, 0, 0};
+      const Three& n = s ? s->normal[k.at[a] > k.at[b]] : k.normal[a];
+      const Three d = n * (-along(t[size_t(b)].at - t[size_t(a)].at, n) / 3 * (s ? s->bends : 1));
+      Three out;
+      for (size_t j = 0; j < 3; ++j) {
+        const size_t to = j == 2 ? 3 : j;
+        out[j] = (d[0] * float(eye[to]) + d[1] * float(eye[4 + to]) + d[2] * float(eye[8 + to])) / 4096;
+      }
+      const float least = float(std::min(f.corners[a].at[3], f.corners[b].at[3])) / 4096;
+      return std::fabs(out[0]) + std::fabs(out[1]) + std::fabs(out[2]) < least ? Three{0, 0, 0} : out;
+    };
+    Bow bow;
+    bool any = false;
+    for (int n = 0; n < f.count - 2; ++n) {
+      const int corner[3] = {0, 1 + n, 2 + n};
+      Bow::Part& p = bow.parts[n];
+      p.middle = {0, 0, 0};
+      for (int s = 0; s < 3; ++s) {
+        const int a = corner[s], b = corner[(s + 1) % 3];
+        const bool inside = f.count == 4 && (n ? s == 0 : s == 2);  // where a square is cut in two
+        p.sides[s][0] = pull(a, b, inside), p.sides[s][1] = pull(b, a, inside);
+        for (size_t j = 0; j < 3; ++j) {
+          p.middle[j] += (p.sides[s][0][j] + p.sides[s][1][j]) / 4;
+          any = any || (!inside && (p.sides[s][0][j] != 0 || p.sides[s][1][j] != 0));
+        }
+      }
+    }
+    if (any) scene.bow[i] = int(scene.bows.size()), scene.bows.push_back(bow);
+  }
+}
+
+// The small ones of a figure that bends. Whether any is seen
+bool add_pieces(const Figure& f, const Bow& bow, std::vector<Polygon>& out) {
+  Polygon whole;
+  const bool seen = fit(f, whole);
+  const size_t before = out.size();
+  Figure piece = f;
+  piece.count = 3;
+  for (int n = 0; n < f.count - 2; ++n) {
+    const Vertex* const corner[3] = {&f.corners[0], &f.corners[1 + n], &f.corners[2 + n]};
+    const Bow::Part& p = bow.parts[n];
+    Vertex points[kPieces + 1][kPieces + 1];
+    for (int y = 0; y <= kPieces; ++y)
+      for (int x = 0; x + y <= kPieces; ++x) {
+        Vertex& v = points[y][x];
+        if (!x && !y) v = *corner[0];
+        else if (x == kPieces) v = *corner[1];
+        else if (y == kPieces) v = *corner[2];
+        else {
+          const float part[3] = {float(kPieces - x - y) / kPieces, float(x) / kPieces, float(y) / kPieces};
+          const auto mix = [&](auto of) { return float(of(*corner[0])) * part[0] + float(of(*corner[1])) * part[1] + float(of(*corner[2])) * part[2]; };
+          Three off = p.middle * (6 * part[0] * part[1] * part[2]);
+          for (int s = 0; s < 3; ++s) {
+            const float a = part[s], b = part[(s + 1) % 3];
+            for (size_t j = 0; j < 3; ++j) off[j] += 3 * a * b * (a * p.sides[s][0][j] + b * p.sides[s][1][j]);
+          }
+          const float w = mix([](const Vertex& c) { return c.at[3]; }), bent = w + off[2], by = bent > 1 ? w / bent : 1;
+          v.at[0] = int32_t(std::lround((mix([](const Vertex& c) { return c.at[0]; }) + off[0]) * by));
+          v.at[1] = int32_t(std::lround((mix([](const Vertex& c) { return c.at[1]; }) + off[1]) * by));
+          v.at[2] = int32_t(std::lround(mix([](const Vertex& c) { return c.at[2]; }))), v.at[3] = int32_t(std::lround(w));
+          for (int i = 0; i < 3; ++i) v.color[i] = int32_t(std::lround(mix([i](const Vertex& c) { return c.color[i]; })));
+          v.s = int32_t(std::lround(mix([](const Vertex& c) { return c.s; }))), v.t = int32_t(std::lround(mix([](const Vertex& c) { return c.t; })));
+        }
+      }
+    const auto add = [&](const Vertex& a, const Vertex& b, const Vertex& c) {
+      piece.corners[0] = a, piece.corners[1] = b, piece.corners[2] = c;
+      Polygon& made_one = out.emplace_back();
+      if (!fit(piece, made_one)) return out.pop_back();
+      made_one.piece = true;
+      if (seen) made_one.first = whole.first, made_one.last = whole.last;  // drawn when the whole would be
+    };
+    for (int y = 0; y < kPieces; ++y)
+      for (int x = 0; x + y < kPieces; ++x) {
+        add(points[y][x], points[y][x + 1], points[y + 1][x]);
+        if (x + y < kPieces - 1) add(points[y][x + 1], points[y + 1][x + 1], points[y + 1][x]);
+      }
+  }
+  return out.size() > before;
+}
+
+void finish(const Vertex* from, const Turned* turned, int n) {
   if (made.size() >= 2048 || vertices_made + n > 6144) return;
   Figure f;
   f.attributes = attributes, f.texture = texture, f.palette = palette, f.count = n, f.beyond = sees_wider() ? ds::side : 0;
   std::copy(view, view + 4, f.view), std::copy(from, from + n, f.corners);
   if (Polygon p; fit(f, p)) vertices_made += p.count, made.push_back(p);
-  if (!pictures_each || scene_made.figures.size() >= 8192) return;
+  if (!(pictures_each || round_models) || scene_made.figures.size() >= 8192) return;
   const Matrix& m = clip_matrix();
   if (matrix_kept != matrix_number) scene_made.matrices.push_back(m), matrix_kept = matrix_number;
   f.matrix = int(scene_made.matrices.size()) - 1, f.deep = m[3] || m[7] || m[11];
   f.model = uint64_t(n) << 32 | (texture >> 20 & 0x3FF);  // (the picture on it may change)
   for (int i = 0; i < n; ++i) f.model = (f.model ^ f.corners[i].model) * 0x9E3779B97F4A7C15u, f.model ^= f.model >> 29;
   scene_made.figures.push_back(f);
+  if (!round_models) return;
+  if (scene_made.projections.empty() || scene_made.projections.back() != projection) scene_made.projections.push_back(projection);
+  auto& t = scene_made.turned.emplace_back();
+  std::copy(turned, turned + n, t.begin());
+  t[0].projection = int(scene_made.projections.size()) - 1;
 }
 
 void vertex() {
@@ -290,27 +482,33 @@ void vertex() {
   for (int i = 0; i < 3; ++i) v.color[i] = color_now[i] ? int32_t(color_now[i] * 2 + 1) : 0;
   v.s = tex_s, v.t = tex_t;
   v.model = uint64_t(uint16_t(last[0])) | uint64_t(uint16_t(last[1])) << 16 | uint64_t(uint16_t(last[2])) << 32;
+  if (round_models) {
+    Turned& t = pending_turned[corners] = turned_now;
+    for (size_t j = 0; j < 3; ++j) t.at[j] = float((double(last[0]) * position[j] + double(last[1]) * position[4 + j] + double(last[2]) * position[8 + j]) / 4096 + position[12 + j]);
+  }
   pending[corners++] = v;
   switch (figure) {
     case 0:
-      if (corners == 3) finish(pending, 3), corners = 0;
+      if (corners == 3) finish(pending, pending_turned, 3), corners = 0;
       break;
     case 1:
-      if (corners == 4) finish(pending, 4), corners = 0;
+      if (corners == 4) finish(pending, pending_turned, 4), corners = 0;
       break;
     case 2:
       if (corners == 3) {
         const Vertex other[3] = {pending[1], pending[0], pending[2]};
-        finish(strip_odd ? other : pending, 3);
+        const Turned turned[3] = {pending_turned[1], pending_turned[0], pending_turned[2]};
+        finish(strip_odd ? other : pending, strip_odd ? turned : pending_turned, 3);
         strip_odd = !strip_odd;
-        pending[0] = pending[1], pending[1] = pending[2], corners = 2;
+        pending[0] = pending[1], pending[1] = pending[2], pending_turned[0] = pending_turned[1], pending_turned[1] = pending_turned[2], corners = 2;
       }
       break;
     case 3:
       if (corners == 4) {
         const Vertex other[4] = {pending[0], pending[1], pending[3], pending[2]};
-        finish(other, 4);
-        pending[0] = pending[2], pending[1] = pending[3], corners = 2;
+        const Turned turned[4] = {pending_turned[0], pending_turned[1], pending_turned[3], pending_turned[2]};
+        finish(other, turned, 4);
+        pending[0] = pending[2], pending[1] = pending[3], pending_turned[0] = pending_turned[2], pending_turned[1] = pending_turned[3], corners = 2;
       }
       break;
   }
@@ -379,6 +577,7 @@ void run(int command, const uint32_t* p) {
     }
     case 0x20:
       for (int i = 0; i < 3; ++i) color_now[i] = p[0] >> (5 * i) & 31;
+      turned_now.lit = false;
       break;
     case 0x21: set_normal(p[0]); break;
     case 0x22: set_coordinates(p[0]); break;
@@ -399,8 +598,10 @@ void run(int command, const uint32_t* p) {
     case 0x2B: palette = p[0] & 0x1FFF; break;
     case 0x30:
       unpack(p[0], diffuse), unpack(p[0] >> 16, ambient);
-      if (p[0] & 0x8000)
+      if (p[0] & 0x8000) {
         for (int i = 0; i < 3; ++i) color_now[i] = diffuse[i];
+        turned_now.lit = false;
+      }
       break;
     case 0x31: unpack(p[0], specular), unpack(p[0] >> 16, emission), shine_table = p[0] & 0x8000; break;
     case 0x32: {
@@ -601,6 +802,7 @@ int wrapped(int v, int size, bool repeats, bool flips) {
 struct Smooth {
   int s0 = INT32_MIN, s1 = INT32_MAX, t0 = INT32_MIN, t1 = INT32_MAX;  // the texels it may take
   explicit Smooth(const Polygon& p) {
+    if (p.piece) return;
     // a flat picture (a button, a letter) is often one of many in its texture: its neighbors stay out
     for (int i = 1; i < p.count; ++i)
       if (p.corners[i].w != p.corners[0].w) return;
@@ -827,11 +1029,16 @@ using Wide = std::array<double, 16>;
 Wide camera, camera_back;  // what the points of all that stands still are multiplied by, from the picture before to this one; the opposite
 
 void in_order(std::vector<Polygon>& list) {
-  std::stable_sort(list.begin(), list.end(), [](const Polygon& a, const Polygon& b) {
-    if (a.see_through != b.see_through) return b.see_through;
-    if (a.see_through && swap_with & 1) return false;
-    return a.bottom != b.bottom ? a.bottom < b.bottom : a.top < b.top;
-  });
+  static std::vector<std::pair<uint64_t, uint32_t>> order;
+  static std::vector<Polygon> sorted;
+  order.clear(), sorted.clear();
+  for (const Polygon& p : list) {
+    const bool as_sent = p.see_through && swap_with & 1;
+    order.emplace_back(uint64_t(p.see_through) << 40 | (as_sent ? 0 : uint64_t(p.last + 2000) << 20 | uint64_t(p.first + 2000)), uint32_t(order.size()));
+  }
+  std::sort(order.begin(), order.end());
+  for (const auto& [key, i] : order) sorted.push_back(list[i]);
+  list.swap(sorted);
 }
 
 bool inverse(const Matrix& from, Wide& out) {
@@ -1008,11 +1215,40 @@ void pair_up() {
   paired = deep * 4 >= is.size() && known * 3 >= deep && !far.empty() && half_of(far) < 0.6;
 }
 
+// A figure, or its pieces when it bends, if any of it is seen
+bool count_seen(const Figure& f, const Bow* bow, std::vector<Polygon>& out) {
+  if (bow) return add_pieces(f, *bow, out);
+  if (!fit(f, out.emplace_back())) return out.pop_back(), false;
+  return true;
+}
+
+// How a figure of the scene shown bends part of the way from what it was
+const Bow* bow_between(size_t i, double k) {
+  if (i >= scene_shown.bow.size()) return nullptr;
+  const int now = scene_shown.bow[i], was = partner[i] >= 0 && size_t(partner[i]) < earlier->bow.size() ? earlier->bow[size_t(partner[i])] : -1;
+  if (now < 0 && was < 0) return nullptr;
+  if (partner[i] < 0) return &scene_shown.bows[size_t(now)];
+  static Bow out;
+  static const Bow straight{};
+  const Bow &from = was < 0 ? straight : earlier->bows[size_t(was)], &to = now < 0 ? straight : scene_shown.bows[size_t(now)];
+  const auto mix = [k](const Three& a, const Three& b) {
+    Three m;
+    for (size_t j = 0; j < 3; ++j) m[j] = a[j] + (b[j] - a[j]) * float(k);
+    return m;
+  };
+  for (int n = 0; n < 2; ++n) {
+    for (int s = 0; s < 3; ++s)
+      for (int e = 0; e < 2; ++e) out.parts[n].sides[s][e] = mix(from.parts[n].sides[s][e], to.parts[n].sides[s][e]);
+    out.parts[n].middle = mix(from.parts[n].middle, to.parts[n].middle);
+  }
+  return &out;
+}
+
 // The polygons as they are at `k`, from 0 (the picture before) to 1 (this one)
 void part_way(double k, std::vector<Polygon>& out) {
   out.clear();
-  int vertices = 0;
-  for (size_t i = 0; i < scene_shown.figures.size() && out.size() < 2048 && vertices < 6144; ++i) {
+  int vertices = 0, shown_ones = 0;
+  for (size_t i = 0; i < scene_shown.figures.size() && shown_ones < 2048 && vertices < 6144; ++i) {
     Figure f = scene_shown.figures[i];
     const auto toward = [k](double from, int32_t to) { return int32_t(std::lround(from + (to - from) * k)); };
     if (partner[i] >= 0) {
@@ -1035,9 +1271,21 @@ void part_way(double k, std::vector<Polygon>& out) {
         for (size_t j = 0; j < 4; ++j) v.at[j] = toward(from[j], v.at[j]);
       }
     }
-    if (Polygon p; fit(f, p)) vertices += p.count, out.push_back(p);
+    if (!count_seen(f, bow_between(i, k), out)) continue;
+    ++shown_ones, vertices += f.count;
   }
   in_order(out);
+}
+
+// The scene shown with its models rounder, in place of its polygons
+void round_shown() {
+  find_bows(scene_shown);
+  if (scene_shown.bows.empty()) return;
+  shown.clear();
+  for (size_t i = 0; i < scene_shown.figures.size(); ++i) {
+    const int n = scene_shown.bow[i];
+    count_seen(scene_shown.figures[i], n < 0 ? nullptr : &scene_shown.bows[size_t(n)], shown);
+  }
 }
 
 }  // namespace
@@ -1107,7 +1355,8 @@ uint32_t solid_read(uint32_t at) {
 void solid_swap() {
   ++since_swap;
   if (!swap_asked) return;
-  if (pictures_each || !scene_shown.figures.empty()) {
+  const bool rounds = round_models && scene_made.turned.size() == scene_made.figures.size();
+  if (pictures_each || round_models || !scene_shown.figures.empty()) {
     std::swap(scene_older, scene_before), std::swap(scene_before, scene_shown), std::swap(scene_shown, scene_made), scene_made.clear(), matrix_kept = -1;
     swap_every = since_swap, fresh = true;
   }
@@ -1115,6 +1364,7 @@ void solid_swap() {
   swap_asked = false, shown_changed = true;
   shown.swap(made);
   made.clear(), vertices_made = 0;
+  if (rounds) round_shown();
   in_order(shown);
 }
 
@@ -1269,19 +1519,22 @@ std::shared_ptr<GpuPicture> hand_over(const std::vector<Polygon>& list) {
   std::unordered_map<const Pixels*, int> numbers;
   g.points.reserve(list.size() * 5);
   std::vector<uint32_t> first;
+  const Pixels* t = nullptr;  // of the last, as most have the same as the one before
+  int number = -1;
+  uint32_t its_texture = 0, its_palette = 0;
   for (const Polygon& p : list) {
     const uint32_t n = uint32_t(first.size());
     first.push_back(uint32_t(g.points.size()));
-    const Pixels* t = nullptr;
     Batch b{};
-    b.texture = -1;
-    if (g.control & 1 && p.texture >> 26 & 7) {
+    if (!(g.control & 1 && p.texture >> 26 & 7)) t = nullptr, number = -1;
+    else if (!t || p.texture != its_texture || p.palette != its_palette) {
       const auto& its = texture_of(p.texture, p.palette).pixels;
-      t = its.get();
+      t = its.get(), its_texture = p.texture, its_palette = p.palette;
       const auto [it, added] = numbers.try_emplace(t, int(g.textures.size()));
       if (added) g.textures.push_back(its);
-      b.texture = it->second;
+      number = it->second;
     }
+    b.texture = number;
     const uint32_t opacity = p.attributes >> 16 & 31, kind = p.attributes >> 4 & 3, format = p.texture >> 26 & 7;
     b.wrap = p.texture >> 16 & 15, b.id = p.attributes >> 24 & 63, b.same_depth = p.attributes & 0x4000, b.keeps_depth = true;
     const uint64_t key = uint64_t(b.texture + 1) << 8 | uint64_t(b.wrap) << 1 | b.same_depth;
@@ -1366,7 +1619,8 @@ void solid_draw() {
             solid_drawn - copied_at[size_t(scene_shown.screen)] <= 8;
     earlier = turns ? &scene_older : &scene_before;
     period = turns ? int(all) : swap_every;
-    pair_up();
+    if (pictures_each) pair_up();
+    else paired = false;
     if (turns && pictures_each && paired) {
       // all of them now: half of them are shown as a copy, when the game may have changed the textures
       const auto all_of_it = std::make_shared<Planned>();

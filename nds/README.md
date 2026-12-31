@@ -40,4 +40,6 @@ Written from GBATEK and ARM's manuals, with two parts by others, under their own
 - [`arm-recomp-core`](third_party/arm-recomp-core) (MIT): reads ARM instructions and writes them as C.
 - [`freebios`](third_party/freebios) (BSD-2-Clause): a free replacement for the console's built-in functions.
 
+The idea of rounding a game's models with PN triangles comes from [SM64DS DX](https://github.com/SM64DS-DX/sm64ds-dx) (MIT). The code here is our own.
+
 No game, key or Nintendo file is here, and none is needed besides a copy of your own game.

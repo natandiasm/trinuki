@@ -74,11 +74,12 @@ int main(int argc, char** argv) {
     else if (a == "--each" && more) ds::pictures_each = std::clamp(std::atoi(argv[++i]), 0, ds::kMostPictures);
     else if (a == "--smooth") ds::smooth_textures = true;
     else if (a == "--edges") ds::smooth_edges = true;
+    else if (a == "--round") ds::round_models = true;
     else if (a == "--wide") ds::side = ds::kSide;
     else files.push_back(a);
   }
   if (files.empty() || files.size() > 2) {
-    std::fputs("dsrun game.nds [game.so] [--interpret] [--frames 600] [--shot folder] [--every 60] [--press 60:A,65:] [--seen game.seen] [--wave sound.wav] [--save game.sav] [--fine 1-8] [--each 0-4] [--smooth] [--edges] [--wide]\n", stderr);
+    std::fputs("dsrun game.nds [game.so] [--interpret] [--frames 600] [--shot folder] [--every 60] [--press 60:A,65:] [--seen game.seen] [--wave sound.wav] [--save game.sav] [--fine 1-8] [--each 0-4] [--smooth] [--edges] [--round] [--wide]\n", stderr);
     return 2;
   }
   std::string why;

@@ -208,6 +208,7 @@ extern std::array<uint32_t, 256 * 192> solid;
 // Better than the console: `fineness` times its points, across and down (1: as it is), and textures without squares.
 // What a game can read back stays the console's size.
 extern int fineness;
+extern bool round_models;    // curved surfaces for what is lit as if it had them
 extern bool smooth_textures;
 extern bool smooth_edges;    // drawn twice as fine as shown: `fineness` is of the picture shown times two then
 // A wider view of the 3D: this many points more on each side of the screen, or 0. The game does not know.
