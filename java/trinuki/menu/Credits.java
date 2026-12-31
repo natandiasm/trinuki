@@ -24,6 +24,10 @@ final class Credits extends Page {
     {"CPython", "Python Software Foundation. Runs the preparation", "PSF License", "python.txt", "https://www.python.org"},
     {"Chaquopy", "Chaquo Ltd and contributors. Python built for Android", "MIT", "chaquopy.txt", "https://chaquo.com/chaquopy/"},
     {"Noto Sans JP", "Google. The games' shared font", "SIL Open Font License 1.1", "noto.txt", "https://github.com/notofonts/noto-cjk"},
+    {"arm-recomp-core", "Matthew Stanley. Reads a DS game's code", "MIT", "arm-recomp-core.txt", "https://github.com/mstan/arm-recomp-core"},
+    {"FreeBIOS", "Gilead Kutnick. The DS's built-in functions", "BSD 2-Clause", "freebios.txt", "https://github.com/melonDS-emu/melonDS/tree/master/freebios"},
+    {"Teakra", "Weiyi Wang. The DSi's sound processor", "MIT", "teakra.txt", "https://github.com/wwylele/teakra"},
+    {"SM64DS DX", "The idea of rounding a DS game's models", "MIT", "", "https://github.com/SM64DS-DX/sm64ds-dx"},
     {"Android NDK", "Google. Its headers", "Apache 2.0", "", "https://developer.android.com/ndk"},
     {"Pocket Native", "whovian64 and contributors. Ideas for the graphics engine", "MIT", "", "https://github.com/whovian64/pocket-native"},
   };

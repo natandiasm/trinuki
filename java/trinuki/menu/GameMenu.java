@@ -101,13 +101,13 @@ final class GameMenu extends FrameLayout {
   private void fill() {
     list.removeAllViews();
     head("Picture");
-    for (Settings.Option o : settings.visibleOnes(ds)) if (o.live && !o.key.startsWith("touch") && !o.key.equals("ds_mic")) row(o);
+    for (Settings.Option o : settings.visibleOnes(ds)) if (o.live && !o.key.startsWith("touch") && !o.key.equals("ds_mic") && !o.key.equals("ds_camera")) row(o);
     head("Touch controls");
     for (Settings.Option o : settings.visibleOnes(ds)) if (o.live && o.key.startsWith("touch")) row(o);
     if (!settings.value("touch").equals("off")) list.addView(GameActivity.button(game, "Move the touch buttons", INK, over::moveButtons), sized(46));
     if (ds) {
       head("Console");
-      for (Settings.Option o : settings.visibleOnes(true)) if (o.key.equals("ds_mic")) row(o);
+      for (Settings.Option o : settings.visibleOnes(true)) if (o.key.equals("ds_mic") || o.key.equals("ds_camera")) row(o);
       list.addView(GameActivity.button(game, "Close the DS for a moment", INK, over::fold), sized(46));
       TextView why = text("For the games that ask you to close it.", 12, GREY, false);
       why.setPadding(dp(6), 0, dp(6), dp(2));

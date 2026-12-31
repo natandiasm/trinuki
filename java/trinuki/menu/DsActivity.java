@@ -56,7 +56,7 @@ public final class DsActivity extends Activity implements GameMenu.Over, Surface
   static { System.loadLibrary("trinuki_ds"); }
 
   // nds/android/player.cpp
-  private static native String open(String rom, String module, String save, String seen, String log, long clock);
+  private static native String open(String rom, String module, String save, String card, String seen, String log, long clock);
   private static native int picture(int buttons, int x, int y, ByteBuffer pixels, short[] sound);
   private static native void look(int scale, boolean smooth, boolean edges, boolean round, boolean wide, int each, boolean gpu);  // scale: of the 3D; 0: 4 by the graphics chip, else 2, and 1 where that is too heavy
   private static native long take(int which);                 // of the pictures to show, for the graphics chip; 0: no more
@@ -65,6 +65,8 @@ public final class DsActivity extends Activity implements GameMenu.Over, Surface
   private static native boolean paintGpu(long picture, float[] places, int filter);
   private static native void closeGpu();
   private static native int finer(ByteBuffer pixels, int which);  // the screen with 3D, finer, of each picture to show: 4 * its scale + 1 for the upper, 2 for the lower; 0: none
+  private static native int looksThrough();                    // the camera the game looks through (as `watching`)
+  private static native void see(ByteBuffer bright, ByteBuffer blue, ByteBuffer red, int row, int colorRow, int colorStep, int wide, int high, int turn); // (DsCamera.Taker)
   private static native boolean listens();                   // the game asks for the microphone
   private static native void hear(short[] sound, int n);
   private static native boolean keep();
@@ -107,7 +109,10 @@ public final class DsActivity extends Activity implements GameMenu.Over, Surface
   private volatile int filter;
   private volatile boolean microphone;                   // it may be used, says the setting
   private volatile boolean listening;                    // and it is
-  private boolean askedForIt;                            // the player, once each time the game is started
+  private volatile boolean cameras;                      // as the microphone
+  private volatile int watching;                         // through which of them: 0 none, 1 the one that sees the player, 2 the other
+  private DsCamera camera;                               // (the main thread's)
+  private boolean askedForIt, askedForCamera;            // the player, once each time the game is started
   private Thread painter;
 
   @Override protected void onCreate(Bundle saved) {
@@ -148,6 +153,7 @@ public final class DsActivity extends Activity implements GameMenu.Over, Surface
     fps.setVisibility(settings.value("show_fps").equals("on") ? View.VISIBLE : View.GONE);
     pad = Pads.read(settings.raw("pad"));
     microphone = settings.value("ds_mic").equals("on");
+    cameras = settings.value("ds_camera").equals("on");
     String pixels = settings.value("ds_pixels");
     filter = pixels.equals("smooth") ? SMOOTH : pixels.equals("raw") ? RAW : EVEN;
     look = (settings.value("ds_scale").equals("auto") ? 0 : Integer.parseInt(settings.value("ds_scale")))
@@ -164,7 +170,7 @@ public final class DsActivity extends Activity implements GameMenu.Over, Surface
 
   // The display as fast as the pictures come; the system's choice when the game's own are enough
   private void refresh() {
-    int each = Math.max(1, look / 64);
+    int each = Math.max(1, look / 128);
     if (each > 1) GameActivity.refresh(this, String.valueOf(60 * each));
     else if (getWindow().getAttributes().preferredDisplayModeId != 0) {
       WindowManager.LayoutParams p = getWindow().getAttributes();
@@ -245,7 +251,7 @@ public final class DsActivity extends Activity implements GameMenu.Over, Surface
       return why;
     }
     long now = System.currentTimeMillis();
-    return open(new File(folder, "rom.nds").getPath(), own.getPath(), new File(user, "game.sav").getPath(), new File(folder, Game.SEEN).getPath(), log.getPath(),
+    return open(new File(folder, "rom.nds").getPath(), own.getPath(), new File(user, "game.sav").getPath(), new File(base, "dsi-card.img").getPath(), new File(folder, Game.SEEN).getPath(), log.getPath(),
         (now + TimeZone.getDefault().getOffset(now)) / 1000 - 946684800L);
   }
 
@@ -270,7 +276,7 @@ public final class DsActivity extends Activity implements GameMenu.Over, Surface
     int asked = -1;
     boolean byGpu = false;
     short[] samples = new short[8192];
-    long due = System.nanoTime(), since = due;
+    long due = System.nanoTime(), since = due, looked = due;
     int count = painted;
     while (playing) {
       long before = System.nanoTime();
@@ -341,7 +347,16 @@ public final class DsActivity extends Activity implements GameMenu.Over, Surface
         since = now;
         count = painted;
       }
+      if (now - looked >= 250_000_000L) {
+        int through;
+        synchronized (ENGINE) {
+          through = cameras ? looksThrough() : 0;
+        }
+        if (through != watching) main.post(() -> watch(through));
+        looked = now;
+      }
     }
+    main.post(() -> watch(0));
     listening = false;
     if (sound != null) {
       sound.pause();
@@ -389,6 +404,26 @@ public final class DsActivity extends Activity implements GameMenu.Over, Surface
       android.util.Log.w("Trinuki", "no sound", e);
       return null;
     }
+  }
+
+  @Override public void onRequestPermissionsResult(int which, String[] what, int[] answers) {
+    if (answers.length != 0) return;
+    if (which == 0) askedForIt = false; // not answered: another question was there already
+    else askedForCamera = false;
+  }
+
+  /** One of the cameras on, or none. The first time, Android asks the player. */
+  private void watch(int through) {
+    if (!playing) through = 0;
+    if (through == watching) return;
+    if (through != 0 && checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
+      if (!askedForCamera) requestPermissions(new String[] {Manifest.permission.CAMERA}, 1);
+      askedForCamera = true;
+      return;
+    }
+    if (camera != null) camera.close();
+    camera = through == 0 ? null : new DsCamera(this, through == 1, DsActivity::see);
+    watching = through;
   }
 
   /** The microphone on, for as long as `listening` says. The first time, Android asks the player. */

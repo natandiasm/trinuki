@@ -367,7 +367,7 @@ void find_bows(Scene& scene) {
     if (!k.can) continue;
     const auto& t = scene.turned[i];
     const Matrix& eye = scene.projections[size_t(t[0].projection)];
-    // how far the point a third of the way from a to b goes, on the screen's scale; 0: too little to be seen
+    // how far the point a third of the way from a to b goes, on the screen's scale; 0: less than a quarter of a point, not seen
     const auto pull = [&](int a, int b, bool inside) {
       const Side* s = inside ? nullptr : &sides[side_of(k.at[a], k.at[b])];
       if (s && (s->users < 2 || s->bends <= 0)) return Three{0, 0, 0};
@@ -378,7 +378,7 @@ void find_bows(Scene& scene) {
         const size_t to = j == 2 ? 3 : j;
         out[j] = (d[0] * float(eye[to]) + d[1] * float(eye[4 + to]) + d[2] * float(eye[8 + to])) / 4096;
       }
-      const float least = float(std::min(f.corners[a].at[3], f.corners[b].at[3])) / 4096;
+      const float least = float(std::min(f.corners[a].at[3], f.corners[b].at[3])) / 512;
       return std::fabs(out[0]) + std::fabs(out[1]) + std::fabs(out[2]) < least ? Three{0, 0, 0} : out;
     };
     Bow bow;

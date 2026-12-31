@@ -192,6 +192,15 @@ bool dsi_call(int core);       // the system's calls that a DS does not have: wh
 bool ndma_start(int core, int why);
 constexpr uint32_t kSectors = 0x77800;  // of its own disk, 512 bytes each
 extern const uint8_t kDiskName[16];     // the disk's CID
+std::array<int16_t, 2> dsp_sound(bool faster);  // what its sound processor plays now
+uint32_t dsi_sound();  // SNDEXCNT
+// The cameras of a DSi (camera.cpp). Which one the game looks through now: 0 none, 1 the one that sees the player, 2 the other.
+// What it sees: 640x480 points of two bytes (brightness; blue and red by turns), the right way up and not mirrored
+constexpr int kSeenWide = 640, kSeenHigh = 480;
+int looks_through();
+void see(std::vector<uint8_t>& picture);  // (what comes back in it is of no use)
+extern std::string card_path;  // the memory card of a DSi (card.cpp); empty: none is there
+void card_keep();              // what was written goes to its file
 void nand_reset(const Rom& rom);
 void nand_read(uint32_t sector, uint8_t* to);
 void nand_write(uint32_t sector, const uint8_t* from);

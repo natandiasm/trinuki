@@ -379,6 +379,7 @@ void device_list(const Rom& rom, uint8_t* to) {
   add('D', 0x11, 4, "shared1", "nand:/shared1"), add('F', 0x31, 6, "photo", "nand2:/photo");
   if (word(header + 0x23C)) add('G', 0x09, 6, "dataPrv", its + "/data/private.sav");
   if (word(header + 0x238)) add('H', 0x09, 6, "dataPub", its + "/data/public.sav");
+  if (header[0x1B4] & 8) add('I', 0, 6, "sdmc", "/");
   const std::string program = its + "/content/" + names.program;
   std::memcpy(to + 0x3C0, program.data(), std::min<size_t>(program.size(), 63));
 }

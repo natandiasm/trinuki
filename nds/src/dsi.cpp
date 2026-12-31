@@ -33,7 +33,7 @@ uint32_t& reg(int core, uint32_t at) { return *reinterpret_cast<uint32_t*>(&regs
 void show_shared() {
   uint32_t windows[2][3];
   for (int c = 0; c < 2; ++c) std::memcpy(windows[c], &regs[c][0x54], 12);
-  map_new_shared(slots, windows);
+  map_new_shared(slots, windows), dsp_blocks(slots + 4);
 }
 
 void settings_write(int core, uint32_t at, uint32_t value, int bytes) {
@@ -51,7 +51,7 @@ void settings_write(int core, uint32_t at, uint32_t value, int bytes) {
     } else if (a == 0x0B) regs[core][a] = uint8_t((v & (core == Arm9 ? ~3 : ~0)) | (core == Arm9 ? regs[0][a] & 3 : 0));
     else if (a >= 4 && !(core == Arm9 && a >= 0x0C && a < 0x40)) regs[core][a] = v;
   }
-  if (at < 8 && core == Arm9) next_fast = regs[0][4] & 1, cut_slice(running);
+  if (at < 8 && core == Arm9) next_fast = regs[0][4] & 1, dsp_release(regs[0][6] & 1 && regs[0][4] & 2), dsp_audio(regs[1][0x701] >> 5 & 1), cut_slice(running);
   if (at + uint32_t(bytes) > 0x40) show_shared();
 }
 
@@ -123,10 +123,12 @@ struct {
 
 // a camera wakes, sleeps and does as told at once. Its own processor's memory is behind two of its registers: where, and what
 std::array<uint8_t, 0x4000> camera_memory[2];
+int camera_used;  // the last that woke: 0 sees what is ahead, 1 the player
 uint32_t camera_register(const Device& d, uint32_t at) { return uint32_t(d.memory[at]) << 8 | d.memory[at + 1]; }
 void camera_told(Device& d, uint32_t at) {
   auto& its = camera_memory[&d - cameras];
   if (at == 0x14) d.memory[0x14] |= 0x80;
+  if (at == 0x18 && !(d.memory[0x19] & 1)) camera_used = int(&d - cameras);
   if (at == 0x18) d.memory[0x18] = uint8_t((d.memory[0x18] & ~0x40) | (d.memory[0x19] & 1) << 6), d.memory[0x301B] = d.memory[0x19] & 1 ? 0 : 4;
   if (at < 0x990 || at >= 0x9A0) return;
   const uint32_t where = camera_register(d, 0x98C), to = (where + at - 0x990) & 0x3FFF;
@@ -304,8 +306,7 @@ uint32_t engine_read(uint32_t at) {
   return 0;
 }
 
-// ---- the disk's door: the console's own disk, with no card in the other place. The Wi-Fi hangs from one like it, and
-// never answers
+// ---- the disk's door: the console's own disk, or the memory card. The Wi-Fi hangs from one like it, and never answers
 constexpr uint32_t kDone = 1, kEnd = 1 << 2, kLate = 1 << 22, kToRead = 1 << 24, kToWrite = 1 << 25;
 struct Door {
   uint32_t raised = 0;
@@ -313,6 +314,9 @@ struct Door {
   uint32_t sector = 0, left = 0;
   bool reading = false, writing = false, ended = false;  // ended: to be said
   uint8_t state = 0;         // the disk's own
+  uint8_t card_state = 0;    // the card's
+  bool to_card = false, special = false;  // the card is what is read or written; its next command is one of the special ones
+  size_t whole = 256;        // how much is given at once
   std::deque<uint16_t> data;
 } doors[2];
 
@@ -363,11 +367,13 @@ void door_fill(int which) {
   Door& d = doors[which];
   if (!d.reading || !d.data.empty()) return;
   if (!d.left) {
-    d.reading = false, d.state = 4, d.ended = true;
+    d.reading = false, (d.to_card ? d.card_state : d.state) = 4, d.ended = true;
     return;
   }
   uint8_t sector[512];
-  nand_read(d.sector, sector), cipher_sector(d.sector, sector);
+  if (d.to_card) card_read(d.sector, sector);
+  else nand_read(d.sector, sector), cipher_sector(d.sector, sector);
+  d.whole = 256;
   ++d.sector, --d.left;
   for (int i = 0; i < 512; i += 2) d.data.push_back(uint16_t(sector[i] | sector[i + 1] << 8));
   if (!by_words(which)) door_raise(which, kToRead);
@@ -379,18 +385,84 @@ void door_empty(int which) {
   if (!d.writing || d.data.size() < 256) return;
   uint8_t sector[512];
   for (int i = 0; i < 512; i += 2) put(sector + i, d.data.front(), 2), d.data.pop_front();
-  cipher_sector(d.sector, sector), nand_write(d.sector, sector);
+  if (d.to_card) card_write(d.sector, sector);
+  else cipher_sector(d.sector, sector), nand_write(d.sector, sector);
   ++d.sector;
-  if (--d.left == 0) d.writing = false, d.state = 4, d.ended = true;
+  if (--d.left == 0) d.writing = false, (d.to_card ? d.card_state : d.state) = 4, d.ended = true;
   else if (!by_words(which)) door_raise(which, kToWrite);
   else if (half(which, 0x100) >> 12 & 1) raise2(which ? 1 << 10 : 1 << 8);
+}
+
+void door_sectors(int which, uint32_t what, uint32_t about) {
+  Door& d = doors[which];
+  d.sector = about / 512, d.left = what & 1 && what != 17 ? half(which, 0x0A) : what == 18 ? half(which, 0x0A) : 1;
+  if (!d.left) d.left = 1;
+  door_raise(which, kDone);
+  uint8_t& state = d.to_card ? d.card_state : d.state;
+  if (what < 20) d.data.clear(), d.reading = true, state = 5, door_fill(which);
+  else {
+    d.writing = true, state = 6;
+    if (!by_words(which)) door_raise(which, kToWrite);
+    door_empty(which);
+  }
+  keep_going();
+}
+
+// a few bytes of the card's own
+void card_tells(int which, std::span<const uint8_t> bytes) {
+  Door& d = doors[which];
+  door_raise(which, kDone);
+  d.data.clear(), d.left = 0, d.whole = bytes.size() / 2, d.reading = true, d.to_card = true;
+  for (size_t i = 0; i < bytes.size(); i += 2) d.data.push_back(uint16_t(bytes[i] | bytes[i + 1] << 8));
+  if (!by_words(which)) door_raise(which, kToRead);
+  else if (half(which, 0x100) >> 11 & 1) raise2(1 << 8);
+  keep_going();
+}
+
+void card_command(int which, uint32_t what, uint32_t about) {
+  Door& d = doors[which];
+  const bool special = d.special || (half(which, 0) >> 6 & 3) == 1;
+  d.special = false;
+  const uint32_t status = uint32_t(d.card_state) << 9 | 0x100 | (special ? 0x20 : 0);
+  uint8_t bytes[64] = {};
+  if (!card_there()) return door_raise(which, kDone | kLate);
+  if (special) switch (what) {
+      case 41: d.card_state = 1, door_answer(which, 0x80FF8000), door_raise(which, kDone); return;
+      case 13: door_answer(which, status), bytes[0] = 0x80; return card_tells(which, bytes);
+      case 51: door_answer(which, status), bytes[0] = 0x02, bytes[1] = 0x25; return card_tells(which, std::span(bytes).first(8));
+      case 6: case 23: case 42: door_answer(which, status), door_raise(which, kDone); return;
+    }
+  switch (what) {
+    case 1: case 5: return door_raise(which, kDone | kLate);
+    case 0: d.card_state = 0; break;
+    case 2: d.card_state = 2, door_answer(which, kCardName, 16); break;
+    case 3: d.card_state = 3, door_answer(which, 0x00010000 | (status & 0x1FFF)); break;
+    case 6: door_answer(which, status), bytes[1] = 1, bytes[12] = 0x80, bytes[13] = 1; return card_tells(which, bytes);
+    case 7: d.card_state = about >> 16 ? 4 : 3, door_answer(which, status); break;
+    case 8:
+      if (half(which, 0) & 0x800) return door_raise(which, kDone | kLate);  // the disk's own command
+      door_answer(which, about & 0xFFF);
+      break;
+    case 9: {
+      uint8_t its[16];
+      card_about(its), door_answer(which, its, 16);
+      break;
+    }
+    case 10: door_answer(which, kCardName, 16); break;
+    case 12: d.reading = d.writing = false, d.data.clear(), d.card_state = 4, door_answer(which, status), card_keep(); break;
+    case 17: case 18: case 24: case 25: door_answer(which, status), d.to_card = true; return door_sectors(which, what, about);
+    case 55: d.special = true, door_answer(which, status | 0x20); break;
+    default: door_answer(which, status);
+  }
+  door_raise(which, kDone);
 }
 
 void door_command(int which) {
   Door& d = doors[which];
   const uint32_t what = half(which, 0) & 63, about = half(which, 4) | uint32_t(half(which, 6)) << 16;
   const bool other = half(which, 0) >> 6 & 3;
-  if (which == 1 || !(half(which, 2) & 1) || other || what == 5 || what == 55 || what == 41 || (what == 8 && !(half(which, 0) & 0x800)))
+  if (which == 0 && !(half(which, 2) & 1)) return card_command(which, what, about);
+  if (which == 1 || other || what == 5 || what == 55 || what == 41 || (what == 8 && !(half(which, 0) & 0x800)))
     return door_raise(which, kDone | kLate);
   static constexpr uint8_t kAbout[16] = {0x40, 0x40, 0x96, 0xE9, 0x7F, 0xDB, 0xF6, 0xDF, 0x01, 0x59, 0x0F, 0x2A, 0x01, 0x26, 0x90, 0};
   const uint32_t status = uint32_t(d.state) << 9 | 0x100;
@@ -404,17 +476,8 @@ void door_command(int which) {
     case 10: door_answer(which, kDiskName, 16); break;
     case 12: d.reading = d.writing = false, d.data.clear(), d.state = 4, door_answer(which, status); break;
     case 17: case 18: case 24: case 25:
-      door_answer(which, status);
-      d.sector = about / 512, d.left = what & 1 && what != 17 ? half(which, 0x0A) : what == 18 ? half(which, 0x0A) : 1;
-      if (!d.left) d.left = 1;
-      door_raise(which, kDone);
-      if (what < 20) d.data.clear(), d.reading = true, d.state = 5, door_fill(which);
-      else {
-        d.writing = true, d.state = 6;
-        if (!by_words(which)) door_raise(which, kToWrite);
-        door_empty(which);
-      }
-      return keep_going();
+      door_answer(which, status), d.to_card = false;
+      return door_sectors(which, what, about);
     default: door_answer(which, status);
   }
   door_raise(which, kDone);
@@ -437,14 +500,14 @@ uint32_t door_read(uint32_t at, int bytes) {
   if (bytes == 1) return door_read((at & ~1u) + 0x800 + uint32_t(which) * 0x200, 2) >> (at & 1) * 8 & 0xFF;
   switch (at) {
     case 0x02: return (half(which, at) & 15) | (which ? 0x100 : 0x200);
-    case 0x1C: return (d.raised & 0x31D) | 0x400 | (which ? 0x20 : 0);
+    case 0x1C: return (d.raised & 0x31D) | 0x400 | (which ? 0x20 : card_there() ? 0xA0 : 0);
     case 0x1E: return (d.raised >> 16 & 0x837F) | 0x80 | (d.due != kNever && !d.reading && !d.writing ? 0x4000 : 0x2000);
     case 0x2C: return 0x2000;
     case 0x2E: return d.raised & kLate ? 1 : 0;
     case 0xD8: return (half(which, at) & 0x22) | 0x1010;
     case 0xE0: return (half(which, at) & 1) | 6;
     case 0x100:
-      return (half(which, at) & 0x1802) | (by_words(which) && d.reading && d.data.size() >= 256) << 8 | !(by_words(which) && d.writing && d.data.empty()) << 9;
+      return (half(which, at) & 0x1802) | (by_words(which) && d.reading && !d.data.empty() && d.data.size() >= d.whole) << 8 | !(by_words(which) && d.writing && d.data.empty()) << 9;
   }
   return half(which, at);
 }
@@ -525,8 +588,35 @@ void mic_run(int64_t now) {
   if (heard.size() >= 8) ndma_start(Arm7, 12);
 }
 
-// ---- the cameras: they see grey, for there is no picture to give them
-constexpr uint32_t kGrey = 0x80808080, kGreyPoints = 0xC210C210;
+// ---- the cameras: a picture is taken some lines at a time. A large one takes longer than the screens' own. Unless told to
+// turn it, a camera gives what a mirror would: so it is for the one that sees the player
+int camera_left, camera_wait;  // lines still to come; until the next ones
+int64_t camera_since = kNever; // when lines last went by
+void camera_line(int line) {
+  const int each = (regs[0][0x202] & 15) + 1;
+  if (line == 0 && camera_left <= 0) {
+    const auto& its = camera_memory[camera_used];
+    const uint32_t kind = its[0x2104] == 7 ? 4 : 0;
+    const auto size = [&](uint32_t at, int most, int other) {
+      const int v = its[at + kind] << 8 | its[at + kind + 1];
+      return v > 1 && v <= most ? v & ~1 : other;
+    };
+    CameraShape s{.wide = size(0x2703, 1600, 256), .high = size(0x2705, 1200, 192), .mirrored = !(its[kind ? 0x272E : 0x2718] & 1), .points = bool(regs[0][0x203] & 0x20)};
+    s.some_wide = s.wide, s.some_high = s.high;
+    if (regs[0][0x203] & 0x40) {  // only a part of it
+      const uint32_t first = reg(0, 0x210), last = reg(0, 0x214);
+      s.x = std::min(int(first & 0x3FE), s.wide - 2), s.y = std::min(int(first >> 16 & 511), s.high - 1);
+      s.some_wide = std::clamp(int(last & 0x3FE) - s.x + 2, 2, s.wide - s.x), s.some_high = std::clamp(int(last >> 16 & 511) - s.y + 1, 1, s.high - s.y);
+    }
+    camera_begin(s);
+    camera_left = s.some_high, camera_wait = 0;
+  }
+  if (camera_left > 0 && camera_wait-- <= 0) {
+    camera_since = clock_now(), camera_left -= each, camera_wait = each - 1;
+    ndma_start(Arm9, 11);
+  }
+  if (line == 200 && camera_left <= 0 && regs[0][0x203] & 8) raise(Arm9, 1 << 25);
+}
 
 // SHA-1 and RSA for the system's calls, where the game's memory is
 std::vector<uint8_t> bytes_at(int core, uint32_t at, uint32_t n) {
@@ -594,16 +684,17 @@ bool ndma_start(int core, int why) {
   return moved;
 }
 
-int64_t dsi_next() { return std::min({doors[0].due, doors[1].due, next_look}); }
-void dsi_run(int64_t now) { door_run(0, now), door_run(1, now), mic_run(now); }
+int64_t dsi_next() { return std::min({doors[0].due, doors[1].due, next_look, dsp_next()}); }
+void dsi_run(int64_t now) { door_run(0, now), door_run(1, now), mic_run(now), dsp_run(now); }
+uint32_t dsi_sound() { return dsi ? reg(1, 0x700) : 0x8008; }
 
 void dsi_line(int line) {
   if (line == 192) ndma_start(Arm9, 6), ndma_start(Arm7, 6);
   if (!(regs[0][0x203] & 0x80)) return;
-  const int each = (regs[0][0x202] & 15) + 1;
-  if (line < 192 && line % each == 0) ndma_start(Arm9, 11);
-  if (line == 200 && regs[0][0x203] & 8) raise(Arm9, 1 << 25);
+  camera_line(line);
 }
+
+int looks_through() { return dsi && camera_since != kNever && clock_now() - camera_since < 33513982 ? 2 - camera_used : 0; }
 
 bool dsi_bytes_in_video() { return reg(0, 8) >> 13 & 1; }
 
@@ -628,8 +719,12 @@ uint32_t dsi_read(int core, uint32_t at, int bytes) {
     if (a < 4) return ndma_all[core] >> (a & 3) * 8 & mask;
     return a >= 0x74 ? 0 : ndma[core][(a - 4) / 28].regs[(a - 4) % 28 / 4] >> (a & 3) * 8 & mask;
   } else if (core == Arm9) {
-    if (at == 0x204) return (regs[0][0x203] & 0x20 ? kGreyPoints : kGrey) & mask;
-    if (at >= 0x300 && at < 0x400) say_once("the DSi's sound processor is not made yet (%03X)", at);
+    if (at == 0x204) return camera_next(regs[0][0x203] & 0x20) & mask;
+    if (at >= 0x300 && at < 0x340) {
+      if (bytes == 1) return dsp_read(at & 0x3E) >> (at & 1) * 8 & 0xFF;
+      const uint32_t low = dsp_read(at & 0x3E);
+      return bytes == 4 ? low | uint32_t(dsp_read((at & 0x3E) + 2)) << 16 : low;
+    }
   } else {
     if (at >= 0x400 && at < 0x500) return bytes == 4 ? engine_read(at) : engine_read(at & ~3u) >> (at & 3) * 8 & mask;
     if (at >= 0x600 && at < 0x608) mic_run(clock_now());
@@ -671,9 +766,21 @@ void dsi_write(int core, uint32_t at, uint32_t value, int bytes) {
     }
     if (at >= 0xD00 && at < 0xD10) return;
   }
+  if (core == Arm9 && at >= 0x300 && at < 0x340) {
+    if (bytes == 1) return;
+    dsp_write(at & 0x3E, uint16_t(value));
+    if (bytes == 4) dsp_write((at & 0x3E) + 2, uint16_t(value >> 16));
+    return;
+  }
   if (at + uint32_t(bytes) > 0x1000) return;
   if (core == Arm9 && at == 0x202 && regs[0][0x203] & 0x80 && value & 0x8000) value = (value & ~0x600Fu) | (uint32_t(regs[0][0x202] | regs[0][0x203] << 8) & 0x600F);
+  if (core == Arm9 && at == 0x202) {
+    if (value & 0x20) camera_flush();
+    if (value & 0x20 || (value & 0x8000 && !(regs[0][0x203] & 0x80))) camera_left = 0;  // from the next picture on
+    value &= ~0x20u;
+  }
   std::memcpy(&regs[core][at], &value, size_t(bytes));
+  if (core == Arm7 && at >= 0x700 && at < 0x704) dsp_audio(regs[1][0x701] >> 5 & 1);
   if (core == Arm7 && at <= 0x501 && at + uint32_t(bytes) > 0x501 && regs[1][0x501] & 0x80) wires_write(regs[1][0x501]);
   if (core == Arm7 && at == 0xC00) regs[1][0xC00] = 0xD7;  // what comes in: nothing is plugged, no button is down
 }
@@ -778,7 +885,8 @@ void dsi_reset(const Rom& rom) {
     half(i, 0x38, 0xC007), half(i, 0xFC, 0xFF), half(i, 0xFE, 0xFF);
   }
   heard.clear(), next_heard = next_look = kNever, too_many = false;
-  wires_reset();
+  wires_reset(), dsp_reset(), card_reset(), camera_reset();
+  camera_used = 0, camera_left = 0, camera_since = kNever;
   nand_reset(rom);
 
   // as the system leaves them, some of it told by the game's header

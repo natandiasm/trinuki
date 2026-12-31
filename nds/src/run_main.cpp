@@ -56,7 +56,7 @@ void save_wave(const std::string& path, const std::vector<int16_t>& heard) {
 
 int main(int argc, char** argv) {
   std::vector<std::string> files;
-  std::string shots, press, seen, wave, saved;
+  std::string shots, press, seen, wave, saved, looks;
   int frames = 600, every = 60;
   bool interpret = false;
   for (int i = 1; i < argc; ++i) {
@@ -69,6 +69,8 @@ int main(int argc, char** argv) {
     else if (a == "--press" && more) press = argv[++i];
     else if (a == "--wave" && more) wave = argv[++i];
     else if (a == "--save" && more) saved = argv[++i];
+    else if (a == "--card" && more) ds::card_path = argv[++i];
+    else if (a == "--camera" && more) looks = argv[++i];
     else if (a == "--seen" && more) seen = argv[++i];
     else if (a == "--fine" && more) ds::fineness = std::clamp(std::atoi(argv[++i]), 1, 8);
     else if (a == "--each" && more) ds::pictures_each = std::clamp(std::atoi(argv[++i]), 0, ds::kMostPictures);
@@ -79,7 +81,7 @@ int main(int argc, char** argv) {
     else files.push_back(a);
   }
   if (files.empty() || files.size() > 2) {
-    std::fputs("dsrun game.nds [game.so] [--interpret] [--frames 600] [--shot folder] [--every 60] [--press 60:A,65:] [--seen game.seen] [--wave sound.wav] [--save game.sav] [--fine 1-8] [--each 0-4] [--smooth] [--edges] [--round] [--wide]\n", stderr);
+    std::fputs("dsrun game.nds [game.so] [--interpret] [--frames 600] [--shot folder] [--every 60] [--press 60:A,65:] [--seen game.seen] [--wave sound.wav] [--save game.sav] [--card card.img] [--camera 640x480.yuyv] [--fine 1-8] [--each 0-4] [--smooth] [--edges] [--round] [--wide]\n", stderr);
     return 2;
   }
   std::string why;
@@ -90,6 +92,7 @@ int main(int argc, char** argv) {
   }
   if (std::ifstream in(saved, std::ios::binary); !saved.empty() && in) ds::save.assign(std::istreambuf_iterator<char>(in), {});
   ds::reset(*rom);
+  if (auto file = ds::read_file(looks); !looks.empty()) ds::see(file);
   if (files.size() == 2 && !interpret) {
     void* library = dlopen(std::filesystem::absolute(files[1]).c_str(), RTLD_NOW);
     const auto module = library ? reinterpret_cast<const DsModule* (*)()>(dlsym(library, "ds_module")) : nullptr;

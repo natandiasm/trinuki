@@ -119,6 +119,18 @@ void capture(Capture& c, int n, int32_t mixed) {
   }
 }
 
+// a DSi mixes what its other processor plays into it, so many eighths of each
+void mix_in() {
+  const uint32_t how = dsi_sound();
+  const auto its = dsp_sound(how >> 13 & 1);
+  const int32_t own = int32_t(std::min(how & 15, 8u));
+  if (own == 8) return;
+  for (size_t side = 0; side < 2; ++side) {
+    int16_t& v = sound[sound.size() - 2 + side];
+    v = int16_t((v * own + its[side] * (8 - own)) / 8);
+  }
+}
+
 void sample() {
   if (!(master & 0x8000)) {
     sound.push_back(0), sound.push_back(0);
@@ -160,7 +172,10 @@ void sound_reset() {
 }
 
 void sound_until(int64_t time) {
-  for (; made_until + kSample <= time; made_until += kSample) sample();
+  for (; made_until + kSample <= time; made_until += kSample) {
+    sample();
+    if (dsi) mix_in();
+  }
 }
 
 // 0x400 to 0x51F, on the ARM7

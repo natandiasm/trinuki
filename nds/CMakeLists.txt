@@ -25,9 +25,15 @@ add_library(arm STATIC ${CORE}/common/arm_decode.cpp ${CORE}/common/thumb_decode
   ${CORE}/common/interpreter.cpp ${CORE}/profiles/armv5te_nds/arm_codegen.cpp)
 target_include_directories(arm SYSTEM PUBLIC ${CORE}/common ${CORE}/profiles/armv5te_nds ${CORE}/include)
 
-add_library(nds STATIC src/rom.cpp src/code.cpp src/memory.cpp src/cpu.cpp src/system.cpp src/devices.cpp src/dsi.cpp src/nand.cpp src/solid.cpp src/sound.cpp src/video.cpp)
+# the DSi's sound processor, from Teakra
+set(TEAKRA ${CMAKE_CURRENT_SOURCE_DIR}/third_party/teakra)
+add_library(teakra STATIC ${TEAKRA}/src/ahbm.cpp ${TEAKRA}/src/apbp.cpp ${TEAKRA}/src/btdmp.cpp ${TEAKRA}/src/dma.cpp ${TEAKRA}/src/memory_interface.cpp
+  ${TEAKRA}/src/mmio.cpp ${TEAKRA}/src/processor.cpp ${TEAKRA}/src/teakra.cpp ${TEAKRA}/src/timer.cpp)
+target_include_directories(teakra SYSTEM PUBLIC ${TEAKRA}/include PRIVATE ${TEAKRA}/src ${TEAKRA}/include/teakra/impl)
+
+add_library(nds STATIC src/rom.cpp src/code.cpp src/memory.cpp src/cpu.cpp src/system.cpp src/devices.cpp src/camera.cpp src/card.cpp src/dsi.cpp src/dsp.cpp src/nand.cpp src/solid.cpp src/sound.cpp src/video.cpp)
 target_include_directories(nds PUBLIC include src PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
-target_link_libraries(nds PUBLIC arm)
+target_link_libraries(nds PUBLIC arm teakra)
 target_compile_options(nds PRIVATE -Wall -Wextra)
 
 find_package(Threads REQUIRED)

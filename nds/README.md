@@ -30,15 +30,20 @@ programs were tried yet, no game.** It has the 16 MB of memory, the faster ARM9,
 and sound chip, the microphone, the system's SHA-1 and RSA calls, and the console's disk (`src/nand.cpp`): made up each time, with the player's
 settings, the game and its saves; only the saves are kept.
 
-Missing there: the sound processor (DSP), the cameras (they see grey), the SD card and the Wi-Fi. A copy that is still encrypted is refused: no
+- The sound processor (`src/dsp.cpp`), by Teakra. It costs little while it waits, and a lot when a program keeps it busy all the time.
+- The cameras (`src/camera.cpp`): on the phone, its own ones, asked for when a game looks through them.
+- A memory card of 1 GB (`src/card.cpp`), one for all games: `dsi-card.img` in the app's folder, a disk image any computer can open.
+
+Missing there: the Wi-Fi. A copy that is still encrypted is refused: no
 key of a console is here.
 
 ## Where it comes from
 
-Written from GBATEK and ARM's manuals, with two parts by others, under their own licenses:
+Written from GBATEK and ARM's manuals, with three parts by others, under their own licenses:
 
 - [`arm-recomp-core`](third_party/arm-recomp-core) (MIT): reads ARM instructions and writes them as C.
 - [`freebios`](third_party/freebios) (BSD-2-Clause): a free replacement for the console's built-in functions.
+- [`teakra`](third_party/teakra) (MIT): the DSi's sound processor, with some changes (its README says which).
 
 The idea of rounding a game's models with PN triangles comes from [SM64DS DX](https://github.com/SM64DS-DX/sm64ds-dx) (MIT). The code here is our own.
 

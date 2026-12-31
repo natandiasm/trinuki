@@ -54,7 +54,7 @@ engine of their own](nds/README.md), made for Trinuki.
 - **Ponpoko, its own graphics engine.** Draws the 3DS's graphics on the phone's GPU, keeping what it learns about each game so
   that it runs smoother the next time. It is based on picanative.
 - **Nintendo DS games (experimental).** Both screens, 3D, sound, touch and saves. Their 3D is drawn by the phone's GPU (OpenGL ES 3), or by the processor where that fails, at up to
-  4× the resolution, with smooth textures and edges, and in a 16:9 view that shows more of the world at the sides. Frames in between the game's own can bring it to 60 or 120 FPS, also when the 3D is on both screens. An option rounds the corners of characters and objects, in games that light them in 3D. 2D stays sharp at any screen size (Pixel AA). Games can hear the microphone. No wireless or DSi camera, and most graphics settings are for 3DS games only.
+  4× the resolution, with smooth textures and edges, and in a 16:9 view that shows more of the world at the sides. Frames in between the game's own can bring it to 60 or 120 FPS, also when the 3D is on both screens. An option rounds the corners of characters and objects, in games that light them in 3D. 2D stays sharp at any screen size (Pixel AA). Games can hear the microphone, and DSi games can see through the cameras and use a memory card. No wireless, and most graphics settings are for 3DS games only.
 - **Graphics settings:** internal resolution, anti-aliasing, FPS counter and more, for all games or for just one.
 
 ## Requirements

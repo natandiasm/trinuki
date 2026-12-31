@@ -44,6 +44,7 @@ struct Taken {      // for the drawing's thread
 struct {            // from the microphone's thread
   std::mutex its;
   std::vector<int16_t> sound;
+  std::vector<uint8_t> view;  // (from the camera's)
 } taken_in;
 #ifdef __ANDROID__
 ANativeWindow* window;
@@ -95,7 +96,7 @@ void write_save() {
 extern "C" {
 
 // null: it goes; else why not
-JNIEXPORT jstring JNICALL Java_trinuki_menu_DsActivity_open(JNIEnv* env, jclass, jstring rom, jstring module, jstring save, jstring seen, jstring log, jlong clock) {
+JNIEXPORT jstring JNICALL Java_trinuki_menu_DsActivity_open(JNIEnv* env, jclass, jstring rom, jstring module, jstring save, jstring card, jstring seen, jstring log, jlong clock) {
   if (std::freopen(text(env, log).c_str(), "w", stderr)) std::setvbuf(stderr, nullptr, _IOLBF, 4096);
   const auto no = [&](const std::string& why) {
     std::fprintf(stderr, "window: %s\n", why.c_str());
@@ -106,7 +107,7 @@ JNIEXPORT jstring JNICALL Java_trinuki_menu_DsActivity_open(JNIEnv* env, jclass,
   static std::optional<ds::Rom> game;  // the engine reads it as it goes
   game = ds::load_rom(text(env, rom), why);
   if (!game) return no(why);
-  ds::save = ds::read_file(save_path);
+  ds::save = ds::read_file(save_path), ds::card_path = text(env, card);
   ds::reset(*game);
   ds::set_clock(clock);
   void* library = dlopen(text(env, module).c_str(), RTLD_NOW);
@@ -133,6 +134,7 @@ JNIEXPORT jint JNICALL Java_trinuki_menu_DsActivity_picture(JNIEnv* env, jclass,
   {
     const std::lock_guard<std::mutex> hold(taken_in.its);
     if (!taken_in.sound.empty()) ds::hear(taken_in.sound), taken_in.sound.clear();
+    if (!taken_in.view.empty()) ds::see(taken_in.view), taken_in.view.clear();
   }
   ds::run_frame(picture);
   const auto now = Clock::now();
@@ -145,6 +147,7 @@ JNIEXPORT jint JNICALL Java_trinuki_menu_DsActivity_picture(JNIEnv* env, jclass,
   if (ms > 100) std::fprintf(stderr, "ds: a picture took %.0f ms, %.0f of them at work; %zu pieces of new code so far\n", ms, worked() - worked_before, ds::seen_code().size());
   second.total += ms, second.worst = std::max(second.worst, ms), ++second.pictures;
   if (const double passed = std::chrono::duration<double>(now - second.since).count(); passed >= 1) {
+    ds::card_keep();
     uint64_t executed = 0, interpreted = 0;
     for (const auto& p : ds::processors) executed += p.executed, interpreted += p.interpreted;
     const uint64_t did = executed - second.executed, slow = interpreted - second.interpreted;
@@ -212,6 +215,37 @@ JNIEXPORT void JNICALL Java_trinuki_menu_DsActivity_hear(JNIEnv* env, jclass, js
   env->GetShortArrayRegion(sound, 0, n, taken_in.sound.data() + before);
 }
 
+// Which camera the game looks through; what it sees, from a thread of its own: turned upright, and the middle of it
+JNIEXPORT jint JNICALL Java_trinuki_menu_DsActivity_looksThrough(JNIEnv*, jclass) { return ds::looks_through(); }
+JNIEXPORT void JNICALL Java_trinuki_menu_DsActivity_see(JNIEnv* env, jclass, jobject bright, jobject blue, jobject red, jint row, jint color_row, jint color_step, jint wide, jint high, jint turn) {
+  const auto plane = [&](jobject b) { return static_cast<const uint8_t*>(env->GetDirectBufferAddress(b)); };
+  const uint8_t *y = plane(bright), *u = plane(blue), *v = plane(red);
+  const jlong colors = jlong(high / 2 - 1) * color_row + jlong(wide / 2 - 1) * color_step + 1;
+  if (!y || !u || !v || wide < 2 || high < 2 || row < wide || color_step < 1 || env->GetDirectBufferCapacity(bright) < jlong(high - 1) * row + wide ||
+      std::min(env->GetDirectBufferCapacity(blue), env->GetDirectBufferCapacity(red)) < colors)
+    return;
+  const bool lies = turn == 90 || turn == 270;
+  const int up_wide = lies ? high : wide, up_high = lies ? wide : high;
+  const int part_wide = std::min(up_wide, up_high * 4 / 3), part_high = std::min(up_high, up_wide * 3 / 4);
+  static std::mutex one;  // (one camera goes as another comes)
+  static std::vector<uint8_t> view;
+  const std::lock_guard<std::mutex> alone(one);
+  view.resize(size_t(ds::kSeenWide * ds::kSeenHigh * 2));
+  uint8_t* to = view.data();
+  for (int i = 0; i < ds::kSeenHigh; ++i) {
+    const int b = (up_high - part_high) / 2 + i * part_high / ds::kSeenHigh;
+    for (int j = 0; j < ds::kSeenWide; ++j, to += 2) {
+      const int a = (up_wide - part_wide) / 2 + j * part_wide / ds::kSeenWide;
+      const int sx = turn == 90 ? b : turn == 180 ? wide - 1 - a : turn == 270 ? wide - 1 - b : a;
+      const int sy = turn == 90 ? high - 1 - a : turn == 180 ? high - 1 - b : turn == 270 ? a : b;
+      const size_t color = size_t(std::min(sy / 2, high / 2 - 1)) * size_t(color_row) + size_t(std::min(sx / 2, wide / 2 - 1)) * size_t(color_step);
+      to[0] = y[size_t(sy) * size_t(row) + size_t(sx)], to[1] = (j & 1 ? v : u)[color];
+    }
+  }
+  const std::lock_guard<std::mutex> hold(taken_in.its);
+  taken_in.view.swap(view);
+}
+
 // The last picture with its 3D as it is shown; `which`: of the ones in between, the last being the game's own. 0: none
 JNIEXPORT jint JNICALL Java_trinuki_menu_DsActivity_finer(JNIEnv* env, jclass, jobject pixels, jint which) {
   if (which < 0 || which >= ds::solid_views) return 0;
@@ -269,6 +303,7 @@ JNIEXPORT void JNICALL Java_trinuki_menu_DsActivity_closeGpu(JNIEnv*, jclass) {
 // The game is left, or out of sight: nothing is lost if Android ends it. True: it met code not converted yet
 JNIEXPORT jboolean JNICALL Java_trinuki_menu_DsActivity_keep(JNIEnv*, jclass) {
   if (ds::save_changed || until_saved) ds::save_changed = false, write_save();
+  ds::card_keep();
   std::vector<ds::Seen> all = ds::load_seen(seen_path);
   std::set<std::tuple<int, bool, uint32_t, std::vector<uint8_t>>> known;
   for (const auto& s : all) known.emplace(s.core, s.thumb, s.start, s.bytes);
