@@ -194,6 +194,9 @@ void Renderer::tell_memory() {
                more(&Stats::lists_run), ms(&Stats::lists), ms(&Stats::record), ms(&Stats::textures), ms(&Stats::pipelines_time),
                ms(&Stats::encode), more(&Stats::draws), more(&Stats::draws_alike), more(&Stats::general), more(&Stats::worked), ms(&Stats::wait), more(&Stats::passes), more(&Stats::textures_decoded),
                more(&Stats::textures_compressed));
+  std::fprintf(stderr, "[picanative] of the draws: fitting here %.0f ms, waiting for the other cores' fitting %.0f ms, finding their arrays %.0f ms, their pipelines %.0f ms, "
+               "texture chains made again %llu in %.0f ms, vertices on the processor %.0f ms\n", ms(&Stats::fit_here), ms(&Stats::fit_wait), ms(&Stats::shape_time),
+               ms(&Stats::pipeline_time), more(&Stats::chains_remade), ms(&Stats::chain_time), ms(&Stats::vertices_time));
   told_stats_ = stats_;
   static double aside = 0, waited = 0; // so far
   std::fprintf(stderr, "[picanative] handed to the GPU by a thread of its own: %.0f ms, waited for %.0f ms\n", (gpu_.queue.aside() - aside) * 1000, (gpu_.queue.waited() - waited) * 1000);

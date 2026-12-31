@@ -172,6 +172,8 @@ public:
     double tex_writeback = 0, tex_known = 0, tex_hash = 0, tex_decode = 0;
     uint64_t tex_calls = 0, textures_updated = 0; // updated: in part, in place
     double vertices_time = 0;     // of those: the vertices made on the processor
+    double fit_here = 0, fit_wait = 0, chain_time = 0, shape_time = 0, pipeline_time = 0, place_time = 0; // PN_LOG_SLOW: of the draws (sampled where marked)
+    uint64_t chains_remade = 0;
     uint64_t vertices_worked = 0;
     uint64_t stores_dropped = 0, gpu_texture_copies = 0, chains_made = 0, unseen = 0, outside = 0, triangles = 0, triangles_outside = 0, stores_late = 0, loads_late = 0, transfers_late = 0, copies_late = 0, pictures_late = 0; // waits for the GPU spared
     double submit_buffers = 0, submit_draws = 0; // of encoding: the buffers made, the draws encoded

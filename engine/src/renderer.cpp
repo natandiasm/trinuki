@@ -1155,6 +1155,8 @@ wgpu::TextureView Renderer::chain_texture(const pica::State& state, uint32_t add
   for (Surface* s : of)
     if (s) s->used = tick_;
   if (chain.texture && chain.made_of == made_of) return chain.view;
+  Timed chain_timed{stats_.chain_time};
+  ++stats_.chains_remade;
   deliver(address, bytes);
   submit_for(of, chain.view); // the draws into the levels first, and those that read the texture as it was
   if (!chain.texture) {
@@ -2509,6 +2511,8 @@ void Renderer::record(const pica::State& state, bool indexed, const std::vector<
       fits_.push_back({fitting});
       fitting_ = true;
     } else if (bytes) {
+      static uint32_t fit_turn = 0;
+      Sampled fit_timed{stats_.fit_here, fit_turn};
       for (uint32_t i = 0; i < corners; ++i) names_[i] -= low;
       const auto scale = static_cast<float>(scale_);
       const uint32_t left_in = vertex_batch::fit({placed_.at, bytes + placed_.field.offset, placed_.of.stride, placed_.of.count, placed_.field.type, placed_.field.count,
@@ -2582,8 +2586,11 @@ void Renderer::record(const pica::State& state, bool indexed, const std::vector<
   // on the GPU already, or copied; all of a draw's from one buffer
   uint32_t places[12];
   d.shapes = !immediate && !layout.loaders.empty() && layout.loaders.size() <= std::size(places);
-  for (size_t l = 0; l < layout.loaders.size() && d.shapes; ++l)
+  static uint32_t shape_turn = 0;
+  for (size_t l = 0; l < layout.loaders.size() && d.shapes; ++l) {
+    Sampled shape_timed{stats_.shape_time, shape_turn};
     d.shapes = (places[l] = kept && seen_shapes_.round == round_ && seen_shapes_.known[l] ? seen_shapes_.at[l] : array(l, &Renderer::shape_at)) != UINT32_MAX;
+  }
   for (size_t l = 0; l < layout.loaders.size() && !immediate; ++l) {
     const auto& loader = layout.loaders[l];
     const uint32_t at = d.shapes ? places[l] : array(l, &Renderer::arena_copy);
@@ -2727,7 +2734,7 @@ void Renderer::record(const pica::State& state, bool indexed, const std::vector<
     draw::fill_general(config, du);
   } else {
     const uint64_t general = stats_.general, worked = stats_.worked;
-    d.pipeline = pipeline_for(config, vs, du, d.program);
+    { static uint32_t pipe_turn = 0; Sampled pipe_timed{stats_.pipeline_time, pipe_turn}; d.pipeline = pipeline_for(config, vs, du, d.program); }
     if (kept) { // (the general one goes with settings of the draw's, and until its own is there only)
       const bool own = general == stats_.general && worked == stats_.worked;
       kept->pipeline = own ? d.pipeline : nullptr, kept->tick = tick_, kept->aligned = fits;
@@ -2802,7 +2809,7 @@ void Renderer::fits_in() {
   // the draw being recorded (a texture's flush in the middle of it) waits for its end
   const size_t ready = fits_.size() - (fitting_ ? 1 : 0);
   if (!ready) return;
-  vertex_batch::fits_done();
+  { Timed waited{stats_.fit_wait}; vertex_batch::fits_done(); }
   std::vector<char> none; // the draws with no triangle left
   for (size_t k = 0; k < ready; ++k) {
     const Fit& f = fits_[k];
