@@ -494,12 +494,6 @@ bool Renderer::copy_late(uint32_t input, uint32_t output, uint32_t size, uint32_
   const auto span = [&](uint32_t line, uint32_t skip) { return size + (size - 1) / line * skip; };
   const uint32_t in_span = span(in_line, in_skip), out_span = span(out_line, out_skip);
   if (overlap(input, in_span, output, out_span) || !(late_in(input, in_span) || (out_span != size && late_in(output, out_span)))) return false;
-  // A few pixels into main memory are the processor's to read, as soon as the GPU is told done (Mario Kart 7 copies 256
-  // bytes of what it drew there, two places in turn, to see what is in front: its walls came and went with what was
-  // there before). It does not say so first, and only its writes are watched: those are done at once. A picture
-  // (Luigi's Mansion 2's, put together by copies) is larger
-  constexpr uint32_t kFcram = 0x20000000, kRead = 16u << 10;
-  if (output >= kFcram && out_span <= kRead) return false;
   const uint8_t* now = memory_.map(output, out_span);
   uint32_t at = 0, start = 0;
   const wgpu::Buffer from = now ? gathered(input, in_span, at, false) : nullptr;
