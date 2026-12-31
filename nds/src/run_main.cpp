@@ -70,12 +70,14 @@ int main(int argc, char** argv) {
     else if (a == "--wave" && more) wave = argv[++i];
     else if (a == "--save" && more) saved = argv[++i];
     else if (a == "--seen" && more) seen = argv[++i];
-    else if (a == "--fine" && more) ds::fineness = std::clamp(std::atoi(argv[++i]), 1, 4);
+    else if (a == "--fine" && more) ds::fineness = std::clamp(std::atoi(argv[++i]), 1, 8);
     else if (a == "--smooth") ds::smooth_textures = true;
+    else if (a == "--edges") ds::smooth_edges = true;
+    else if (a == "--wide") ds::side = ds::kSide;
     else files.push_back(a);
   }
   if (files.empty() || files.size() > 2) {
-    std::fputs("dsrun game.nds [game.so] [--interpret] [--frames 600] [--shot folder] [--every 60] [--press 60:A,65:] [--seen game.seen] [--wave sound.wav] [--save game.sav] [--fine 1-4] [--smooth]\n", stderr);
+    std::fputs("dsrun game.nds [game.so] [--interpret] [--frames 600] [--shot folder] [--every 60] [--press 60:A,65:] [--seen game.seen] [--wave sound.wav] [--save game.sav] [--fine 1-8] [--smooth] [--edges] [--wide]\n", stderr);
     return 2;
   }
   std::string why;
@@ -116,10 +118,10 @@ int main(int argc, char** argv) {
       char name[24];
       std::snprintf(name, sizeof name, "%05d.ppm", f + 1);
       save(std::filesystem::path(shots) / name, picture);
-      if (ds::fineness > 1 && ds::fine_picture.screen) {
+      if (ds::fine_picture.screen) {
         std::snprintf(name, sizeof name, "%05d-fine.ppm", f + 1);
         std::ofstream out(std::filesystem::path(shots) / name, std::ios::binary);
-        out << "P6\n" << 256 * ds::fineness << " " << 192 * ds::fineness << "\n255\n";
+        out << "P6\n" << ds::fine_picture.wide * ds::fine_picture.scale << " " << 192 * ds::fine_picture.scale << "\n255\n";
         for (uint32_t c : ds::fine_picture.pixels) out.put(char(c)).put(char(c >> 8)).put(char(c >> 16));
       }
     }

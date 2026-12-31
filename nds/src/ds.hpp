@@ -161,11 +161,15 @@ extern std::array<uint32_t, 256 * 192> solid;
 // What a game can read back stays the console's size.
 extern int fineness;
 extern bool smooth_textures;
+extern bool smooth_edges;    // drawn twice as fine as shown: `fineness` is of the picture shown times two then
+// A wider view of the 3D: this many points more on each side of the screen, or 0. The game does not know.
+constexpr int kSide = 43;    // 342 by 192: 16:9
+extern int side;
 extern std::vector<uint32_t> solid_fine;  // the 3D part so, when fineness > 1
 struct FinePicture {
   int screen = 0;  // the one with the 3D part: 0 none (the picture has all there is), 1 upper, 2 lower
-  int scale = 1;
-  std::vector<uint32_t> pixels;  // 256 * scale by 192 * scale
+  int scale = 1, wide = 256;     // the points across; more than 256 with a wider view
+  std::vector<uint32_t> pixels;  // wide * scale by 192 * scale
 };
 extern FinePicture fine_picture;
 void solid_reset();

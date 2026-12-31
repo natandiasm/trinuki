@@ -103,7 +103,7 @@ JNIEXPORT jint JNICALL Java_trinuki_menu_DsActivity_picture(JNIEnv* env, jclass,
     // a picture has 16.7 ms, and the screen's drawing needs some; one slow second (a place that loads) says nothing
     heavy_seconds = second.total / second.pictures > 14 ? heavy_seconds + 1 : 0;
     if (by_itself && ds::fineness > 1 && heavy_seconds == 3) {
-      ds::fineness = 1;
+      ds::fineness = 1, ds::smooth_edges = false;
       std::fprintf(stderr, "ds: the 3D goes to the console's own resolution: too heavy for this device\n");
     }
     second = {now, 0, 0, 0, executed, interpreted};
@@ -120,10 +120,12 @@ JNIEXPORT jint JNICALL Java_trinuki_menu_DsActivity_picture(JNIEnv* env, jclass,
   return n;
 }
 
-JNIEXPORT void JNICALL Java_trinuki_menu_DsActivity_look(JNIEnv*, jclass, jint scale, jboolean smooth) {
+JNIEXPORT void JNICALL Java_trinuki_menu_DsActivity_look(JNIEnv*, jclass, jint scale, jboolean smooth, jboolean edges, jboolean wide) {
   by_itself = scale == 0, heavy_seconds = 0;
-  ds::fineness = std::clamp(scale == 0 ? 2 : int(scale), 1, 4), ds::smooth_textures = smooth;
-  std::fprintf(stderr, "ds: 3D at %dx%s, textures %s\n", ds::fineness, by_itself ? " (automatic)" : "", smooth ? "smooth" : "as they are");
+  const int shown = std::clamp(scale == 0 ? 2 : int(scale), 1, 4);
+  ds::fineness = shown * (edges ? 2 : 1), ds::smooth_edges = edges, ds::smooth_textures = smooth, ds::side = wide ? ds::kSide : 0;
+  std::fprintf(stderr, "ds: 3D at %dx%s, textures %s, edges %s, %s\n", shown, by_itself ? " (automatic)" : "", smooth ? "smooth" : "as they are",
+               edges ? "smooth" : "as they are", wide ? "16:9" : "4:3");
 }
 
 JNIEXPORT jint JNICALL Java_trinuki_menu_DsActivity_finer(JNIEnv* env, jclass, jobject pixels) {
@@ -131,7 +133,7 @@ JNIEXPORT jint JNICALL Java_trinuki_menu_DsActivity_finer(JNIEnv* env, jclass, j
   const size_t size = f.pixels.size() * 4;
   if (!f.screen || size > size_t(env->GetDirectBufferCapacity(pixels))) return 0;
   std::memcpy(env->GetDirectBufferAddress(pixels), f.pixels.data(), size);
-  return jint(f.scale * 4 + f.screen);
+  return jint(f.scale * 4 + f.screen);  // (how wide it is, whoever asked for it knows)
 }
 
 // The game is left, or out of sight: nothing is lost if Android ends it. True: it met code not converted yet

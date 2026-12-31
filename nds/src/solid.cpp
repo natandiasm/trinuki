@@ -16,7 +16,8 @@ namespace ds {
 std::array<uint32_t, 256 * 192> solid;  // 5 bits a color, red lowest; the opacity (0 to 31) from bit 16
 std::vector<uint32_t> solid_fine;
 int fineness = 1;
-bool smooth_textures;
+bool smooth_textures, smooth_edges;
+int side;
 
 namespace {
 
@@ -164,22 +165,29 @@ Vertex between(const Vertex& a, const Vertex& b, int64_t da, int64_t db) {
   return v;
 }
 
-int cut(Vertex* v, int n, int axis, int sign) {
+// `more`: how far that side is, in 256ths of the screen's half
+int cut(Vertex* v, int n, int axis, int sign, int64_t more = 256) {
   Vertex out[10];
   int m = 0;
-  const auto inside = [&](const Vertex& a) { return int64_t(a.at[3]) - int64_t(sign) * a.at[axis]; };
+  const auto inside = [&](const Vertex& a) { return a.at[3] * more - int64_t(sign) * a.at[axis] * 256; };
   for (int i = 0; i < n; ++i) {
     const Vertex &a = v[i], &b = v[(i + 1) % n];
     const int64_t da = inside(a), db = inside(b);
     if (da >= 0 && m < 10) out[m++] = a;
     if ((da >= 0) != (db >= 0) && m < 10) {
       out[m] = between(a, b, da, db);
-      out[m].at[axis] = sign * out[m].at[3];
+      out[m].at[axis] = int32_t(sign * (out[m].at[3] * more / 256));
       ++m;
     }
   }
   std::copy(out, out + m, v);
   return m;
+}
+
+bool sees_wider() {
+  if (!side || view[0] || view[2] != 255) return false;
+  const Matrix& m = clip_matrix();
+  return m[3] || m[7] || m[11];
 }
 
 void finish(const Vertex* from, int n) {
@@ -199,9 +207,11 @@ void finish(const Vertex* from, int n) {
   if (!(attributes & 0x1000))  // beyond the far side: whole or not at all
     for (int i = 0; i < n; ++i)
       if (v[i].at[2] > v[i].at[3]) return;
+  // what is seen in depth goes on beyond the sides; a flat menu or a score stays where it is
+  const int beyond = sees_wider() ? ds::side : 0;
   for (int axis = 2; axis >= 0; --axis)
     for (int sign : {1, -1})
-      if (n = cut(v, n, axis, sign); n < 3) return;
+      if (n = cut(v, n, axis, sign, axis ? 256 : 256 + 2 * beyond); n < 3) return;
 
   Polygon p;
   p.attributes = attributes, p.texture = texture, p.palette = palette, p.count = n;
@@ -212,9 +222,9 @@ void finish(const Vertex* from, int n) {
   for (int i = 0; i < n; ++i) {
     const int64_t w = std::max(1, v[i].at[3]);
     Corner& c = p.corners[i];
-    c.x = int((v[i].at[0] + w) * wide * 256 / (2 * w)) + view[0] * 256;
+    c.x = int(((v[i].at[0] + w) * wide * 256 + 2 * w * beyond * 256) / (2 * w)) + (view[0] - beyond) * 256;
     c.y = int((w - v[i].at[1]) * tall * 256 / (2 * w)) + (191 - view[3]) * 256;
-    c.x = std::clamp(c.x, 0, 256 * 256), c.y = std::clamp(c.y, 0, 192 * 256);
+    c.x = std::clamp(c.x, -beyond * 256, (256 + beyond) * 256), c.y = std::clamp(c.y, 0, 192 * 256);
     c.w = 1.0f / float(w);
     c.z = float((v[i].at[2] * 0x4000ll / w + 0x3FFF) * 0x200);
     for (int k = 0; k < 3; ++k) c.color[k] = float(v[i].color[k]) * c.w;
@@ -376,6 +386,7 @@ void run(int command, const uint32_t* p) {
           v[j] = sum >> 12;
         }
         int here = 0;
+        if (sees_wider()) v[0] = v[0] * 256 / (256 + 2 * side);  // what a wider view shows is not to be left out
         for (int i = 0; i < 3; ++i) here |= (v[i] > v[3]) << (i * 2) | (v[i] < -v[3]) << (i * 2 + 1);
         outside &= here;
       }
@@ -545,14 +556,14 @@ void draw(const Polygon& p, const Texture* t, uint32_t control, bool by_w, int f
   const uint8_t id = p.attributes >> 24 & 63;
   const uint32_t least = control & 4 ? io[0][0x340 / 2] & 31 : 0;
 
-  const int fine = fineness, line = 256 * fine;
+  const int fine = fineness, line = (256 + 2 * side) * fine;
   const bool smooth = smooth_textures && t;
   const float middle = fine > 1 || smooth ? .5f : 0;  // of a point; the console takes its corner
   const Smooth filter = smooth ? Smooth(p) : Smooth(Polygon{});
   struct { int x, y; } at[10];
   int top = INT32_MAX, bottom = INT32_MIN;
   for (int i = 0; i < p.count; ++i) {
-    at[i] = {p.corners[i].x * fine >> 8, p.corners[i].y * fine >> 8};
+    at[i] = {(p.corners[i].x + side * 256) * fine >> 8, p.corners[i].y * fine >> 8};
     top = std::min(top, at[i].y), bottom = std::max(bottom, at[i].y);
   }
 
@@ -586,7 +597,7 @@ void draw(const Polygon& p, const Texture* t, uint32_t control, bool by_w, int f
     if (!found) continue;
     const int width = std::max(1, right.x - left.x);
     const float each = 1.0f / float(width);
-    for (int x = left.x; x < left.x + width && x < line; ++x) {
+    for (int x = std::max(left.x, 0); x < left.x + width && x < line; ++x) {
       if (wire && y >= top + fine && y < bottom - fine && x >= left.x + fine && x < left.x + width - fine) continue;
       const float k = (float(x - left.x) + middle) * each;
       const float w = 1.0f / (left.w + (right.w - left.w) * k);
@@ -780,9 +791,10 @@ void solid_draw() {
   empty.color = wider(uint16_t(clear), clear >> 16 & 31), empty.depth = float(far * 0x200 + (far == 0x7FFF ? 0x1FF : 0));
   empty.solid_id = clear >> 24 & 63, empty.clear_id = 255, empty.fog = clear & 0x8000, empty.stencil = false;
   if (control & 0x4000) say_once("a picture behind the 3D is not drawn yet", 0);
-  const int fine = fineness, line = 256 * fine;
+  const int fine = fineness, line = (256 + 2 * side) * fine;
+  const bool better = fine > 1 || side;
   dots.resize(size_t(line * 192 * fine));
-  if (fine > 1) solid_fine.resize(dots.size());
+  if (better) solid_fine.resize(dots.size());
   std::vector<const Texture*> its;  // before the threads: this fills the table
   its.reserve(shown.size());
   for (const Polygon& p : shown) its.push_back(control & 1 && p.texture >> 26 & 7 ? &texture_of(p.texture, p.palette) : nullptr);
@@ -800,7 +812,7 @@ void solid_draw() {
   const auto far_from = [&](const Dot& d) { return std::min(0x7FFF, int(d.depth / 0x200)); };
   const uint32_t fog_color = wider(io[0][0x358 / 2], io[0][0x35A / 2] & 31);
   const uint8_t* fog_table = reinterpret_cast<const uint8_t*>(io[0] + 0x360 / 2);
-  uint32_t* const out = fine > 1 ? solid_fine.data() : solid.data();
+  uint32_t* const out = better ? solid_fine.data() : solid.data();
   bands([&](int band) {
   const size_t wide = size_t(line), thick_line = size_t(fine), high = 192 * thick_line;
   for (size_t n = size_t(band * kBand * fine) * wide, end = n + size_t(kBand * fine) * wide; n < end; ++n) {
@@ -829,14 +841,14 @@ void solid_draw() {
     }
     out[n] = (color >> 1 & 31) | (color >> 9 & 31) << 5 | (color >> 17 & 31) << 10 | (color >> 24 & 31) << 16;
   }
-  if (fine == 1) return;
+  if (!better) return;
   // the console's own picture of it, which a game may keep: each point the middle of its finer ones
   for (int y = band * kBand; y < (band + 1) * kBand; ++y)
     for (int x = 0; x < 256; ++x) {
       uint32_t sum[3] = {0, 0, 0}, all = 0;
       for (int i = 0; i < fine; ++i)
         for (int j = 0; j < fine; ++j) {
-          const uint32_t v = out[size_t((y * fine + i) * line + x * fine + j)], a = v >> 16;
+          const uint32_t v = out[size_t((y * fine + i) * line + (side + x) * fine + j)], a = v >> 16;
           for (int c = 0; c < 3; ++c) sum[c] += (v >> (5 * c) & 31) * a;
           all += a;
         }

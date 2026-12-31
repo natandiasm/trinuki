@@ -51,7 +51,7 @@ public final class DsActivity extends Activity implements GameMenu.Over, Surface
   // nds/android/player.cpp
   private static native String open(String rom, String module, String save, String seen, String log, long clock);
   private static native int picture(int buttons, int x, int y, ByteBuffer pixels, short[] sound);
-  private static native void look(int scale, boolean smooth);  // scale: of the 3D; 0: 2, and 1 where that is too heavy
+  private static native void look(int scale, boolean smooth, boolean edges, boolean wide);  // scale: of the 3D; 0: 2, and 1 where that is too heavy
   private static native int finer(ByteBuffer pixels);         // the screen with 3D, finer: 4 * its scale + 1 for the upper, 2 for the lower; 0: none
   private static native boolean keep();
 
@@ -75,8 +75,7 @@ public final class DsActivity extends Activity implements GameMenu.Over, Surface
   private Bitmap next = Bitmap.createBitmap(WIDE, 2 * TALL, Bitmap.Config.ARGB_8888), shown = Bitmap.createBitmap(WIDE, 2 * TALL, Bitmap.Config.ARGB_8888);
   private Bitmap nextFine, shownFine;                    // the screen with 3D, when it is finer than the console's
   private int fineNext, fineShown;                       // (as `finer` says)
-  private volatile int scale;
-  private volatile boolean smooth;
+  private volatile int look;                             // how the 3D is drawn: its scale, and 8 smooth textures, 16 smooth edges, 32 a wide view
   private boolean fresh;                                 // `next` was not drawn yet
   private volatile RectF upper = new RectF(), lower = new RectF();
   private volatile boolean crisp;
@@ -118,8 +117,8 @@ public final class DsActivity extends Activity implements GameMenu.Over, Surface
     fps.setVisibility(settings.value("show_fps").equals("on") ? View.VISIBLE : View.GONE);
     pad = Pads.read(settings.raw("pad"));
     crisp = settings.value("sharpen").equals("on");
-    scale = settings.value("ds_scale").equals("auto") ? 0 : Integer.parseInt(settings.value("ds_scale"));
-    smooth = settings.value("ds_smooth").equals("on");
+    look = (settings.value("ds_scale").equals("auto") ? 0 : Integer.parseInt(settings.value("ds_scale")))
+        | (settings.value("ds_smooth").equals("on") ? 8 : 0) | (settings.value("ds_edges").equals("on") ? 16 : 0) | (settings.value("ds_wide").equals("on") ? 32 : 0);
     if (touch != null) touch.close();
     String controls = settings.value("touch");
     touch = controls.equals("off") ? null : new TouchControls(this, (buttons, x, y, cx, cy) -> fingers = buttons, new File(getExternalFilesDir(null), "touch-ds.txt"), controls,
@@ -224,13 +223,13 @@ public final class DsActivity extends Activity implements GameMenu.Over, Surface
     int count = 0;
     while (playing) {
       long before = System.nanoTime();
-      int at = touched, n, fine = 0, look = scale * 2 + (smooth ? 1 : 0);
+      int at = touched, n, fine = 0, now3d = look, wide = (now3d & 32) != 0 ? Settings.DS_WIDE : WIDE;
       synchronized (ENGINE) {
-        if (look != asked) look(look / 2, (look & 1) != 0);
-        asked = look;
+        if (now3d != asked) look(now3d & 7, (now3d & 8) != 0, (now3d & 16) != 0, (now3d & 32) != 0);
+        asked = now3d;
         n = picture(fingers | keys | sticks, at < 0 ? -1 : at & 255, at < 0 ? -1 : at >> 8, pixels, samples);
-        if (look / 2 != 1) {
-          if (finer == null) finer = ByteBuffer.allocateDirect(16 * WIDE * TALL * 4);
+        if ((now3d & ~8) != 1) { // (else the picture has all there is)
+          if (finer == null) finer = ByteBuffer.allocateDirect(16 * Settings.DS_WIDE * TALL * 4);
           fine = finer(finer);
         }
       }
@@ -244,8 +243,8 @@ public final class DsActivity extends Activity implements GameMenu.Over, Surface
         next.copyPixelsFromBuffer(pixels);
         fineNext = fine;
         if (fine != 0) {
-          int wide = WIDE * (fine >> 2);
-          if (nextFine == null || nextFine.getWidth() != wide) nextFine = Bitmap.createBitmap(wide, TALL * (fine >> 2), Bitmap.Config.ARGB_8888);
+          int w = wide * (fine >> 2);
+          if (nextFine == null || nextFine.getWidth() != w || nextFine.getHeight() != TALL * (fine >> 2)) nextFine = Bitmap.createBitmap(w, TALL * (fine >> 2), Bitmap.Config.ARGB_8888);
           finer.rewind();
           nextFine.copyPixelsFromBuffer(finer);
         }
@@ -362,7 +361,7 @@ public final class DsActivity extends Activity implements GameMenu.Over, Surface
         new Canvas(shown).drawBitmap(next, 0, 0, null);
         fineShown = fineNext;
         if (fineShown != 0) {
-          if (shownFine == null || shownFine.getWidth() != nextFine.getWidth()) shownFine = Bitmap.createBitmap(nextFine.getWidth(), nextFine.getHeight(), Bitmap.Config.ARGB_8888);
+          if (shownFine == null || shownFine.getWidth() != nextFine.getWidth() || shownFine.getHeight() != nextFine.getHeight()) shownFine = Bitmap.createBitmap(nextFine.getWidth(), nextFine.getHeight(), Bitmap.Config.ARGB_8888);
           shownFine.eraseColor(Color.BLACK);
           new Canvas(shownFine).drawBitmap(nextFine, 0, 0, null);
         }
@@ -379,12 +378,28 @@ public final class DsActivity extends Activity implements GameMenu.Over, Surface
       try {
         p.setFilterBitmap(!crisp);
         c.drawColor(Color.BLACK);
-        if (!up.isEmpty()) c.drawBitmap((fineShown & 3) == 1 ? shownFine : shown, (fineShown & 3) == 1 ? null : one, up, p);
-        if (!low.isEmpty()) c.drawBitmap((fineShown & 3) == 2 ? shownFine : shown, (fineShown & 3) == 2 ? null : two, low, p);
+        for (int i = 0; i < 2; ++i) {
+          RectF to = i == 0 ? up : low;
+          if (to.isEmpty()) continue;
+          boolean finer = (fineShown & 3) == i + 1;
+          // a picture and its place may not be of the same width: the wide view is only for the top screen
+          float across = finer ? (float) shownFine.getWidth() * TALL / shownFine.getHeight() : WIDE, room = to.width() * TALL / to.height();
+          if (across > room + 1) c.drawBitmap(shownFine, middle(shownFine, room / across), to, p);
+          else {
+            RectF inside = new RectF(to);
+            if (across < room - 1) inside.inset(to.width() * (1 - across / room) / 2, 0);
+            c.drawBitmap(finer ? shownFine : shown, finer ? null : i == 0 ? one : two, inside, p);
+          }
+        }
       } finally {
         holder.unlockCanvasAndPost(c);
       }
     }
+  }
+
+  private static Rect middle(Bitmap b, float part) {
+    int off = Math.round(b.getWidth() * (1 - part) / 2);
+    return new Rect(off, 0, b.getWidth() - off, b.getHeight());
   }
 
   // ---- the player's hands ----

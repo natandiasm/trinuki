@@ -14,6 +14,8 @@ namespace {
 constexpr uint16_t kSolid = 0x8000;
 using Line = std::array<uint16_t, 256>;  // colors of 15 bits; the highest one: there is something here
 
+bool sides_shown, sides_now;  // the wider view: in this picture, and in the next one
+int in_front, deep;           // (counted for that)
 int32_t reference[2][2][2];  // [engine][background - 2][x, y]: where a turned background's line starts
 
 template <class T>
@@ -250,6 +252,7 @@ struct Engine {
       return over;
     };
     if (fine && has_solid) {
+      if (y == 0) sides_shown = sides_now, sides_now = false, in_front = deep = 0;
       // the two uppermost without the 3D part, and how many are over it
       Line over, below;
       std::array<uint8_t, 256> its, of, above;
@@ -270,7 +273,8 @@ struct Engine {
             if (figures[x] && order[x] == priority && allowed[x] & 16) lay(figures, 4, x);
       }
       const size_t k = size_t(fineness);
-      fine->resize(256 * k * k);
+      const size_t across = size_t(256 + 2 * side);
+      fine->resize(across * k * k);
       const uint32_t from = r[8] & 511;
       for (size_t x = 0; x < 256; ++x) {
         const uint16_t plain = mixed(over[x], its[x], below[x], of[x], x, 31);
@@ -279,11 +283,26 @@ struct Engine {
           for (size_t j = 0; j < k; ++j) {
             uint16_t v = plain;
             if (above[x] < 2 && sx < 256)
-              if (const uint32_t s = solid_fine[((size_t(y) * k + i) * 256 + sx) * k + j]; s >> 16)
+              if (const uint32_t s = solid_fine[((size_t(y) * k + i) * across + size_t(side) + sx) * k + j]; s >> 16)
                 v = above[x] ? mixed(over[x], its[x], uint16_t(s) | kSolid, 0, x, 31) : mixed(uint16_t(s) | kSolid, 0, over[x], its[x], x, uint8_t(s >> 16));
-            (*fine)[(i * 256 + x) * k + j] = v;
+            (*fine)[(i * across + size_t(side) + x) * k + j] = v;
+          }
+        in_front += above[x] == 0;
+      }
+      const uint32_t nothing = (r[0x350 / 2] & 0x7FFFu) | (r[0x352 / 2] & 31u) << 16;  // the color where no 3D is
+      for (size_t x = 0; x < size_t(2 * side); ++x) {
+        const bool leftmost = x < size_t(side);
+        const size_t by = leftmost ? 0 : 255, to = leftmost ? x : x + 256;  // as the last point of the screen is
+        const uint16_t plain = mixed(over[by], its[by], below[by], of[by], by, 31);
+        for (size_t i = 0; i < k; ++i)
+          for (size_t j = 0; j < k; ++j) {
+            const uint32_t s = from ? 0 : solid_fine[((size_t(y) * k + i) * across + to) * k + j];
+            deep += s >> 16 && s != nothing;
+            (*fine)[(i * across + to) * k + j] = !sides_shown ? 0 : s >> 16 ? mixed(uint16_t(s) | kSolid, 0, color(0), 5, by, uint8_t(s >> 16)) : plain;
           }
       }
+      // a wider view is only shown where there is one: the 3D is what the screen shows, and it goes on beyond its sides
+      if (y == 191) sides_now = side && in_front * 4 > 256 * 192 && size_t(deep) * 3 > size_t(2 * side) * 192 * k * k;
     }
     for (size_t x = 0; x < 256; ++x) out[x] = mixed(out[x], who[x], under[x], whose[x], x, opacity[x]);
   }
@@ -320,7 +339,7 @@ struct Engine {
     Line drawn;
     static std::vector<uint16_t> fine;
     fine.clear();
-    if (show == 1 || captures) layers(y, drawn, !e && fineness > 1 && show == 1 ? &fine : nullptr);
+    if (show == 1 || captures) layers(y, drawn, !e && (fineness > 1 || side) && show == 1 ? &fine : nullptr);
     if (captures) capture(y, drawn);
     switch (show) {
       case 1: out = drawn; break;
@@ -332,6 +351,7 @@ struct Engine {
     }
     const uint32_t bright = r[0x36] >> 14, by = std::min(16, r[0x36] & 31);
     const auto seen = [&](uint16_t from) {
+      if (!from) return 0xFF000000;  // beyond the screen, not even its brightness counts
       uint32_t rgba = 0xFF000000;
       for (int i = 0; i < 3 && lit; ++i) {
         uint32_t v = from >> (5 * i) & 31;
@@ -342,19 +362,33 @@ struct Engine {
       }
       return rgba;
     };
-    for (size_t x = 0; x < 256; ++x) pixels[x] = seen(out[x]);
+    for (size_t x = 0; x < 256; ++x) pixels[x] = seen(out[x] | kSolid);
     if (e) return;
-    if (y == 0) fine_picture.screen = 0, fine_picture.scale = fineness;
-    if (fineness == 1) return;
-    const size_t k = size_t(fineness), wide = 256 * k;
-    fine_picture.pixels.resize(wide * 192 * k);
-    uint32_t* const to = fine_picture.pixels.data() + size_t(y) * k * wide;
-    if (!fine.empty()) {
-      fine_picture.screen = screen;
-      for (size_t n = 0; n < fine.size(); ++n) to[n] = seen(fine[n]);
-    } else {
-      for (size_t n = 0; n < wide * k; ++n) to[n] = pixels[n % wide / k];
+    const size_t k = size_t(fineness), part = smooth_edges && k % 2 == 0 ? 2 : 1, shown = k / part, across = size_t(256 + 2 * side), wide = across * shown;
+    if (y == 0) fine_picture.screen = 0, fine_picture.scale = int(shown), fine_picture.wide = int(across);
+    if (fineness == 1 && !side) return;
+    fine_picture.pixels.resize(wide * 192 * shown);
+    uint32_t* const to = fine_picture.pixels.data() + size_t(y) * shown * wide;
+    if (fine.empty()) {
+      for (size_t n = 0; n < wide * shown; ++n) {
+        const size_t x = n % wide / shown - size_t(side);  // (beyond the sides: a very large one)
+        to[n] = x < 256 ? pixels[x] : 0xFF000000;
+      }
+      return;
     }
+    fine_picture.screen = screen;
+    if (part == 1) {
+      for (size_t n = 0; n < fine.size(); ++n) to[n] = seen(fine[n]);
+      return;
+    }
+    for (size_t i = 0; i < shown; ++i)
+      for (size_t x = 0; x < wide; ++x) {
+        const uint16_t* four = &fine[(i * 2 * across * k) + x * 2];
+        const uint32_t all[4] = {seen(four[0]), seen(four[1]), seen(four[across * k]), seen(four[across * k + 1])};
+        uint32_t two = 0, one = 0;  // red and blue; green
+        for (uint32_t c : all) two += c & 0xFF00FF, one += c >> 8 & 0xFF;
+        to[i * wide + x] = 0xFF000000 | ((two + 0x20002) >> 2 & 0xFF00FF) | (one + 2) >> 2 << 8;
+      }
   }
 };
 

@@ -21,7 +21,7 @@ final class Settings {
 
   // what the engine takes during a game (patches/ctrnative-game-menu.patch), and what the app itself draws over it
   private static final List<String> LIVE = Arrays.asList("show_fps", "touch", "touch_size", "touch_seen", "scale", "ssaa", "fps",
-      "texture_upscale", "anisotropy", "layout", "swap", "sharpen", "lcd", "scanlines", "stereo", "ds_scale", "ds_smooth");
+      "texture_upscale", "anisotropy", "layout", "swap", "sharpen", "lcd", "scanlines", "stereo", "ds_scale", "ds_smooth", "ds_edges", "ds_wide");
 
   static final class Option {
     final String key, name, over;
@@ -63,6 +63,10 @@ final class Settings {
         "How many times the DS's resolution, for what a DS game draws in 3D. Higher is sharper and heavier. “Automatic” is 2×, and 1× when that is too heavy for this device."),
     new Option("ds_smooth", "Smooth textures (DS)", 1, NO_YES, OFF_ON,
         "Blends the large squares of the textures of a DS game's 3D. Off shows them as the console did."),
+    new Option("ds_edges", "Smooth edges (DS)", 0, NO_YES, OFF_ON,
+        "Draws a DS game's 3D twice as fine, then scales it down: no more jagged edges. Quite heavy."),
+    new Option("ds_wide", "Wide view (DS)", 0, NO_YES, v("Off", "16:9"),
+        "The top screen shows more of a DS game's 3D world at its sides, without stretching it. Menus and 2D games stay as they are. In some games, things may appear late at the sides."),
     new Option("ssaa", "Smooth edges", 0, v("1", "2"), v("Off", "2×"),
         "Draws at twice the resolution, then scales down: no more jagged edges on 3D objects. Quite heavy."),
     new Option("fps", "Frame rate", 6, v("original", ALWAYS_60, "60", "90", "120", "144", "auto"),
@@ -199,7 +203,7 @@ final class Settings {
   }
 
   // what a DS game has of them
-  private static final List<String> DS = Arrays.asList("show_fps", "touch", "touch_size", "touch_seen", "pad", "layout", "turn", "sharpen", "ds_scale", "ds_smooth");
+  private static final List<String> DS = Arrays.asList("show_fps", "touch", "touch_size", "touch_seen", "pad", "layout", "turn", "sharpen", "ds_scale", "ds_smooth", "ds_edges", "ds_wide");
 
   /** The rows shown: the small screen's four only with the custom layout. ds: for a DS game; null: for all games. */
   List<Option> visibleOnes(Boolean ds) {
@@ -256,17 +260,19 @@ final class Settings {
     return s.toString();
   }
 
+  static final int DS_WIDE = 342; // the top screen's width with the wide view (nds/src/ds.hpp, kSide)
+
   /** Where a DS's two screens go, in its pixels: top, bottom (null: not shown). wide: the place for them is wider than tall. */
   float[][] dsScreens(boolean wide) {
-    float w = 256, h = 192;
+    float w = 256, h = 192, up = value("ds_wide").equals("on") ? DS_WIDE : w; // the top screen's
     switch (value("layout")) {
-      case "custom": return screens(w, w, h);
-      case "large": return wide ? new float[][] {{0, 0, w, h}, {w, 0, w / 2, h / 2}} // (at the top: A, B, X and Y are under it)
-          : new float[][] {{0, 0, w, h}, {0, h, w, h}};
-      case "top": return new float[][] {{0, 0, w, h}, null};
-      case "stacked": return new float[][] {{0, 0, w, h}, {0, h, w, h}};
-      case "side": return new float[][] {{0, 0, w, h}, {w, 0, w, h}};
-      default: return new float[][] {{0, 0, w, h}, wide ? new float[] {w, 0, w, h} : new float[] {0, h, w, h}};
+      case "custom": return screens(up, w, h);
+      case "large": return wide ? new float[][] {{0, 0, up, h}, {up, 0, w / 2, h / 2}} // (at the top: A, B, X and Y are under it)
+          : new float[][] {{0, 0, up, h}, {(up - w) / 2, h, w, h}};
+      case "top": return new float[][] {{0, 0, up, h}, null};
+      case "stacked": return new float[][] {{0, 0, up, h}, {(up - w) / 2, h, w, h}};
+      case "side": return new float[][] {{0, 0, up, h}, {up, 0, w, h}};
+      default: return new float[][] {{0, 0, up, h}, wide ? new float[] {up, 0, w, h} : new float[] {(up - w) / 2, h, w, h}};
     }
   }
 
