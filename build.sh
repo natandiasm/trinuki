@@ -49,7 +49,7 @@ L=$STAGE/lib/arm64-v8a; mkdir -p "$L"; cp "$W"/base/lib/arm64-v8a/*.so "$L"
 # official APK's engine alone
 H=$STAGE/host; mkdir -p "$H/src" "$H/engine/SDL3"
 git -C "$W/ctrnative" archive HEAD | tar x -C "$H/src"
-for p in class-loader frame-rate device-script touch-controls fast-cores guard-maperr close-application wait-shaders game-menu new-3ds log-file hardware-float prepare-again keep-learned image-cap new-code interrupt-queue watch-memory transfer-ahead stand-by new-pictures stall-report screen-ready; do patch -s -d "$H/src" -p1 < "$ROOT/patches/ctrnative-$p.patch"; done
+for p in class-loader frame-rate device-script touch-controls fast-cores guard-maperr close-application wait-shaders game-menu new-3ds log-file hardware-float prepare-again keep-learned image-cap new-code interrupt-queue watch-memory transfer-ahead stand-by new-pictures stall-report screen-ready native-marks; do patch -s -d "$H/src" -p1 < "$ROOT/patches/ctrnative-$p.patch"; done
 if [ $ENGINE = ponpoko ]; then
   # for any 64-bit ARM (the NDK's own calls take the newer atomics where the processor has them), and linked to the
   # official APK's SDL, which stays: its Java side is in that APK's classes
