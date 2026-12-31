@@ -637,7 +637,7 @@ template <uint32_t kType> float part(const uint8_t* at, uint32_t k) {
   }
 }
 
-template <uint32_t kType> void corners(const Model& m, float least, Corner* out) {
+template <uint32_t kType> void corners(const Model& m, float least, Corner* out, uint32_t first, uint32_t end) {
   Place times[4], plus;
   for (int k = 0; k < 4; ++k) {
     plus[k] = m.position[k].plus;
@@ -647,8 +647,8 @@ template <uint32_t kType> void corners(const Model& m, float least, Corner* out)
   const float w_size = m.position[3].size;
   // the GPU's sums are rounded otherwise
   const Place unsure = {(m.position[0].size + w_size) * 1e-5f, (m.position[1].size + w_size) * 1e-5f, (m.position[2].size + w_size) * 1e-5f, INFINITY};
-  const uint8_t* at = m.vertices;
-  for (uint32_t v = 0; v < m.count; ++v, at += m.stride) {
+  const uint8_t* at = m.vertices + size_t{first} * m.stride;
+  for (uint32_t v = first; v < end; ++v, at += m.stride) {
     Place p = plus + times[0] * part<kType>(at, 0);
     if (m.parts > 1) p += times[1] * part<kType>(at, 1);
     if (m.parts > 2) p += times[2] * part<kType>(at, 2);
@@ -663,20 +663,22 @@ template <uint32_t kType> void corners(const Model& m, float least, Corner* out)
   }
 }
 
-} // namespace
+float least_of(const Model& m) { return std::max({m.position[0].size, m.position[1].size, m.position[3].size}) * 1e-3f; }
 
-uint32_t fit(const Model& m, uint32_t* names, uint32_t count) {
-  static thread_local std::vector<Corner> made;
-  if (made.size() < m.count) made.resize(m.count);
-  // how far from the camera a vertex has to be for its pixel to be known well
-  const float size = std::max({m.position[0].size, m.position[1].size, m.position[3].size}), least = size * 1e-3f;
+void corners_of(const Model& m, Corner* out, uint32_t first, uint32_t end) {
+  const float least = least_of(m);
   switch (m.type) {
-  case vertex::Float: corners<vertex::Float>(m, least, made.data()); break;
-  case vertex::Short: corners<vertex::Short>(m, least, made.data()); break;
-  case vertex::Byte: corners<vertex::Byte>(m, least, made.data()); break;
-  default: corners<vertex::UnsignedByte>(m, least, made.data());
+  case vertex::Float: corners<vertex::Float>(m, least, out, first, end); break;
+  case vertex::Short: corners<vertex::Short>(m, least, out, first, end); break;
+  case vertex::Byte: corners<vertex::Byte>(m, least, out, first, end); break;
+  default: corners<vertex::UnsignedByte>(m, least, out, first, end);
   }
-  const Corner* const at = made.data();
+}
+
+// those of the triangles in names left, at its start: how many
+uint32_t triangles(const Model& m, const Corner* at, uint32_t* names, uint32_t count) {
+  // how far from the camera a vertex has to be for its pixel to be known well
+  const float size = least_of(m) * 1e3f;
   const float way = m.cull == 1 ? 1.0f : m.cull == 2 ? -1.0f : 0.0f; // of the area of those dropped
   const float off = size * 1e-5f * std::max(m.width, m.height);      // pixels, times 1/w: how far off one may be
   uint32_t left = 0;
@@ -693,6 +695,128 @@ uint32_t fit(const Model& m, uint32_t* names, uint32_t count) {
     }
     names[left] = n[0], names[left + 1] = n[1], names[left + 2] = n[2], left += 3;
   }
+  return left;
+}
+
+} // namespace
+
+uint32_t fit(const Model& m, uint32_t* names, uint32_t count) {
+  static thread_local std::vector<Corner> made;
+  if (made.size() < m.count) made.resize(m.count);
+  corners_of(m, made.data(), 0, m.count);
+  return triangles(m, made.data(), names, count);
+}
+
+struct Fitting::Made {
+  Model model;
+  std::unique_ptr<Corner[]> corners; // (each written before it is read)
+  std::atomic<uint32_t> waiting{0}; // parts of the corners not made yet
+};
+
+namespace {
+// so many vertices, or names, a part: about a tenth of a millisecond on a slow core
+constexpr uint32_t kVertices = 2048, kNames = 6144;
+
+struct Fitter {
+  struct Part {
+    std::shared_ptr<Fitting> fitting;
+    bool corners; // else triangles
+    uint32_t first, end;
+  };
+  std::mutex lock;
+  std::condition_variable wake, done;
+  std::deque<Part> parts;
+  size_t busy = 0;
+  bool over = false;
+  std::vector<std::thread> threads;
+  Fitter() {
+    const uint32_t cores = std::max(std::thread::hardware_concurrency(), 1u);
+    for (uint32_t i = 1; i < std::min(cores, 4u); ++i) threads.emplace_back([this] { serve(); });
+  }
+  ~Fitter() {
+    { const std::lock_guard held(lock); over = true; }
+    wake.notify_all();
+    for (std::thread& t : threads) t.join();
+  }
+  // the triangles' parts, once all of the corners are there
+  void then(const std::shared_ptr<Fitting>& f) {
+    const auto count = static_cast<uint32_t>(f->names.size());
+    f->left.assign((count + kNames - 1) / kNames, 0);
+    {
+      const std::lock_guard held(lock);
+      for (uint32_t at = 0; at < count; at += kNames) parts.push_back({f, false, at, std::min(at + kNames, count)});
+    }
+    if (f->left.size() > 1) wake.notify_all();
+  }
+  void run(const Part& p) {
+    Fitting& f = *p.fitting;
+    Fitting::Made& m = *f.made;
+    if (p.corners) {
+      corners_of(m.model, m.corners.get(), p.first, p.end);
+      if (m.waiting.fetch_sub(1, std::memory_order_acq_rel) == 1) then(p.fitting);
+    } else {
+      f.left[p.first / kNames] = triangles(m.model, m.corners.get(), f.names.data() + p.first, p.end - p.first);
+    }
+  }
+  bool one(std::unique_lock<std::mutex>& held) {
+    if (parts.empty()) return false;
+    const Part p = std::move(parts.front());
+    parts.pop_front(), ++busy;
+    held.unlock();
+    run(p);
+    held.lock();
+    if (!--busy && parts.empty()) done.notify_all();
+    return true;
+  }
+  void serve() {
+#if defined(__linux__)
+    cpu_set_t every; // the thread that asks may be kept to some of the cores, and this one began with the same
+    std::memset(&every, 0xFF, sizeof every);
+    sched_setaffinity(0, sizeof every, &every);
+#endif
+    std::unique_lock held(lock);
+    while (!over)
+      if (!one(held)) wake.wait(held);
+  }
+};
+Fitter& fitter() {
+  static Fitter f;
+  return f;
+}
+} // namespace
+
+void fit_soon(std::shared_ptr<Fitting> f) {
+  Fitter& fitter_ = fitter();
+  f->made = std::make_shared<Fitting::Made>();
+  Fitting::Made& m = *f->made;
+  m.model = {f->position, f->vertices, f->stride, f->count, f->type, f->parts, f->cull, f->width, f->height};
+  m.corners.reset(new Corner[f->count]);
+  const uint32_t pieces = (f->count + kVertices - 1) / kVertices;
+  if (!pieces) return f->left.assign(1, 0);
+  m.waiting.store(pieces, std::memory_order_relaxed);
+  {
+    const std::lock_guard held(fitter_.lock);
+    for (uint32_t at = 0; at < f->count; at += kVertices) fitter_.parts.push_back({f, true, at, std::min(at + kVertices, f->count)});
+  }
+  if (pieces > 1) fitter_.wake.notify_all();
+  else fitter_.wake.notify_one();
+}
+
+void fits_done() {
+  Fitter& f = fitter();
+  std::unique_lock held(f.lock);
+  while (f.one(held)) {} // the asking thread too, rather than wait
+  f.done.wait(held, [&] { return f.parts.empty() && !f.busy; });
+}
+
+uint32_t fitted(Fitting& f) {
+  uint32_t left = 0;
+  for (size_t k = 0; k < f.left.size(); ++k) {
+    const uint32_t* from = f.names.data() + k * kNames;
+    if (left != k * kNames) std::memmove(f.names.data() + left, from, size_t{f.left[k]} * 4);
+    left += f.left[k];
+  }
+  f.made.reset();
   return left;
 }
 

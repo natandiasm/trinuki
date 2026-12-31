@@ -385,6 +385,7 @@ void Renderer::command_list(uint32_t address, uint32_t size) {
   listing_ = true;
   processor_.run(address, size);
   listing_ = false;
+  fits_in(); // they read the list's memory
   ++round_;
   if (cached_) {
     // the draws wait for whatever needs their picture (a transfer, a read): a frame sent as many lists is then one
@@ -2340,6 +2341,7 @@ template <typename Arrays> bool Renderer::outside(Kept& kept, const pica::Shader
 }
 
 void Renderer::record(const pica::State& state, bool indexed, const std::vector<pica::CommandProcessor::Vertex>* immediate, bool handed_on) {
+  fitting_ = false;
   if (!handed_on && (state.regs[0x229] & 3) == 2) return record_geometry(state, indexed, immediate);
   const pica::ShaderUnit& vs = handed_on ? hand_on() : state.vs;
   ++stats_.draws;
@@ -2478,7 +2480,23 @@ void Renderer::record(const pica::State& state, bool indexed, const std::vector<
   // (not while pictures are made between the game's: what is outside of this one may be in those)
   if (kept && placed_.there && named && !between_ && corners >= kFitted && corners <= names_.size() && (config.topology == 0 || config.topology == 3)) {
     static const bool never = std::getenv("PN_KEEP_TRIANGLES") != nullptr;
-    if (const uint8_t* bytes = never ? nullptr : memory_.map(placed_.of.address, placed_.of.size())) {
+    const uint8_t* const bytes = never ? nullptr : memory_.map(placed_.of.address, placed_.of.size());
+    static const bool here = std::getenv("PN_FIT_HERE") != nullptr; // PN_FIT_HERE=1: on this thread, at once
+    // a small one costs less than handing it over
+    if (bytes && !here && !config.flat && high - low <= 0xFFFF && corners >= vertex_batch::kFitApart) {
+      // all of them written now, as 16-bit names, and cut down to those left once the other thread is done
+      const auto fitting = std::make_shared<vertex_batch::Fitting>();
+      std::copy(std::begin(placed_.at), std::end(placed_.at), fitting->position);
+      const auto scale = static_cast<float>(scale_);
+      fitting->vertices = bytes + placed_.field.offset, fitting->stride = placed_.of.stride, fitting->count = placed_.of.count;
+      fitting->type = placed_.field.type, fitting->parts = placed_.field.count, fitting->cull = config.cull;
+      fitting->width = vw * scale, fitting->height = vh * scale;
+      fitting->names.resize(corners);
+      for (uint32_t i = 0; i < corners; ++i) fitting->names[i] = names_[i] - low;
+      vertex_batch::fit_soon(fitting);
+      fits_.push_back({fitting});
+      fitting_ = true;
+    } else if (bytes) {
       for (uint32_t i = 0; i < corners; ++i) names_[i] -= low;
       const auto scale = static_cast<float>(scale_);
       const uint32_t left_in = vertex_batch::fit({placed_.at, bytes + placed_.field.offset, placed_.of.stride, placed_.of.count, placed_.field.type, placed_.field.count,
@@ -2580,6 +2598,7 @@ void Renderer::record(const pica::State& state, bool indexed, const std::vector<
       const uint32_t* from = names_.data();
       auto* out = reinterpret_cast<uint16_t*>(to);
       for (uint32_t i = 0; i < corners; ++i) out[i] = static_cast<uint16_t>(from[i] - low);
+      if (fitting_) fits_.back().first_index = d.first_index;
     } else if (!strip && !fan) {
       for (uint32_t i = 0; i < corners; ++i) put(i, i);
     } else {
@@ -2745,21 +2764,60 @@ void Renderer::record(const pica::State& state, bool indexed, const std::vector<
     uniforms_.resize(uniforms_.size() + align_up(sizeof du, kUniformAlign)); // past du: read by no one
     std::memcpy(uniforms_.data() + d.draw_offset, &du, sizeof du);
   }
-  if (d.program) make_vertices(d);
+  if (d.program) {
+    if (fitting_) fits_.back().first_index = UINT32_MAX; // its vertices made from all of them
+    make_vertices(d);
+  }
 
+  const size_t first_draw = pending_.size();
   if (scissor != 1) {
     pending_.push_back(d);
-    return;
+  } else {
+    // outside the scissor: up to four draws, below it, above, and beside it between those
+    const auto part = [&](int from, int to, int down, int up) {
+      if (from < to && down < up) within(from, to, down, up), pending_.push_back(d);
+    };
+    const int under = std::clamp(box[2], bottom, top), over = std::clamp(box[3], under, top);
+    part(left, right, bottom, under);
+    part(left, right, over, top);
+    part(left, std::min(right, box[0]), under, over);
+    part(std::max(left, std::max(box[0], box[1])), right, under, over);
   }
-  // outside the scissor: up to four draws, below it, above, and beside it between those
-  const auto part = [&](int from, int to, int down, int up) {
-    if (from < to && down < up) within(from, to, down, up), pending_.push_back(d);
-  };
-  const int under = std::clamp(box[2], bottom, top), over = std::clamp(box[3], under, top);
-  part(left, right, bottom, under);
-  part(left, right, over, top);
-  part(left, std::min(right, box[0]), under, over);
-  part(std::max(left, std::max(box[0], box[1])), right, under, over);
+  if (fitting_) fits_.back().first_draw = first_draw, fits_.back().draws = pending_.size() - first_draw, fitting_ = false;
+}
+
+void Renderer::fits_in() {
+  // the draw being recorded (a texture's flush in the middle of it) waits for its end
+  const size_t ready = fits_.size() - (fitting_ ? 1 : 0);
+  if (!ready) return;
+  vertex_batch::fits_done();
+  std::vector<char> none; // the draws with no triangle left
+  for (size_t k = 0; k < ready; ++k) {
+    const Fit& f = fits_[k];
+    vertex_batch::Fitting& v = *f.fitting;
+    const auto corners = static_cast<uint32_t>(v.names.size());
+    const uint32_t left = vertex_batch::fitted(v);
+    if (f.first_index == UINT32_MAX || !f.draws) continue;
+    stats_.triangles += corners / 3, stats_.triangles_outside += (corners - left) / 3;
+    if (!left) {
+      ++stats_.outside;
+      none.resize(pending_.size(), 0);
+      std::fill(none.begin() + static_cast<std::ptrdiff_t>(f.first_draw), none.begin() + static_cast<std::ptrdiff_t>(f.first_draw + f.draws), 1);
+      continue;
+    }
+    auto* out = reinterpret_cast<uint16_t*>(arena_.data() + size_t{f.first_index} * 4);
+    for (uint32_t i = 0; i < left; ++i) out[i] = static_cast<uint16_t>(v.names[i]);
+    for (size_t i = f.first_draw; i < f.first_draw + f.draws; ++i) pending_[i].vertex_count = left;
+  }
+  fits_.erase(fits_.begin(), fits_.begin() + static_cast<std::ptrdiff_t>(ready));
+  if (none.empty()) return;
+  size_t to = 0; // (the draw being recorded, if any, is not in pending_ yet)
+  for (size_t i = 0; i < pending_.size(); ++i)
+    if (i >= none.size() || !none[i]) {
+      if (to != i) pending_[to] = std::move(pending_[i]);
+      ++to;
+    }
+  pending_.erase(pending_.begin() + static_cast<std::ptrdiff_t>(to), pending_.end());
 }
 
 void Renderer::flush(bool write_back) {
@@ -3105,6 +3163,7 @@ void Renderer::submit_for(const std::vector<Surface*>& read, const wgpu::Texture
 }
 
 void Renderer::submit(const std::vector<Surface*>& back) {
+  fits_in();
   if (pending_.empty() && back.empty()) return;
   ++stats_.flushes;
   auto encode_start = std::chrono::steady_clock::now();
@@ -3388,6 +3447,7 @@ uint32_t copy_span(uint32_t size, uint32_t gap) {
 // can see them. A game draws the right eye's picture with the 3D off too (Super Mario 3D Land), as many draws as the
 // left's; its copy to the screen is left out (the host does), and then the next picture starts with a clear over it
 void Renderer::drop_unseen() {
+  fits_in(); // (draws numbered as they are)
   static const bool never = std::getenv("PN_KEEP_UNSEEN") != nullptr;
   if (never) return;
   std::vector<Surface*> over; // cleared later on, not read before that

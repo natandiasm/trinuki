@@ -323,13 +323,13 @@ std::string lighting_function(const Config& c) {
       }
       return f(l.scale) + " * " + e;
     };
+    // No more checks inside: whether the tables give 0 there (rare in reach) has a GPU wait for each read before the next
+    // one is asked for, where without them it asks for all of a light's at once (a sixth fewer instructions, Luigi's Mansion 2)
     if (spare) {
       const bool with_half = spotlight && (spot.input == 0 || spot.input == 1 || spot.input == 5);
-      if (distance) w << "    if (attenuation != 0.0) {\n";
       w << "    let light_vector = " << vector << ";\n";
       if (with_half) halves();
       w << "    let spot = " << (spotlight ? value(spot, u(kSpotlight + number)) : "1.0") << ";\n";
-      if (spotlight) w << "    if (spot != 0.0) {\n";
       if (!with_half) halves();
       w << "    var specular0 = " << L << "[0].xyz;\n    var specular1 = " << L << "[1].xyz;\n";
       if (d0.on) w << "    if (any(specular0 != vec3f(0.0))) { specular0 = specular0 * " << value(d0, u(kDistribution0)) << "; }\n";
@@ -370,8 +370,6 @@ std::string lighting_function(const Config& c) {
     w << "    diffuse_sum = vec4f(diffuse_sum.xyz + diffuse" << (sp ? " * shadow.xyz" : "") << ", diffuse_sum.w);\n";
     w << "    specular_sum = vec4f(specular_sum.xyz + specular" << (ss ? " * shadow.xyz" : "")
       << ", specular_sum.w);\n";
-    if (spare && spotlight) w << "    }\n";
-    if (spare && distance) w << "    }\n";
     if (guarded) w << "    }\n";
     w << "  }\n";
   }

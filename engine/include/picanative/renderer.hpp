@@ -370,6 +370,16 @@ private:
   template <typename Arrays> bool outside(Kept& kept, const pica::ShaderUnit& vs, const Arrays& arrays);
   // of the draw outside() last looked at, if not outside: where its model's vertices are, and what places them
   struct { bool there = false; vertex_batch::Placed at[4]; Vertices of; vertex::Field field; } placed_;
+  // the draws whose triangles another thread leaves out (vertex_batch::fit_soon): their names, written whole in the
+  // arena, and the pending draws to cut down once it is done (fits_in), before the list is over (memory may change then)
+  struct Fit {
+    std::shared_ptr<vertex_batch::Fitting> fitting;
+    uint32_t first_index = UINT32_MAX; // in the arena's words; none: left as they are
+    size_t first_draw = 0, draws = 0;
+  };
+  std::vector<Fit> fits_;
+  bool fitting_ = false; // the last of those is the draw being recorded's
+  void fits_in();
   const vertex_batch::Straight& written(const draw::Config& config, const pica::ShaderUnit& vs);
   void make_vertices(PendingDraw& d);
   void send_vertices(const float* vertices, uint32_t bytes);
