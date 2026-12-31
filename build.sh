@@ -100,7 +100,6 @@ patch -s -d "$P" -p1 < "$ROOT/patches/ctrnative-siblings.patch" # a region's cod
 patch -s -d "$P" -p1 < "$ROOT/patches/ctrnative-known-states.patch" # the draw states known of a game, for its other regions
 patch -s -d "$P" -p1 < "$ROOT/patches/ctrnative-material-states.patch" # and those read in its files, or that most games use
 cp "$ROOT/native/material_states.py" "$P/tools/"
-cp "$ROOT"/native/overrides/*.c "$P/tools/engine_overrides/" # a game's own changes the tools lack (its region's, from another's)
 # the shaders translated ahead only save a wait: the engine translates what is missing as the game runs
 sed -i 's/\(subprocess.run(\[str(translator), str(translated), str(shaders)\], \)check=True)/\1check=False)/' "$P/tools/ctrn.py"
 grep -q 'str(shaders)\], check=False)' "$P/tools/ctrn.py"
