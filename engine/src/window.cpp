@@ -782,12 +782,15 @@ bool wait_for_gpu(pn_window* w) {
 }
 
 // the window's picture to the display. When it was asked for, was there, and was drawn
-void hand_over(pn_window* w, double asked, double acquired, double drawn) {
+// The window's texture goes with it, let go of there after Present: let go of here, as Present destroyed it, the two threads
+// counted its references at once, and one of them freed it twice (Mario Kart 7 on an Adreno 619, at its start)
+void hand_over(pn_window* w, double asked, double acquired, double drawn, wgpu::Texture&& texture) {
   ++w->spent.pictures, w->spent.window += acquired - asked, w->spent.drawing += drawn - acquired;
   // after its draws, by the thread that hands those over: waited for here, the engine, and the game with it, would wait too
-  w->engine->gpu.queue.later([w, surface = w->surface](const wgpu::Queue& queue) {
+  w->engine->gpu.queue.later([w, surface = w->surface, texture = std::move(texture)](const wgpu::Queue& queue) mutable {
     const double from = seconds_now();
     surface.Present();
+    texture = nullptr;
     w->handing = seconds_now() - from; // a driver may wait for the GPU here as well
     w->handed = queue.OnSubmittedWorkDone(wgpu::CallbackMode::WaitAnyOnly, [](wgpu::QueueWorkDoneStatus, wgpu::StringView) {});
   });
@@ -808,23 +811,26 @@ void show(pn_window* w, const wgpu::Texture& texture) {
   if (!acquire(w, frame)) return;
   const double acquired = seconds_now();
   gpu::Context& g = w->engine->gpu;
-  const wgpu::CommandEncoder encoder = g.device.CreateCommandEncoder();
-  wgpu::RenderPassColorAttachment ca{};
-  ca.view = frame.texture.CreateView();
-  ca.loadOp = wgpu::LoadOp::Clear; // wholly covered: nothing to load
-  ca.storeOp = wgpu::StoreOp::Store;
-  wgpu::RenderPassDescriptor rp{};
-  rp.colorAttachmentCount = 1;
-  rp.colorAttachments = &ca;
-  const wgpu::RenderPassEncoder pass = encoder.BeginRenderPass(&rp);
-  pass.SetPipeline(w->layer_pipeline);
-  pass.SetBindGroup(0, layer_group(w, w->layer_pipeline, texture));
-  pass.Draw(4);
-  draw_overlay(w, pass);
-  pass.End();
-  const wgpu::CommandBuffer commands = encoder.Finish();
-  g.queue.Submit(1, &commands);
-  hand_over(w, asked, acquired, seconds_now());
+  { // all that holds the window's texture let go of before it is handed over
+    const wgpu::CommandEncoder encoder = g.device.CreateCommandEncoder();
+    wgpu::RenderPassColorAttachment ca{};
+    const wgpu::TextureView view = frame.texture.CreateView();
+    ca.view = view;
+    ca.loadOp = wgpu::LoadOp::Clear; // wholly covered: nothing to load
+    ca.storeOp = wgpu::StoreOp::Store;
+    wgpu::RenderPassDescriptor rp{};
+    rp.colorAttachmentCount = 1;
+    rp.colorAttachments = &ca;
+    const wgpu::RenderPassEncoder pass = encoder.BeginRenderPass(&rp);
+    pass.SetPipeline(w->layer_pipeline);
+    pass.SetBindGroup(0, layer_group(w, w->layer_pipeline, texture));
+    pass.Draw(4);
+    draw_overlay(w, pass);
+    pass.End();
+    const wgpu::CommandBuffer commands = encoder.Finish();
+    g.queue.Submit(1, &commands);
+  }
+  hand_over(w, asked, acquired, seconds_now(), std::move(frame.texture));
 }
 } // namespace
 
@@ -877,7 +883,7 @@ void pn_window_present(pn_window* w, const pn_screen screens[2]) {
   compose(w, screens, &frame.texture, true);
   renderer.stand_down();
   const double drawn = seconds_now();
-  hand_over(w, now, acquired, drawn);
+  hand_over(w, now, acquired, drawn, std::move(frame.texture));
   if (w->interp_fps > 0) {
     w->shown_time = seconds_now();
     // more late than not
