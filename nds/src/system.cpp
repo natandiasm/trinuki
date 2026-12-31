@@ -20,7 +20,7 @@ namespace {
 constexpr int64_t kLine = 2130, kBlankAt = 1608, kSlice = 64;
 constexpr int kLines = 263;
 
-enum : uint32_t { kVBlank = 1, kHBlank = 2, kVCount = 4, kTimer = 8, kDma = 0x100, kSync = 1 << 16, kSent = 1 << 17, kGot = 1 << 18, kSpi = 1 << 23 };
+enum : uint32_t { kVBlank = 1, kHBlank = 2, kVCount = 4, kTimer = 8, kDma = 0x100, kSync = 1 << 16, kSent = 1 << 17, kGot = 1 << 18, kCard = 1 << 19, kSpi = 1 << 23 };
 
 int64_t now;
 int line;
@@ -49,6 +49,7 @@ struct Dma {
   uint32_t source = 0, destination = 0;      // under way
 } dmas[2][4];
 bool dma_busy;
+int64_t frames;
 
 int64_t clock_now() { return running < 0 ? now : running == Arm9 ? core_time(Arm9) / 2 : core_time(Arm7); }
 
@@ -111,6 +112,27 @@ void start_dmas(int why) {
       if (dmas[core][n].control >> 31 && dma_start(core, dmas[core][n]) == why) run_dma(core, n);
 }
 
+// the cartridge is of one of them: bit 11 of EXMEMCNT
+int card_owner() { return io[0][0x204 / 2] >> 11 & 1; }
+void card_over() {
+  if (io[0][0x1A0 / 2] & 0x4000) raise(card_owner(), kCard);
+}
+void start_card(uint32_t control) {
+  if (card_start(control)) return card_over();
+  // as many times as there is something to take
+  while (card_status() >> 31) {
+    const uint32_t before = card_status();
+    int64_t moved = 0;
+    for (int n = 0; n < 4; ++n)
+      if (Dma& d = dmas[card_owner()][n]; d.control >> 31 && dma_start(card_owner(), d) == 5 && card_status() >> 31) run_dma(card_owner(), n), ++moved;
+    if (!moved || !(before >> 31)) break;
+  }
+}
+
+void start_card_dma(int core, int n) {
+  while (card_status() >> 31 && dmas[core][n].control >> 31) run_dma(core, n);
+}
+
 void dma_written(int core, int n, int part, uint16_t value) {
   Dma& d = dmas[core][n];
   uint32_t& word = part < 2 ? d.from : part < 4 ? d.to : d.control;
@@ -122,6 +144,11 @@ void dma_written(int core, int n, int part, uint16_t value) {
   const int start = dma_start(core, d);
   if (start == 0) {
     if (!dma_busy) run_dma(core, n);
+  } else if (start == 5) {
+    if (card_status() >> 31) start_card_dma(core, n);
+  } else if (start == 7) {
+    if (!dma_busy) run_dma(core, n);
+    d.control &= ~(1u << 31);
   } else if (start > 2) {
     say_once("a DMA started by %u is not made yet", uint32_t(start));
     d.control &= ~(1u << 31);
@@ -207,11 +234,15 @@ uint16_t read16(int core, uint32_t at) {
                       (line == (display_status[core] >> 8 | (display_status[core] & 0x80) << 1)) << 2);
     case 0x006: return uint16_t(line);
     case 0x130: return uint16_t(~buttons & 0x3FF);
-    case 0x136: return core == Arm7 ? uint16_t(0x7C | (~buttons >> 10 & 3)) : 0;
+    case 0x136: return core == Arm7 ? uint16_t(0x3C | (touched() ? 0 : 0x40) | (~buttons >> 10 & 3)) : 0;
     case 0x180: return uint16_t(sync_out[core ^ 1] | sync_out[core] << 8 | sync_control[core]);
     case 0x184: return mail_status(core);
-    case 0x1A4: case 0x1A6: return 0;  // the card: nothing under way
-    case 0x1C2: return 0xFF;           // nothing answers on this bus: no firmware, no touch
+    case 0x138: return core == Arm7 ? clock_lines() : 0;
+    case 0x1A0: return io[0][at / 2] & 0xFF7F;
+    case 0x1A2: return save_read();
+    case 0x1A4: return uint16_t(card_status());
+    case 0x1A6: return uint16_t(card_status() >> 16);
+    case 0x1C2: return wire_read();
     case 0x208: return interrupts[core].master;
     case 0x20A: return 0;
     case 0x210: return uint16_t(interrupts[core].enabled);
@@ -268,7 +299,19 @@ void write16(int core, uint32_t at, uint16_t value, uint16_t mask) {
       if (!(mask & 0xFF00)) whole &= 0xBFFF;
       return mail_control_written(core, whole);
     case 0x1C0: io[core][at / 2] = whole & 0xFF7F; return;
+    case 0x138:
+      if (core == Arm7) clock_write(whole, frames / 60);
+      return;
+    case 0x1A0: io[0][at / 2] = whole; return;
+    case 0x1A2: return save_write(io[0][0x1A0 / 2], uint8_t(whole));
+    case 0x1A4: io[0][at / 2] = whole; return;
+    case 0x1A6: io[0][at / 2] = whole; return start_card(io[0][0x1A4 / 2] | uint32_t(whole) << 16);
+    case 0x1A8: case 0x1AA: case 0x1AC: case 0x1AE:
+      if (mask & 0xFF) card_command_byte(at - 0x1A8, uint8_t(value));
+      if (mask & 0xFF00) card_command_byte(at - 0x1A7, uint8_t(value >> 8));
+      return;
     case 0x1C2:
+      wire_write(io[core][0x1C0 / 2], uint8_t(whole));
       if (core == Arm7 && io[1][0x1C0 / 2] & 0x4000) raise(Arm7, kSpi);
       return;
     case 0x208: interrupts[core].master = whole & 1; return look_for_interrupts(core);
@@ -337,6 +380,12 @@ void set_buttons(uint32_t pressed) { buttons = pressed; }
 
 uint32_t io_read(int core, uint32_t address, int bytes) {
   if ((address & ~3u) == 0x04100000) return receive(core);
+  if (address == 0x04100010) {
+    bool over;
+    const uint32_t v = card_read(over);
+    if (over) card_over();
+    return v;
+  }
   if (address >= 0x04800000) return 0;  // Wi-Fi
   const uint32_t at = address & 0xFFFFFF;
   if (bytes == 4) return read16(core, at) | uint32_t(read16(core, at + 2)) << 16;
@@ -362,8 +411,10 @@ void reset(const Rom& rom) {
     for (int n = 0; n < 4; ++n) timers[c][n] = {}, dmas[c][n] = {};
   }
   now = 0, line = 0, in_blank = false, buttons = 0, power = 0x820F;
+  frames = 0;
   memory_reset();
   video_reset();
+  devices_reset(rom);
 
   // as the system leaves it to a game
   cp15.control = 0x00012078, cp15.dtcm = 0x027C000A;
@@ -377,6 +428,7 @@ void reset(const Rom& rom) {
   copy(Arm9, rom.arm9.address, rom.arm9.bytes);
   copy(Arm7, rom.arm7.address, rom.arm7.bytes);
   copy(Arm7, 0x027FFE00, std::span(rom.file).first(0x170));
+  devices_boot(memory + kMain);
   const auto start = [](int core, const Binary& b, uint32_t stack) {
     ArmCpuState& cpu = ds_core[core].cpu;
     cpu.cpsr = 0x1F;
@@ -389,6 +441,7 @@ void reset(const Rom& rom) {
 }
 
 void run_frame(Picture& picture) {
+  ++frames;
   for (line = 0; line < kLines; ++line) {
     const int64_t begin = now / kLine * kLine;  // `now` may have gone past it by an instruction or two
     start_line(picture);

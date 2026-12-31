@@ -1,0 +1,253 @@
+// What hangs from the machine's serial wires: the cartridge and its save, the firmware, the touch screen, the clock.
+#include <algorithm>
+#include <cstring>
+
+#include "ds.hpp"
+
+namespace ds {
+
+std::vector<uint8_t> save;
+bool save_changed;
+
+namespace {
+
+constexpr uint32_t kChip = 0x00001FC2;  // who made the cartridge's memory and how large it is
+constexpr uint32_t kSettings = 0x3FE00;
+
+const std::vector<uint8_t>* card;
+uint8_t command[8];
+uint32_t card_control, card_from, card_left;
+
+std::vector<uint8_t> firmware;
+int touch_x, touch_y;  // -1: not touched
+
+uint16_t crc16(const uint8_t* p, size_t n, uint32_t crc = 0xFFFF) {
+  for (; n--; ++p) {
+    crc ^= *p;
+    for (int i = 0; i < 8; ++i) crc = crc & 1 ? (crc >> 1) ^ 0xA001 : crc >> 1;
+  }
+  return uint16_t(crc);
+}
+void put16(uint8_t* p, uint32_t v) { p[0] = uint8_t(v), p[1] = uint8_t(v >> 8); }
+
+// ours: only the player's settings, for the games that ask the system for them
+void make_firmware() {
+  firmware.assign(0x40000, 0xFF);
+  put16(&firmware[0x20], kSettings / 8);
+  uint8_t* s = &firmware[kSettings];
+  std::memset(s, 0, 0x74);
+  put16(s, 5);
+  s[2] = 0, s[3] = 1, s[4] = 1;
+  const char name[] = "Trinuki";
+  for (size_t i = 0; i < 7; ++i) s[6 + i * 2] = uint8_t(name[i]);
+  s[0x1A] = 7;
+  // the touch screen gives 16 for each of its pixels
+  put16(s + 0x58, 0x200), put16(s + 0x5A, 0x200), s[0x5C] = s[0x5D] = 0x21;
+  put16(s + 0x5E, 0xE00), put16(s + 0x60, 0xA00), s[0x62] = 0xE1, s[0x63] = 0xA1;
+  put16(s + 0x64, 0xFC01);  // English
+  put16(s + 0x72, crc16(s, 0x70));
+  std::memcpy(s + 0x100, s, 0x100);
+  s[0x170] = 1;
+}
+
+// ---- the wires, a byte at a time
+struct Wire {
+  int at = 0;  // bytes since it was selected
+  uint8_t command = 0;
+  uint32_t address = 0;
+};
+Wire flash, touch, saver;
+uint8_t answer, save_answer;
+bool save_unlocked;
+uint16_t touch_value;
+
+uint8_t flash_byte(uint8_t in) {
+  Wire& w = flash;
+  const int n = w.at++;
+  if (n == 0) {
+    w.command = in, w.address = 0;
+    return 0xFF;
+  }
+  switch (w.command) {
+    case 0x03:
+      if (n <= 3) return w.address = w.address << 8 | in, uint8_t(0xFF);
+      return firmware[w.address++ & (firmware.size() - 1)];
+    case 0x05: return 0;
+    case 0x9F: return n == 1 ? 0x20 : n == 2 ? 0x40 : 0x12;
+  }
+  return 0xFF;
+}
+
+uint8_t touch_byte(uint8_t in) {
+  const uint8_t out = touch.at++ == 0 ? uint8_t(touch_value >> 5) : uint8_t(touch_value << 3);
+  if (in & 0x80) {
+    const bool pressed = touch_x >= 0;
+    switch (in >> 4 & 7) {
+      case 1: touch_value = pressed ? uint16_t(touch_y * 16) : 0xFFF; break;
+      case 5: touch_value = pressed ? uint16_t(touch_x * 16) : 0; break;
+      case 3: touch_value = pressed ? 0x200 : 0; break;
+      case 4: touch_value = pressed ? 0x400 : 0xFFF; break;
+      default: touch_value = 0xFFF;
+    }
+    touch.at = 0;
+  }
+  return out;
+}
+
+uint8_t save_byte(uint8_t in) {
+  Wire& w = saver;
+  const int n = w.at++;
+  if (n == 0) {
+    w.command = in, w.address = 0;
+    if (in == 6 || in == 4) save_unlocked = in == 6;
+    return 0xFF;
+  }
+  const uint32_t size = uint32_t(save.size());
+  switch (w.command) {
+    case 0x05: return save_unlocked ? 2 : 0;
+    case 0x03: case 0x02:
+      if (n <= 2) return w.address = w.address << 8 | in, uint8_t(0xFF);
+      if (w.command == 3) return save[w.address++ % size];
+      if (save_unlocked) save[w.address % size] = in, save_changed = true;
+      w.address = (w.address & ~31u) | ((w.address + 1) & 31);  // a write stays in its page
+      return 0xFF;
+  }
+  return 0xFF;
+}
+
+// ---- the clock
+struct {
+  uint16_t lines = 0;
+  int bit = 0, byte = 0;
+  uint8_t in = 0, command = 0, status[2] = {2, 0}, other[8] = {}, out[8] = {};
+} watch;
+int64_t seconds;  // since 2000, where the clock starts
+
+uint8_t bcd(int64_t v) { return uint8_t(v / 10 << 4 | v % 10); }
+
+void watch_answer(uint8_t what, int64_t now) {
+  std::memset(watch.out, 0, sizeof watch.out);
+  const int64_t day = now / 86400, hour = now / 3600 % 24;
+  int year = 0, month = 0;
+  int64_t left = day;
+  for (int days; left >= (days = year % 4 ? 365 : 366); ++year) left -= days;
+  for (const int lengths[] = {31, year % 4 ? 28 : 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31}; left >= lengths[month]; ++month) left -= lengths[month];
+  const uint8_t all[7] = {bcd(year), bcd(month + 1), bcd(left + 1), uint8_t((day + 6) % 7),
+                          uint8_t(bcd(hour) | (hour >= 12 ? 0x40 : 0)), bcd(now / 60 % 60), bcd(now % 60)};
+  if (what == 0 || what == 1) watch.out[0] = watch.status[what];
+  else if (what == 2) std::memcpy(watch.out, all, 7);
+  else if (what == 3) std::memcpy(watch.out, all + 4, 3);
+  else watch.out[0] = watch.other[what & 7];
+}
+
+}  // namespace
+
+void devices_reset(const Rom& rom) {
+  card = &rom.file;
+  card_control = card_left = card_from = 0;
+  std::memset(command, 0, sizeof command);
+  flash = touch = saver = {};
+  touch_x = touch_y = -1, touch_value = 0xFFF, save_unlocked = false;
+  watch = {};
+  if (save.empty()) save.assign(0x2000, 0xFF);
+  make_firmware();
+}
+
+// what the system leaves in memory about the game and the player
+void devices_boot(uint8_t* main) {
+  const auto put = [&](uint32_t at, uint32_t v, size_t n) { std::memcpy(main + (at & 0x3FFFFF), &v, n); };
+  for (const uint32_t at : {0x027FF800u, 0x027FFC00u}) {
+    put(at, kChip, 4), put(at + 4, kChip, 4);
+    std::memcpy(main + ((at + 8) & 0x3FFFFF), card->data() + 0x15E, 2);
+    std::memcpy(main + ((at + 10) & 0x3FFFFF), card->data() + 0x6C, 2);
+  }
+  put(0x027FF850, 0x5835, 2), put(0x027FFC10, 0x5835, 2), put(0x027FFC30, 0xFFFF, 2), put(0x027FFC40, 1, 2);
+  std::memcpy(main + 0x3FFC80, &firmware[kSettings], 0x70);
+}
+
+void set_touch(int x, int y) { touch_x = x, touch_y = y; }
+bool touched() { return touch_x >= 0; }
+void set_clock(int64_t seconds_since_2000) { seconds = seconds_since_2000; }
+
+uint32_t card_status() { return (card_control & ~0x80800000) | (card_left ? 0x80800000 : 0); }
+
+void card_command_byte(uint32_t at, uint8_t value) { command[at & 7] = value; }
+
+// true: it was over at once
+bool card_start(uint32_t control) {
+  card_control = control;
+  if (!(control >> 31)) return false;
+  const uint32_t size = control >> 24 & 7;
+  card_left = size == 0 ? 0 : size == 7 ? 4 : 0x100u << size;
+  card_from = uint32_t(command[1]) << 24 | command[2] << 16 | command[3] << 8 | command[4];
+  if (command[0] == 0xB7 && card_from < 0x8000) card_from = 0x8000 + (card_from & 0x1FF);
+  return card_left == 0;
+}
+
+uint32_t card_read(bool& over) {
+  over = false;
+  if (!card_left) return 0xFFFFFFFF;
+  uint32_t v = 0xFFFFFFFF;
+  if (command[0] == 0xB8) v = kChip;
+  else if (command[0] == 0xB7 && uint64_t(card_from) + 4 <= card->size()) std::memcpy(&v, card->data() + card_from, 4);
+  // a page at a time: it goes round
+  card_from = (card_from & ~0xFFFu) | ((card_from + 4) & 0xFFF);
+  card_left -= 4;
+  over = card_left == 0;
+  return v;
+}
+
+void save_write(uint16_t control, uint8_t value) {
+  if (!(control & 0x8000) || !(control & 0x2000)) return;
+  save_answer = save_byte(value);
+  if (!(control & 0x40)) {
+    if (saver.command == 2 && saver.at > 3) save_unlocked = false;
+    saver.at = 0;
+  }
+}
+uint8_t save_read() { return save_answer; }
+
+void wire_write(uint16_t control, uint8_t value) {
+  if (!(control & 0x8000)) return;
+  const int device = control >> 8 & 3;
+  answer = device == 1 ? flash_byte(value) : device == 2 ? touch_byte(value) : 0;
+  if (!(control & 0x800)) flash.at = 0;
+}
+uint8_t wire_read() { return answer; }
+
+uint16_t clock_lines() { return watch.lines; }
+
+void clock_write(uint16_t value, int64_t frames_seconds) {
+  const uint16_t before = watch.lines;
+  uint16_t data = value & 0x10 ? value & 1 : before & 1;  // bit 4: the processor holds the data line
+  watch.lines = uint16_t((value & ~1) | data);
+  if (!(value & 4)) {
+    watch.bit = watch.byte = 0, watch.in = 0;
+    return;
+  }
+  const bool rises = value & 2 && !(before & 2), falls = !(value & 2) && before & 2;
+  const bool reading = watch.byte > 0 && watch.command & 1;
+  if (reading) {
+    if (falls) {
+      const int n = watch.bit++;
+      watch.lines = uint16_t((watch.lines & ~1) | (n < 64 ? watch.out[n / 8] >> (n % 8) & 1 : 0));
+    }
+    return;
+  }
+  if (!rises) return;
+  watch.in = uint8_t(watch.in >> 1 | data << 7);
+  if (++watch.bit < 8) return;
+  watch.bit = 0;
+  if (watch.byte++ == 0) {
+    uint8_t c = watch.in;
+    if ((c & 15) == 6) c = uint8_t(__builtin_bitreverse8(c));
+    watch.command = c;
+    watch_answer(c >> 1 & 7, seconds + frames_seconds);
+  } else {
+    const int what = watch.command >> 1 & 7;
+    if (what < 2 && watch.byte == 2) watch.status[what] = what ? watch.in : uint8_t(watch.in & 0x0E);
+    else if (watch.byte == 2) watch.other[what] = watch.in;
+  }
+}
+
+}  // namespace ds

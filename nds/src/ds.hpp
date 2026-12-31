@@ -125,6 +125,25 @@ void io_write(int core, uint32_t address, uint32_t value, int bytes);
 void raise(int core, uint32_t bits);
 void say_once(const char* format, uint32_t value);
 
+// ---- the cartridge, the save, the settings, the touch screen, the clock (devices.cpp)
+extern std::vector<uint8_t> save;
+extern bool save_changed;
+void devices_reset(const Rom& rom);
+void devices_boot(uint8_t* main);
+void set_touch(int x, int y);  // on the lower screen; -1: not touched
+bool touched();
+void set_clock(int64_t seconds_since_2000);
+uint32_t card_status();
+void card_command_byte(uint32_t at, uint8_t value);
+bool card_start(uint32_t control);
+uint32_t card_read(bool& over);
+void save_write(uint16_t control, uint8_t value);
+uint8_t save_read();
+void wire_write(uint16_t control, uint8_t value);
+uint8_t wire_read();
+uint16_t clock_lines();
+void clock_write(uint16_t value, int64_t seconds);
+
 // ---- the screens (video.cpp)
 void video_reset();
 void video_register_written(int engine, uint32_t offset);
