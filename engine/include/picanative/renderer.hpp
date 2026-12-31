@@ -269,6 +269,7 @@ private:
     wgpu::Texture texture;
     wgpu::TextureView view;
     std::vector<std::pair<const Surface*, uint64_t>> made_of; // each level's buffer and its version, or memory (null)
+    std::vector<std::vector<uint8_t>> in_memory; // the bytes each level from memory was last made of, in the texture still
     uint32_t bytes = 0;
     uint64_t used = 0;
   };

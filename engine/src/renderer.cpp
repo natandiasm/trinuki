@@ -1166,7 +1166,9 @@ wgpu::TextureView Renderer::chain_texture(const pica::State& state, uint32_t add
     td.usage = wgpu::TextureUsage::TextureBinding | wgpu::TextureUsage::CopyDst;
     chain.texture = gpu_.device.CreateTexture(&td);
     chain.view = chain.texture.CreateView();
+    chain.in_memory.clear();
   }
+  chain.in_memory.resize(levels);
   std::vector<wgpu::Texture> from(levels);
   for (uint32_t l = 0; l < levels; ++l)
     if (of[l]) from[l] = format == 0 ? of[l]->texture : (color_as_memory(*of[l]), of[l]->as_color);
@@ -1177,12 +1179,22 @@ wgpu::TextureView Renderer::chain_texture(const pica::State& state, uint32_t add
     wgpu::TexelCopyTextureInfo to{};
     to.texture = chain.texture, to.mipLevel = l;
     const wgpu::Extent3D extent{w * scale_, h * scale_, 1};
+    std::vector<uint8_t>& was = chain.in_memory[l];
     if (from[l]) {
       wgpu::TexelCopyTextureInfo source{};
       source.texture = from[l];
       encoder.CopyTextureToTexture(&source, &to, &extent);
+      was.clear();
     } else {
       const uint8_t* data = memory_.map(at, size);
+      // A level from memory is the same as when it was made, most times: the chain is made again for its levels drawn
+      // into, which change in every picture; decoding the others each time was most of the time textures took
+      if (data && was.size() == size && std::memcmp(was.data(), data, size) == 0) {
+        at += size;
+        continue;
+      }
+      if (data) was.assign(data, data + size);
+      else was.clear();
       const std::vector<uint8_t> none(data ? 0 : size, 0);
       texture::decode(format, data ? data : none.data(), size, w, h, rgba);
       if (scale_ > 1) { // each texel as many times as the buffers' pixels

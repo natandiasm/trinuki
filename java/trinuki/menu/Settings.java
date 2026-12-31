@@ -235,6 +235,9 @@ final class Settings {
     l.add("CTRN_FPS_ALWAYS=" + (always ? "1" : ""));
     // the engine has no counter on the screen, but writes its rate to host.log each second: GameActivity shows it
     l.add("CTRN_SHOW_RATES=1");
+    // for a while: what each of the game's threads waits for, a share of each 10 s, in host.log (where a game that is
+    // slow while the processor and the GPU are both half idle loses its time)
+    l.add("CTRN_WAIT_STATS=10");
     return l;
   }
 
