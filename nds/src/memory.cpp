@@ -203,6 +203,11 @@ void map_video(int bank, uint8_t control) {
       for (uint32_t i = 0; i < kBankSize[b] >> 14; ++i)
         if ((offset >> 14) + i < where.size()) where[(offset >> 14) + i] = at + int32_t(i << 14);
     };
+    // the small banks do not look at every line of the address: they are seen again further on, where nothing else is
+    const auto again = [&](auto& where, uint32_t offset) {
+      for (uint32_t i = 0; i < kBankSize[b] >> 14; ++i)
+        if (int32_t& its = where[(offset >> 14) + i]; its < 0) its = at + int32_t(i << 14);
+    };
     const uint32_t small = uint32_t((slot & 1) * 0x4000 + (slot >> 1) * 0x10000);
     if (use == 3 && b <= 3) views.textures[size_t(slot)] = at;
     if (use == 3 && b == 4)
@@ -217,15 +222,19 @@ void map_video(int bank, uint8_t control) {
     } else if (b <= 6) {
       if (use == 1) show(views.background[0], b == 4 ? 0 : small);
       if (use == 2) show(views.sprites[0], b == 4 ? 0 : small);
+      if (use == 1 && b >= 5) again(views.background[0], small + 0x8000);
+      if (use == 2 && b >= 5) again(views.sprites[0], small + 0x8000);
       if (use == 4 && b == 4) views.background_palettes[0] = {at, at + 0x4000};
       if (use == 4 && b >= 5) views.background_palettes[0][size_t(slot & 1)] = at;
       if (use == 5 && b >= 5) views.sprite_palettes[0] = at;
     } else if (b == 7) {
-      if (use == 1) show(views.background[1], 0);
+      if (use == 1) show(views.background[1], 0), again(views.background[1], 0x10000);
       if (use == 2) views.background_palettes[1] = {at, at + 0x4000};
     } else {
-      if (use == 1) show(views.background[1], 0x8000);
-      if (use == 2) show(views.sprites[1], 0);
+      if (use == 1)
+        for (uint32_t to : {0x8000u, 0xC000u, 0x18000u, 0x1C000u}) to == 0x8000 ? show(views.background[1], to) : again(views.background[1], to);
+      if (use == 2)
+        for (uint32_t to = 0; to < 0x20000; to += 0x4000) to ? again(views.sprites[1], to) : show(views.sprites[1], to);
       if (use == 3) views.sprite_palettes[1] = at;
     }
   }

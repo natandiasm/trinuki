@@ -298,7 +298,6 @@ public final class DsActivity extends Activity implements GameMenu.Over, Surface
       }
       synchronized (drawing) {
         long now = System.nanoTime(), whole = (long) (1e9 / PICTURES);
-        if (now3d < 64) last = 0;
         for (Shot s : made) {
           // evenly, one after another; a little faster than they come, so that they never pile up
           long next = last + apart;
@@ -373,14 +372,15 @@ public final class DsActivity extends Activity implements GameMenu.Over, Surface
     }
   }
 
-  // how long each picture takes, told to Android: it raises the processor's speed as needed, no more
+  // how long each picture takes, told to Android: it raises the processor's speed as needed, no more. Less than
+  // the time there is: a picture that takes longer than the others has to fit too
   @TargetApi(31)
   private static final class Hint {
     private final PerformanceHintManager.Session session;
     private Hint(PerformanceHintManager.Session session) { this.session = session; }
     static Hint of(Activity a) {
       PerformanceHintManager m = a.getSystemService(PerformanceHintManager.class);
-      PerformanceHintManager.Session s = m == null ? null : m.createHintSession(new int[] {Process.myTid()}, (long) (1e9 / PICTURES));
+      PerformanceHintManager.Session s = m == null ? null : m.createHintSession(new int[] {Process.myTid()}, (long) (0.65e9 / PICTURES));
       return s == null ? null : new Hint(s);
     }
     void took(long nanoseconds) { session.reportActualWorkDuration(Math.max(1, nanoseconds)); }
@@ -418,6 +418,7 @@ public final class DsActivity extends Activity implements GameMenu.Over, Surface
   }
 
   private void paint(SurfaceHolder holder) {
+    Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_DISPLAY);
     Paint p = new Paint(), copy = new Paint();
     copy.setFilterBitmap(false);
     Bitmap[] larger = new Bitmap[2];

@@ -77,6 +77,8 @@ class Gpu {
   bool open(void* window);  // an ANativeWindow; null: no window, for a test
   void close();
   // where the two screens go: left, top, right, bottom of the upper, then of the lower; nothing: 0, 0, 0, 0
+  // how long, in ms: the last picture's drawing, its wait for the window, and the newest the chip told of its own (0: it does not tell)
+  double drawing = 0, waiting = 0, chip = 0;
   bool draw(const GpuPicture& p, const float* places, int filter, int wide, int tall, bool show = true);
 
  private:
@@ -93,7 +95,11 @@ class Gpu {
 
   void *display_ = nullptr, *surface_ = nullptr, *context_ = nullptr;
   Program programs_[4][2], compose_, copy_;
-  unsigned vertices_ = 0, points_ = 0, order_ = 0, empty_ = 0, samplers_[2][9] = {}, layer_[5] = {};
+  int set_ = 0;                      // of the layers: the chip may still be reading those of the picture before
+  bool tells_ = false;               // the chip measures its time
+  unsigned clocks_[4] = {};
+  unsigned asked_ = 0, answered_ = 0;
+  unsigned vertices_ = 0, points_ = 0, order_ = 0, empty_ = 0, samplers_[2][9] = {}, layers_[3][5] = {};
   Target target_;
   std::unordered_map<uint64_t, Kept> textures_;
   std::shared_ptr<const Layers> uploaded_;

@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <cstring>
 #include <ctime>
+#include <mutex>
 #include <set>
 
 #include "ds.hpp"
@@ -27,6 +28,12 @@ int pictures;
 bool by_itself;      // the 3D's fineness goes down when it is too heavy
 int heavy_seconds;
 ds::Gpu gpu;         // of the drawing's thread
+struct Painted {     // since the last line of the log, by the graphics chip
+  std::mutex its;
+  int pictures = 0;
+  double drawing = 0, waiting = 0, chip = 0;
+} painted;
+int slow_chip_seconds;
 #ifdef __ANDROID__
 ANativeWindow* window;
 #endif
@@ -92,7 +99,13 @@ JNIEXPORT jstring JNICALL Java_trinuki_menu_DsActivity_open(JNIEnv* env, jclass,
 JNIEXPORT jint JNICALL Java_trinuki_menu_DsActivity_picture(JNIEnv* env, jclass, jint buttons, jint x, jint y, jobject pixels, jshortArray sound) {
   ds::set_buttons(uint32_t(buttons) & 0xFFF);
   ds::set_touch(x, y);
+  const auto worked = [] {  // this thread, in ms
+    timespec t{};
+    clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t);
+    return double(t.tv_sec) * 1e3 + double(t.tv_nsec) / 1e6;
+  };
   const auto before = Clock::now();
+  const double worked_before = worked();
   ds::run_frame(picture);
   const auto now = Clock::now();
   std::memcpy(env->GetDirectBufferAddress(pixels), &picture, sizeof picture);
@@ -101,13 +114,28 @@ JNIEXPORT jint JNICALL Java_trinuki_menu_DsActivity_picture(JNIEnv* env, jclass,
   else if (until_saved && --until_saved == 0) write_save();
 
   const double ms = std::chrono::duration<double, std::milli>(now - before).count();
+  if (ms > 100) std::fprintf(stderr, "ds: a picture took %.0f ms, %.0f of them at work; %zu pieces of new code so far\n", ms, worked() - worked_before, ds::seen_code().size());
   second.total += ms, second.worst = std::max(second.worst, ms), ++second.pictures;
   if (const double passed = std::chrono::duration<double>(now - second.since).count(); passed >= 1) {
     uint64_t executed = 0, interpreted = 0;
     for (const auto& p : ds::processors) executed += p.executed, interpreted += p.interpreted;
     const uint64_t did = executed - second.executed, slow = interpreted - second.interpreted;
-    std::fprintf(stderr, "[fps] shown %.1f/s, %.1f ms a picture (worst %.1f), %.1f %% native\n", second.pictures / passed, second.total / second.pictures, second.worst,
+    char drawn[160] = "";
+    double chip = 0;
+    bool missed = false;  // some were not shown
+    if (const std::lock_guard<std::mutex> hold(painted.its); painted.pictures) {
+      const double n = painted.pictures;
+      chip = painted.chip / n, missed = n < 0.93 * second.pictures * std::max(1, ds::pictures_each);
+      std::snprintf(drawn, sizeof drawn, "shown %.1f/s (drawing %.1f ms, the chip %.1f, waiting for the screen %.1f), ", n / passed, painted.drawing / n, chip, painted.waiting / n);
+      painted.pictures = 0, painted.drawing = painted.waiting = painted.chip = 0;
+    }
+    std::fprintf(stderr, "[fps] %smade %.1f/s, %.1f ms a picture (worst %.1f), %.1f %% native\n", drawn, second.pictures / passed, second.total / second.pictures, second.worst,
                  did ? 100.0 - 100.0 * double(std::min(slow, did)) / double(did) : 100.0);
+    slow_chip_seconds = missed && chip > 12.0 / std::max(1, ds::pictures_each) ? slow_chip_seconds + 1 : 0;
+    if (slow_chip_seconds == 3 && by_itself && ds::to_gpu && ds::gpu_scale > 2) {
+      --ds::gpu_scale, slow_chip_seconds = 0;
+      std::fprintf(stderr, "ds: the 3D goes to %dx: more is too heavy for this graphics chip\n", ds::gpu_scale);
+    }
     // a picture has 16.7 ms, and the screen's drawing needs some; one slow second (a place that loads) says nothing
     heavy_seconds = second.total / second.pictures > 14 ? heavy_seconds + 1 : 0;
     if (heavy_seconds == 3 && by_itself && ds::fineness > 1) {
@@ -132,7 +160,7 @@ JNIEXPORT jint JNICALL Java_trinuki_menu_DsActivity_picture(JNIEnv* env, jclass,
 }
 
 JNIEXPORT void JNICALL Java_trinuki_menu_DsActivity_look(JNIEnv*, jclass, jint scale, jboolean smooth, jboolean edges, jboolean wide, jint each, jboolean gpu) {
-  by_itself = scale == 0, heavy_seconds = 0;
+  by_itself = scale == 0, heavy_seconds = slow_chip_seconds = 0;
   const int shown = std::clamp(scale == 0 ? 2 : int(scale), 1, 4);
   // the graphics chip draws it at any size; what is left to the processor is what the game reads back
   ds::to_gpu = gpu, ds::gpu_scale = scale == 0 ? 4 : shown;
@@ -182,7 +210,10 @@ JNIEXPORT jboolean JNICALL Java_trinuki_menu_DsActivity_paintGpu(JNIEnv* env, jc
 #ifdef __ANDROID__
   wide = ANativeWindow_getWidth(window), tall = ANativeWindow_getHeight(window);
 #endif
-  return gpu.draw(**reinterpret_cast<std::shared_ptr<const ds::GpuPicture>*>(taken), at, filter, wide, tall);
+  if (!gpu.draw(**reinterpret_cast<std::shared_ptr<const ds::GpuPicture>*>(taken), at, filter, wide, tall)) return false;
+  const std::lock_guard<std::mutex> hold(painted.its);
+  ++painted.pictures, painted.drawing += gpu.drawing, painted.waiting += gpu.waiting, painted.chip += gpu.chip;
+  return true;
 }
 
 JNIEXPORT void JNICALL Java_trinuki_menu_DsActivity_closeGpu(JNIEnv*, jclass) {

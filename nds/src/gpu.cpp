@@ -5,7 +5,9 @@
 #include <GLES3/gl3.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
+#include <cstring>
 #include <string>
 
 namespace ds {
@@ -281,13 +283,17 @@ bool Gpu::prepare() {
       glSamplerParameteri(s, GL_TEXTURE_WRAP_S, kWraps[n % 3]), glSamplerParameteri(s, GL_TEXTURE_WRAP_T, kWraps[n / 3]);
     }
   glPixelStorei(GL_UNPACK_ALIGNMENT, 4), glPixelStorei(GL_PACK_ALIGNMENT, 4);
-  glGenTextures(5, layer_);
-  for (int i = 0; i < 5; ++i) {
-    plain_texture(layer_[i], GL_NEAREST);
+  glGenTextures(15, &layers_[0][0]);
+  for (int n = 0; n < 15; ++n) {
+    const int i = n % 5;
+    plain_texture(layers_[n / 5][i], GL_NEAREST);
     if (i < 3) glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, Layers::kWide, 192);
     if (i == 3) glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA32F, 192, 1);
     if (i == 4) glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, 256, 384);
   }
+  const char* const more = reinterpret_cast<const char*>(glGetString(GL_EXTENSIONS));
+  tells_ = more && std::strstr(more, "GL_EXT_disjoint_timer_query"), asked_ = answered_ = 0;
+  if (tells_) glGenQueries(4, clocks_);
   return glGetError() == GL_NO_ERROR;
 }
 
@@ -412,7 +418,7 @@ void Gpu::compose(const GpuPicture& p) {
   glBindFramebuffer(GL_FRAMEBUFFER, target_.out_frame), glViewport(0, 0, target_.out_wide, target_.out_tall);
   glUseProgram(compose_.name), glBindVertexArray(empty_);
   const char* const names[] = {"solid", "marks", "depths", "plains", "mores", "unders", "lines"};
-  const GLuint textures[] = {target_.color, target_.marks, target_.depth, layer_[0], layer_[1], layer_[2], layer_[3]};
+  const GLuint textures[] = {target_.color, target_.marks, target_.depth, layers_[set_][0], layers_[set_][1], layers_[set_][2], layers_[set_][3]};
   for (int i = 0; i < 7; ++i) glActiveTexture(GLenum(GL_TEXTURE0 + i)), glBindTexture(GL_TEXTURE_2D, textures[i]), glUniform1i(place(compose_, names[i]), i);
   float colors[8][4], fog[32], fog_color[4];
   for (size_t i = 0; i < 8; ++i) color_of(p.outline[i], colors[i]);
@@ -431,6 +437,23 @@ void Gpu::compose(const GpuPicture& p) {
 bool Gpu::draw(const GpuPicture& p, const float* places, int filter, int wide, int tall, bool show) {
   if (!context_ || !p.layers) return false;
   const Layers& l = *p.layers;
+  using Clock = std::chrono::steady_clock;
+  const auto since = [](Clock::time_point from) { return std::chrono::duration<double, std::milli>(Clock::now() - from).count(); };
+  const auto start = Clock::now();
+  constexpr GLenum kElapsed = 0x88BF, kDisjoint = 0x8FBB;  // GL_EXT_disjoint_timer_query's
+  bool asks = false;
+  if (tells_) {
+    while (answered_ != asked_) {
+      GLuint there = 0, took = 0;
+      glGetQueryObjectuiv(clocks_[answered_ % 4], GL_QUERY_RESULT_AVAILABLE, &there);
+      if (!there) break;
+      glGetQueryObjectuiv(clocks_[answered_++ % 4], GL_QUERY_RESULT, &took);
+      GLint broken = 0;
+      glGetIntegerv(kDisjoint, &broken);
+      if (!broken) chip = took / 1e6;
+    }
+    if (asked_ - answered_ < 4) glBeginQuery(kElapsed, clocks_[asked_ % 4]), asks = true;
+  }
   ++turn_;
   if (turn_ % 256 == 0)
     for (auto it = textures_.begin(); it != textures_.end();) {
@@ -441,15 +464,18 @@ bool Gpu::draw(const GpuPicture& p, const float* places, int filter, int wide, i
       glDeleteTextures(1, &it->second.name), it = textures_.erase(it);
     }
   if (uploaded_ != p.layers) {
-    uploaded_ = p.layers;
+    uploaded_ = p.layers, set_ = (set_ + 1) % 3;
     glActiveTexture(GL_TEXTURE0);
-    const auto fill = [&](int i, int w, int h, GLenum kind, const void* from) { glBindTexture(GL_TEXTURE_2D, layer_[i]), glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, w, h, GL_RGBA, kind, from); };
+    const auto fill = [&](int i, int w, int h, GLenum kind, const void* from) { glBindTexture(GL_TEXTURE_2D, layers_[set_][i]), glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, w, h, GL_RGBA, kind, from); };
     if (l.screen) fill(0, Layers::kWide, 192, GL_UNSIGNED_BYTE, l.plain.data()), fill(1, Layers::kWide, 192, GL_UNSIGNED_BYTE, l.more.data()), fill(2, Layers::kWide, 192, GL_UNSIGNED_BYTE, l.under.data()), fill(3, 192, 1, GL_FLOAT, l.lines.data());
     fill(4, 256, 384, GL_UNSIGNED_BYTE, l.both.data());
   }
   const int across = 256 + 2 * p.side, part = p.edges ? 2 : 1;
   if (l.screen) {
-    if (!resize(across * p.scale * part, 192 * p.scale * part, across * p.scale, 192 * p.scale)) return false;
+    if (!resize(across * p.scale * part, 192 * p.scale * part, across * p.scale, 192 * p.scale)) {
+      if (asks) glEndQuery(kElapsed);
+      return false;
+    }
     solid(p), compose(p);
   }
   glBindFramebuffer(GL_FRAMEBUFFER, 0), glViewport(0, 0, wide, tall);
@@ -468,7 +494,7 @@ bool Gpu::draw(const GpuPicture& p, const float* places, int filter, int wide, i
       const float off = (right - left) * (1 - has / room) / 2;
       left += off, right -= off;
     }
-    glBindTexture(GL_TEXTURE_2D, finer ? target_.out : layer_[4]);
+    glBindTexture(GL_TEXTURE_2D, finer ? target_.out : layers_[set_][4]);
     const GLint near = filter == Raw ? GL_NEAREST : GL_LINEAR;
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, near), glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, near);
     glUniform4f(place(copy_, "to"), left * 2 / float(wide) - 1, 1 - top * 2 / float(tall), right * 2 / float(wide) - 1, 1 - bottom * 2 / float(tall));
@@ -478,11 +504,16 @@ bool Gpu::draw(const GpuPicture& p, const float* places, int filter, int wide, i
     glUniform4f(place(copy_, "from"), cut, finer || !i ? 0 : .5f, 1 - cut, finer || i ? 1 : .5f);
     glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
   }
+  if (asks) glEndQuery(kElapsed), ++asked_;
   if (const GLenum wrong = glGetError(); wrong != GL_NO_ERROR) {
     std::fprintf(stderr, "gpu: error %x\n", wrong);
     return false;
   }
-  return !show || eglSwapBuffers(display_, surface_);
+  drawing = since(start);
+  const auto drawn = Clock::now();
+  const bool good = !show || eglSwapBuffers(display_, surface_);
+  waiting = since(drawn);
+  return good;
 }
 
 }  // namespace ds
