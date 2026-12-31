@@ -240,7 +240,7 @@ void clock_write(uint16_t value, int64_t frames_seconds) {
   watch.bit = 0;
   if (watch.byte++ == 0) {
     uint8_t c = watch.in;
-    if ((c & 15) == 6) c = uint8_t(__builtin_bitreverse8(c));
+    if ((c & 15) == 6) c = uint8_t((c * 0x0202020202ull & 0x010884422010ull) % 1023);  // its bits the other way round
     watch.command = c;
     watch_answer(c >> 1 & 7, seconds + frames_seconds);
   } else {

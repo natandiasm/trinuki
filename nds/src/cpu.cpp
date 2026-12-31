@@ -252,7 +252,7 @@ int64_t core_time(int core) {
 }
 
 void cut_slice(int core) {
-  if (core != running || ds_core[core].left <= 0) return;
+  if (core < 0 || core != running || ds_core[core].left <= 0) return;
   processors[core].cut += ds_core[core].left;
   ds_core[core].left = 0;
 }
