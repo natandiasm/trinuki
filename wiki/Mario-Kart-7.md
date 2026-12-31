@@ -11,7 +11,7 @@
 
 | Version | Resolution | Frame rate | Lowest | Typical | Highest | Length |
 |---|---|---|---|---|---|---|
-| v0.1.141 | 1× | Original | 36.5 | 59.0 | 59.7 | 4 min |
+| v0.1.141 | 2× | Original | 36.5 | 59.0 | 59.7 | 4 min |
 | v0.1.135 | 1× | Original | 29.8 | 51.3 | 58.5 | 1 min |
 
 ## Notes
