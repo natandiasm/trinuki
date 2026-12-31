@@ -259,7 +259,7 @@ uint16_t read16(int core, uint32_t at) {
   }
   if (core == Arm9 && at >= 0x604 && at < 0x6A4) return uint16_t(solid_read(at & ~3u) >> (at & 2) * 8);
   if (at < 0x1080) {
-    if (core == Arm7 && at >= 0x400 && at < 0x500 && (at & 0xF) == 2) return io[1][at / 2] & 0x7FFF;  // no sound plays yet
+    if (core == Arm7 && at >= 0x400 && at < 0x520) return sound_until(clock_now()), sound_read(at);
     return io[core][at / 2];
   }
   say_once("nothing answers at %08X", 0x04000000 + at);
@@ -337,6 +337,7 @@ void write16(int core, uint32_t at, uint16_t value, uint16_t mask) {
       return;
   }
   if (at >= 0x1080) return say_once("nothing answers at %08X", 0x04000000 + at);
+  if (core == Arm7 && at >= 0x400 && at < 0x520) return sound_until(clock_now()), sound_write(at, whole);
   io[core][at / 2] = whole;
   if (core == Arm9) {
     if (at < 0x70 || at >= 0x1000) video_register_written(at >= 0x1000, at & 0xFF);
@@ -347,8 +348,8 @@ void write16(int core, uint32_t at, uint16_t value, uint16_t mask) {
   }
 }
 
-void start_line(Picture& picture) {
-  (void)picture;
+void start_line() {
+  sound_until(now);
   in_blank = false;
   for (int core = 0; core < 2; ++core) {
     const uint16_t status = display_status[core];
@@ -427,6 +428,7 @@ void reset(const Rom& rom) {
   memory_reset();
   video_reset();
   solid_reset();
+  sound_reset();
   devices_reset(rom);
 
   // as the system leaves it to a game
@@ -457,7 +459,7 @@ void run_frame(Picture& picture) {
   ++frames;
   for (line = 0; line < kLines; ++line) {
     const int64_t begin = now / kLine * kLine;  // `now` may have gone past it by an instruction or two
-    start_line(picture);
+    start_line();
     for (const int64_t end : {begin + kBlankAt, begin + kLine}) {
       while (now < end) {
         const bool alone = processors[0].halted || processors[1].halted || processors[0].dead || processors[1].dead;

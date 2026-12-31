@@ -39,7 +39,7 @@ int main(int argc, char** argv) {
   uint32_t random = 1;
   for (int f = 0; f < frames; ++f) {
     if (f >= 120 && f % 12 == 0) random = random * 1664525 + 1013904223, ds::set_buttons(random >> 16 & 1 ? 1u << (random >> 20) % 12 : 0);
-    ds::run_frame(picture);
+    ds::run_frame(picture), ds::sound.clear();
   }
   std::vector<ds::Seen> seen = ds::seen_code();
   if (!seen_path.empty())

@@ -205,7 +205,7 @@ std::string function(const Piece& p, size_t number) {
 }
 
 // Whether what was reached without having run looks like code. Zeros do not: as instructions they do nothing at all
-bool sound(const Code& code, const std::vector<uint8_t>& bytes) {
+bool credible(const Code& code, const std::vector<uint8_t>& bytes) {
   if (!code.whole) return false;
   const size_t step = code.thumb ? 2 : 4;
   size_t zeros = 0;
@@ -316,7 +316,7 @@ Converted write_code(const std::string& rom_sha256, const std::vector<Seen>& see
       const uint8_t* p = code_at(core, a);
       bytes.push_back(p ? *p : 0);
     }
-    if (!sound(code, bytes) || (guess && !plausible(code))) continue;
+    if (!credible(code, bytes) || (guess && !plausible(code))) continue;
     const Code copy = code;
     if (add(core, std::move(code), std::move(bytes), copy.entries)) follow(core, copy, guess);
   }

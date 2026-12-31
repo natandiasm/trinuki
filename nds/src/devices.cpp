@@ -94,25 +94,83 @@ uint8_t touch_byte(uint8_t in) {
   return out;
 }
 
+// The save's memory is of a kind the cartridge does not tell: by how many bytes an address has (1: 512 bytes, 2: up to
+// 64 KB, 3: more). It shows in how long the first exchange is; until then every answer is that of an empty one.
+int save_address;
+uint8_t sent[1 << 9];
+
+void grow_save(uint32_t to) {
+  if (save.empty()) save.assign(save_address == 1 ? 0x200 : save_address == 2 ? 0x2000 : 0x20000, 0xFF);
+  const size_t most = save_address == 1 ? 0x200 : save_address == 2 ? 0x10000 : 0x800000;
+  while (save.size() < to && save.size() < most) save.resize(save_address == 2 ? 0x10000 : save.size() * 2, 0xFF);
+}
+
+void know_save(int bytes) {
+  if (save_address) return;
+  if (saver.command == 0x9F || saver.command == 0x0A || saver.command == 0x0B) {
+    if (saver.command == 0x9F || bytes > 20) save_address = 3;
+    return;
+  }
+  if ((saver.command != 3 && saver.command != 2) || bytes < 3) return;
+  // the games read and write by halves, words or more; a single byte is how the system's own code tries it
+  const auto fits = [&](int address, int unit) { const int data = bytes - 1 - address; return data > 0 && data % unit == 0; };
+  save_address = bytes == 4 ? 2 : bytes == 5 ? 3 : bytes == 3 ? 1 : fits(2, 4) ? 2 : fits(3, 4) ? 3 : fits(1, 4) ? 1 : fits(2, 2) ? 2 : 3;
+}
+
 uint8_t save_byte(uint8_t in) {
   Wire& w = saver;
   const int n = w.at++;
+  if (size_t(n) < sizeof sent) sent[n] = in;
   if (n == 0) {
     w.command = in, w.address = 0;
     if (in == 6 || in == 4) save_unlocked = in == 6;
     return 0xFF;
   }
-  const uint32_t size = uint32_t(save.size());
   switch (w.command) {
     case 0x05: return save_unlocked ? 2 : 0;
-    case 0x03: case 0x02:
-      if (n <= 2) return w.address = w.address << 8 | in, uint8_t(0xFF);
-      if (w.command == 3) return save[w.address++ % size];
-      if (save_unlocked) save[w.address % size] = in, save_changed = true;
-      w.address = (w.address & ~31u) | ((w.address + 1) & 31);  // a write stays in its page
-      return 0xFF;
+    case 0x9F: return n == 1 ? 0x20 : n == 2 ? 0x40 : n == 3 ? 0x13 : 0xFF;
+    case 0x03: case 0x0B: {
+      if (!save_address) return 0xFF;
+      if (n <= save_address) return w.address = w.address << 8 | in, uint8_t(0xFF);
+      const bool quick = w.command == 0x0B && save_address == 3;  // it waits for a byte
+      if (quick && n == 4) return 0xFF;
+      const uint32_t at = w.address++ + (save_address == 1 && w.command == 0x0B ? 0x100 : 0);
+      return at < save.size() ? save[at] : 0xFF;
+    }
   }
   return 0xFF;
+}
+
+// the exchange is over: what was sent takes effect
+void save_done() {
+  const int bytes = saver.at;
+  know_save(bytes);
+  if (!save_address || !save_unlocked || bytes <= save_address) return;
+  uint32_t at = 0;
+  for (int i = 1; i <= save_address; ++i) at = at << 8 | sent[i];
+  const uint32_t page = save_address == 1 ? 16 : save_address == 2 ? 128 : 256;
+  uint32_t erase = 0;
+  switch (saver.command) {
+    case 0x02: case 0x0A: {
+      if (bytes == save_address + 1) return;
+      if (save_address == 1 && saver.command == 0x0A) at += 0x100;
+      const int last = std::min<int>(bytes, sizeof sent);
+      grow_save(at + uint32_t(last - save_address - 1));
+      for (int i = save_address + 1; i < last; ++i) {
+        if (at < save.size()) save[at] = sent[i];
+        at = (at & ~(page - 1)) | ((at + 1) & (page - 1));  // it stays in its page
+      }
+      break;
+    }
+    case 0xDB: erase = 0x100; break;
+    case 0xD8: erase = 0x10000; break;
+    default: return;
+  }
+  if (erase) {
+    at &= ~(erase - 1), grow_save(at + erase);
+    for (uint32_t i = at; i < at + erase && i < save.size(); ++i) save[i] = 0xFF;
+  }
+  save_unlocked = false, save_changed = true;
 }
 
 // ---- the clock
@@ -149,7 +207,7 @@ void devices_reset(const Rom& rom) {
   flash = touch = saver = {};
   touch_x = touch_y = -1, touch_value = 0xFFF, save_unlocked = false;
   watch = {};
-  if (save.empty()) save.assign(0x2000, 0xFF);
+  save_address = save.empty() ? 0 : save.size() <= 0x200 ? 1 : save.size() <= 0x10000 ? 2 : 3;
   make_firmware();
 }
 
@@ -200,10 +258,7 @@ uint32_t card_read(bool& over) {
 void save_write(uint16_t control, uint8_t value) {
   if (!(control & 0x8000) || !(control & 0x2000)) return;
   save_answer = save_byte(value);
-  if (!(control & 0x40)) {
-    if (saver.command == 2 && saver.at > 3) save_unlocked = false;
-    saver.at = 0;
-  }
+  if (!(control & 0x40)) save_done(), saver.at = 0;
 }
 uint8_t save_read() { return save_answer; }
 

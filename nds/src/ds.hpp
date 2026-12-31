@@ -129,7 +129,7 @@ void raise(int core, uint32_t bits);
 void say_once(const char* format, uint32_t value);
 
 // ---- the cartridge, the save, the settings, the touch screen, the clock (devices.cpp)
-extern std::vector<uint8_t> save;
+extern std::vector<uint8_t> save;  // as large as the game made it; empty: it never saved
 extern bool save_changed;
 void devices_reset(const Rom& rom);
 void devices_boot(uint8_t* main);
@@ -146,6 +146,13 @@ void wire_write(uint16_t control, uint8_t value);
 uint8_t wire_read();
 uint16_t clock_lines();
 void clock_write(uint16_t value, int64_t seconds);
+
+// ---- the sound (sound.cpp)
+extern std::vector<int16_t> sound;  // left and right, 32768 pairs a second: whoever plays it empties it
+void sound_reset();
+void sound_until(int64_t time);  // by the ARM7's clock
+uint16_t sound_read(uint32_t at);
+void sound_write(uint32_t at, uint16_t value);
 
 // ---- the 3D part (solid.cpp)
 extern std::array<uint32_t, 256 * 192> solid;

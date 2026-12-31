@@ -5,7 +5,7 @@ computer, from the command line.
 
 - `dsrecomp game.nds -o game.so` turns a game's code into native code. It starts the game for some seconds to learn where its code is,
   writes it as C and compiles it with clang.
-- `dsrun game.nds game.so` plays it with no window: it can press buttons (`--press`), save pictures (`--shot`) and tell how fast it went.
+- `dsrun game.nds game.so` plays it with no window: it can press buttons (`--press`), save pictures (`--shot`), the sound (`--wave`) and the save (`--save`), and tell how fast it went.
   Without the second file, or with `--interpret`, it goes one instruction at a time. Both ways must give the same pictures.
 - `dsrun --seen file` writes down code that was not converted; `dsrecomp --seen file` adds it.
 
@@ -16,9 +16,9 @@ ninja -C build-nds
 
 ## What works
 
-Both processors, memory, timers, DMA, the cartridge, the 2D screens, the 3D part, buttons, touch and clock.
+Both processors, memory, timers, DMA, the cartridge, the 2D screens, the 3D part, sound, saves of any size, buttons, touch and clock.
 
-Missing: sound, saves written to disk, saves of a size other than 8 KB, the wireless, the microphone, mosaic, a picture
+Missing: the wireless, the microphone, mosaic, a picture
 behind the 3D, smoothed edges, and joining the app.
 
 ## Where it comes from

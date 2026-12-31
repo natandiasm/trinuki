@@ -44,11 +44,19 @@ void save(const std::filesystem::path& path, const ds::Picture& p) {
     for (uint32_t v : *screen) out.put(char(v)).put(char(v >> 8)).put(char(v >> 16));
 }
 
+void save_wave(const std::string& path, const std::vector<int16_t>& heard) {
+  const uint32_t bytes = uint32_t(heard.size() * 2);
+  const uint32_t head[11] = {0x46464952, 36 + bytes, 0x45564157, 0x20746D66, 16, 0x00020001, 32768, 32768 * 4, 0x00100004, 0x61746164, bytes};
+  std::ofstream out(path, std::ios::binary);
+  out.write(reinterpret_cast<const char*>(head), sizeof head);
+  out.write(reinterpret_cast<const char*>(heard.data()), bytes);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
   std::vector<std::string> files;
-  std::string shots, press, seen;
+  std::string shots, press, seen, wave, saved;
   int frames = 600, every = 60;
   bool interpret = false;
   for (int i = 1; i < argc; ++i) {
@@ -59,11 +67,13 @@ int main(int argc, char** argv) {
     else if (a == "--shot" && more) shots = argv[++i];
     else if (a == "--every" && more) every = std::max(1, std::atoi(argv[++i]));
     else if (a == "--press" && more) press = argv[++i];
+    else if (a == "--wave" && more) wave = argv[++i];
+    else if (a == "--save" && more) saved = argv[++i];
     else if (a == "--seen" && more) seen = argv[++i];
     else files.push_back(a);
   }
   if (files.empty() || files.size() > 2) {
-    std::fputs("dsrun game.nds [game.so] [--interpret] [--frames 600] [--shot folder] [--every 60] [--press 60:A,65:] [--seen game.seen]\n", stderr);
+    std::fputs("dsrun game.nds [game.so] [--interpret] [--frames 600] [--shot folder] [--every 60] [--press 60:A,65:] [--seen game.seen] [--wave sound.wav] [--save game.sav]\n", stderr);
     return 2;
   }
   std::string why;
@@ -72,6 +82,7 @@ int main(int argc, char** argv) {
     std::fprintf(stderr, "dsrun: %s: %s\n", files[0].c_str(), why.c_str());
     return 1;
   }
+  if (std::ifstream in(saved, std::ios::binary); !saved.empty() && in) ds::save.assign(std::istreambuf_iterator<char>(in), {});
   ds::reset(*rom);
   if (files.size() == 2 && !interpret) {
     void* library = dlopen(std::filesystem::absolute(files[1]).c_str(), RTLD_NOW);
@@ -88,6 +99,7 @@ int main(int argc, char** argv) {
   static ds::Picture picture;
   std::string pictures;  // the hash of all of them, one after another
   double total = 0, worst = 0;
+  std::vector<int16_t> heard;
   for (int f = 0; f < frames; ++f) {
     if (const auto it = steps.find(f); it != steps.end()) ds::set_buttons(it->second.buttons), ds::set_touch(it->second.x, it->second.y);
     const auto before = std::chrono::steady_clock::now();
@@ -97,6 +109,7 @@ int main(int argc, char** argv) {
     std::string bytes(reinterpret_cast<const char*>(&picture), sizeof picture);
     bytes += pictures;
     pictures = ds::sha256({reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size()});
+    heard.insert(heard.end(), ds::sound.begin(), ds::sound.end()), ds::sound.clear();
     if (!shots.empty() && (f + 1) % every == 0) {
       char name[24];
       std::snprintf(name, sizeof name, "%05d.ppm", f + 1);
@@ -106,10 +119,13 @@ int main(int argc, char** argv) {
   uint64_t executed = 0, interpreted = 0;
   for (const auto& p : ds::processors) executed += p.executed, interpreted += p.interpreted;
   std::printf("pictures %s\n", pictures.c_str());
+  std::printf("sound    %s\n", ds::sha256({reinterpret_cast<const uint8_t*>(heard.data()), heard.size() * 2}).c_str());
   std::printf("native %.2f %%, %.2f ms a picture (worst %.2f), %.2f million instructions a picture\n",
               executed ? 100.0 * double(executed - std::min(executed, interpreted)) / double(executed) : 0, total / frames, worst,
               double(executed) / frames / 1e6);
   if (!seen.empty() && !ds::save_seen(seen, ds::seen_code())) std::fprintf(stderr, "dsrun: %s cannot be written\n", seen.c_str());
+  if (!wave.empty()) save_wave(wave, heard);
+  if (!saved.empty() && ds::save_changed) std::ofstream(saved, std::ios::binary).write(reinterpret_cast<const char*>(ds::save.data()), std::streamsize(ds::save.size()));
   for (int c = 0; c < 2; ++c)
     if (ds::processors[c].dead) return 3;
 }
