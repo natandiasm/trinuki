@@ -5,6 +5,7 @@
 #include <GLES3/gl3.h>
 
 #include <algorithm>
+#include <bit>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
@@ -33,7 +34,7 @@ void main() {
 const char* const kPolygonFragment = R"(
 uniform sampler2D picture;
 uniform vec4 toon[32];
-uniform bool highlight;
+uniform bool highlight, crisp;  // crisp: what is near keeps its squares, though what is far does not
 uniform float least;
 #if WAY == 3
 uniform sampler2D marks;
@@ -55,6 +56,11 @@ void main() {
   }
   if ((v_what.w & 1u) != 0u) {
     vec4 t = texture(picture, clamp(v_uv, v_room.xy, v_room.zw));  // its colors are already times its opacity
+    if (crisp) {
+      vec2 size = vec2(textureSize(picture, 0)), across = dFdx(v_uv) * size, down = dFdy(v_uv) * size;
+      float far = clamp(sqrt(max(dot(across, across), dot(down, down))) - 1.0, 0.0, 1.0);  // from one of its points for each of the picture's
+      if (far < 1.0) t = mix(textureLod(picture, (floor(v_uv * size) + 0.5) / size, 0.0), t, far);
+    }
 #if WAY > 0
     if (t.a > 0.0) t.rgb /= t.a;
     if ((v_what.w & 2u) == 0u) t.a = t.a < 0.5 ? 0.0 : 1.0;
@@ -252,6 +258,12 @@ void plain_texture(GLuint name, GLenum filter) {
   glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE), glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
 }
 
+// How many times a texture is halved for what is far. No more: many hold several pictures side by side, that would run together
+constexpr int kSmaller = 3;
+#ifndef GL_TEXTURE_MAX_ANISOTROPY_EXT
+#define GL_TEXTURE_MAX_ANISOTROPY_EXT 0x84FE
+#endif
+
 const void* past(size_t n) { return reinterpret_cast<const void*>(n); }
 
 }  // namespace
@@ -308,12 +320,17 @@ bool Gpu::prepare() {
   glVertexAttribPointer(2, 4, GL_FLOAT, false, each, past(offsetof(GpuPoint, least_s)));
   glVertexAttribPointer(3, 4, GL_UNSIGNED_BYTE, true, each, past(offsetof(GpuPoint, color)));
   glVertexAttribIPointer(4, 4, GL_UNSIGNED_BYTE, each, past(offsetof(GpuPoint, kind)));
-  glGenSamplers(18, &samplers_[0][0]);
+  glGenSamplers(36, &samplers_[0][0]);
+  const char* const more = reinterpret_cast<const char*>(glGetString(GL_EXTENSIONS));
+  const bool slanted = more && std::strstr(more, "GL_EXT_texture_filter_anisotropic");
   static constexpr GLint kWraps[3] = {GL_CLAMP_TO_EDGE, GL_REPEAT, GL_MIRRORED_REPEAT};
-  for (int smooth = 0; smooth < 2; ++smooth)
+  for (int kind = 0; kind < 4; ++kind)
     for (int n = 0; n < 9; ++n) {
-      const GLuint s = samplers_[smooth][n];
-      glSamplerParameteri(s, GL_TEXTURE_MIN_FILTER, smooth ? GL_LINEAR : GL_NEAREST), glSamplerParameteri(s, GL_TEXTURE_MAG_FILTER, smooth ? GL_LINEAR : GL_NEAREST);
+      const GLuint s = samplers_[kind][n];
+      const bool smooth = kind & 1, far = kind & 2;
+      if (far) glSamplerParameterf(s, GL_TEXTURE_MAX_LOD, float(kSmaller));
+      if (far && slanted) glSamplerParameterf(s, GL_TEXTURE_MAX_ANISOTROPY_EXT, 4);
+      glSamplerParameteri(s, GL_TEXTURE_MIN_FILTER, far ? GL_LINEAR_MIPMAP_LINEAR : smooth ? GL_LINEAR : GL_NEAREST), glSamplerParameteri(s, GL_TEXTURE_MAG_FILTER, smooth ? GL_LINEAR : GL_NEAREST);
       glSamplerParameteri(s, GL_TEXTURE_WRAP_S, kWraps[n % 3]), glSamplerParameteri(s, GL_TEXTURE_WRAP_T, kWraps[n / 3]);
     }
   glPixelStorei(GL_UNPACK_ALIGNMENT, 4), glPixelStorei(GL_PACK_ALIGNMENT, 4);
@@ -325,7 +342,6 @@ bool Gpu::prepare() {
     if (i == 3) glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA32F, 192, 1);
     if (i == 4) glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, 256, 384);
   }
-  const char* const more = reinterpret_cast<const char*>(glGetString(GL_EXTENSIONS));
   tells_ = more && std::strstr(more, "GL_EXT_disjoint_timer_query"), asked_ = answered_ = 0;
   if (tells_) glGenQueries(4, clocks_);
   return glGetError() == GL_NO_ERROR;
@@ -342,10 +358,13 @@ int Gpu::place(Program& p, const char* name) {
   return it != p.places.end() ? it->second : p.places[name] = glGetUniformLocation(p.name, name);
 }
 
-unsigned Gpu::texture(const Pixels& p) {
+unsigned Gpu::texture(const Pixels& p, bool far) {
   if (const auto it = textures_.find(p.number); it != textures_.end()) {
-    it->second.used = turn_;
-    return it->second.name;
+    if (it->second.far == far) {
+      it->second.used = turn_;
+      return it->second.name;
+    }
+    glDeleteTextures(1, &it->second.name), textures_.erase(it);
   }
   static thread_local std::vector<uint32_t> out;
   out.resize(p.texels.size());
@@ -357,8 +376,10 @@ unsigned Gpu::texture(const Pixels& p) {
   }
   GLuint name;
   glGenTextures(1, &name), glBindTexture(GL_TEXTURE_2D, name);
-  glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, p.wide, p.tall), glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, p.wide, p.tall, GL_RGBA, GL_UNSIGNED_BYTE, out.data());
-  textures_[p.number] = {name, turn_};
+  const int smaller = far ? std::min(kSmaller, int(std::bit_width(unsigned(std::max(p.wide, p.tall)))) - 1) : 0;
+  glTexStorage2D(GL_TEXTURE_2D, 1 + smaller, GL_RGBA8, p.wide, p.tall), glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, p.wide, p.tall, GL_RGBA, GL_UNSIGNED_BYTE, out.data());
+  if (smaller) glGenerateMipmap(GL_TEXTURE_2D);
+  textures_[p.number] = {name, turn_, far};
   return name;
 }
 
@@ -431,7 +452,7 @@ void Gpu::solid(const GpuPicture& p) {
 
   std::vector<GLuint> names;
   glActiveTexture(GL_TEXTURE0);
-  for (const auto& t : p.textures) names.push_back(texture(*t));
+  for (const auto& t : p.textures) names.push_back(texture(*t, p.calm));
   glBindVertexArray(vertices_), glBindBuffer(GL_ARRAY_BUFFER, points_);
   glBufferData(GL_ARRAY_BUFFER, GLsizeiptr(p.points.size() * sizeof(GpuPoint)), p.points.data(), GL_STREAM_DRAW);
   glBufferData(GL_ELEMENT_ARRAY_BUFFER, GLsizeiptr(p.order.size() * 4), p.order.data(), GL_STREAM_DRAW);
@@ -458,7 +479,7 @@ void Gpu::solid(const GpuPicture& p) {
       float toon[32][4];
       for (size_t i = 0; i < 32; ++i) color_of(p.toon[i], toon[i]);
       glUniform1i(place(its, "picture"), 0), glUniform1i(place(its, "marks"), 1), glUniform1f(place(its, "least"), float(p.least));
-      glUniform4fv(place(its, "toon"), 32, toon[0]), glUniform1i(place(its, "highlight"), p.control & 2 ? 1 : 0);
+      glUniform4fv(place(its, "toon"), 32, toon[0]), glUniform1i(place(its, "highlight"), p.control & 2 ? 1 : 0), glUniform1i(place(its, "crisp"), p.calm && !p.smooth);
       if (way == 3) glActiveTexture(GL_TEXTURE1), glBindTexture(GL_TEXTURE_2D, target_.marks), glActiveTexture(GL_TEXTURE0);
     }
     glDepthFunc(b.same_depth ? GL_LEQUAL : GL_LESS), glDepthMask(b.keeps_depth);
@@ -470,7 +491,7 @@ void Gpu::solid(const GpuPicture& p) {
     glColorMask(seen, seen, seen, seen);
     if (b.texture >= 0) {
       const auto along = [&](int axis) { return !(b.wrap >> axis & 1) ? 0 : b.wrap >> (axis + 2) & 1 ? 2 : 1; };
-      glBindTexture(GL_TEXTURE_2D, names[size_t(b.texture)]), glBindSampler(0, samplers_[p.smooth][along(0) + along(1) * 3]);
+      glBindTexture(GL_TEXTURE_2D, names[size_t(b.texture)]), glBindSampler(0, samplers_[int(p.smooth) | int(p.calm) << 1][along(0) + along(1) * 3]);
     }
     glDrawElements(b.way == Way::Lines ? GL_LINES : GL_TRIANGLES, GLsizei(b.count), GL_UNSIGNED_INT, past(size_t(b.first) * 4));
   }

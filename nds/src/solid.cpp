@@ -17,7 +17,7 @@ namespace ds {
 std::array<uint32_t, 256 * 192> solid;  // 5 bits a color, red lowest; the opacity (0 to 31) from bit 16
 std::vector<uint32_t> solid_fine;
 int fineness = 1;
-bool smooth_textures, smooth_edges, round_models;
+bool smooth_textures, clean_far, smooth_edges, round_models;
 int side;
 int pictures_each;
 int solid_views = 1;
@@ -1502,7 +1502,7 @@ std::shared_ptr<GpuPicture> hand_over(const std::vector<Polygon>& list) {
   const auto out = std::make_shared<GpuPicture>();
   GpuPicture& g = *out;
   const auto wide_one = [](uint32_t at) { return io[0][at / 2] | uint32_t(io[0][at / 2 + 1]) << 16; };
-  g.scale = gpu_scale, g.side = side, g.smooth = smooth_textures, g.edges = smooth_edges;
+  g.scale = gpu_scale, g.side = side, g.smooth = smooth_textures, g.calm = clean_far, g.edges = smooth_edges;
   g.control = io[0][0x60 / 2], g.clear = wide_one(0x350), g.by_w = swap_with & 2;
   const uint32_t far = io[0][0x354 / 2] & 0x7FFF;
   g.far = far * 0x200 + (far == 0x7FFF ? 0x1FF : 0);

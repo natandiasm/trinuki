@@ -219,6 +219,7 @@ extern std::array<uint32_t, 256 * 192> solid;
 extern int fineness;
 extern bool round_models;    // curved surfaces for what is lit as if it had them
 extern bool smooth_textures;
+extern bool clean_far;  // textures seen from afar are made smaller first, so that they do not flicker (graphics chip)
 extern bool smooth_edges;    // drawn twice as fine as shown: `fineness` is of the picture shown times two then
 // A wider view of the 3D: this many points more on each side of the screen, or 0. The game does not know.
 constexpr int kSide = 43;    // 342 by 192: 16:9

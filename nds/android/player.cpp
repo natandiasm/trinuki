@@ -193,14 +193,14 @@ JNIEXPORT jint JNICALL Java_trinuki_menu_DsActivity_picture(JNIEnv* env, jclass,
   return n;
 }
 
-JNIEXPORT void JNICALL Java_trinuki_menu_DsActivity_look(JNIEnv*, jclass, jint scale, jboolean smooth, jboolean edges, jboolean round, jboolean wide, jint each, jboolean gpu) {
+JNIEXPORT void JNICALL Java_trinuki_menu_DsActivity_look(JNIEnv*, jclass, jint scale, jboolean smooth, jboolean far, jboolean edges, jboolean round, jboolean wide, jint each, jboolean gpu) {
   by_itself = scale == 0, heavy_seconds = slow_chip_seconds = 0;
   const int shown = std::clamp(scale == 0 ? 2 : int(scale), 1, 4);
   // the graphics chip draws it at any size; what is left to the processor is what the game reads back
   ds::to_gpu = gpu, ds::gpu_scale = scale == 0 ? 4 : shown;
-  ds::fineness = gpu ? 1 : shown * (edges ? 2 : 1), ds::smooth_edges = edges, ds::smooth_textures = smooth, ds::round_models = round, ds::side = wide ? ds::kSide : 0;
+  ds::fineness = gpu ? 1 : shown * (edges ? 2 : 1), ds::smooth_edges = edges, ds::smooth_textures = smooth, ds::clean_far = far, ds::round_models = round, ds::side = wide ? ds::kSide : 0;
   ds::pictures_each = std::clamp(int(each), 0, ds::kMostPictures);
-  std::fprintf(stderr, "ds: 3D at %dx%s by the %s, textures %s, edges %s, models %s, %s, %d pictures a second%s\n", gpu ? ds::gpu_scale : shown, by_itself ? " (automatic)" : "", gpu ? "graphics chip" : "processor", smooth ? "smooth" : "as they are",
+  std::fprintf(stderr, "ds: 3D at %dx%s by the %s, textures %s%s, edges %s, models %s, %s, %d pictures a second%s\n", gpu ? ds::gpu_scale : shown, by_itself ? " (automatic)" : "", gpu ? "graphics chip" : "processor", smooth ? "smooth" : "as they are", far ? " and clean from afar" : "",
                edges ? "smooth" : "as they are", round ? "rounder" : "as they are", wide ? "16:9" : "4:3", 60 * std::max(1, ds::pictures_each),
                ds::pictures_each ? ", with pictures in between" : "");
 }

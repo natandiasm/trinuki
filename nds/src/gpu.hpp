@@ -69,7 +69,7 @@ struct GpuPicture {
   std::vector<std::shared_ptr<const Pixels>> textures;
   std::shared_ptr<const Layers> layers;
   int scale = 1, side = 0;       // how many times the console's points, and a wider view's more
-  bool smooth = false, edges = false;
+  bool smooth = false, calm = false, edges = false;
   uint32_t control = 0, clear = 0, far = 0, least = 0, fog_color = 0;  // colors with 6 bits, as a texel's
   bool by_w = false;
   int fog_from = 0;
@@ -120,10 +120,10 @@ class Gpu {
  private:
   struct Target { unsigned frame = 0, bare = 0, color = 0, marks = 0, depth = 0, out_frame = 0, out = 0; int wide = 0, tall = 0, out_wide = 0, out_tall = 0; };
   struct Out { unsigned frame = 0, out = 0; uint64_t picture = 0, layers = 0, used = 0; };  // a picture done, and which
-  struct Kept { unsigned name; uint64_t used; };
+  struct Kept { unsigned name; uint64_t used; bool far; };
   struct Program { unsigned name = 0; std::unordered_map<const char*, int> places; };
   bool prepare();
-  unsigned texture(const Pixels& p);
+  unsigned texture(const Pixels& p, bool far);
   Program& program(int way, bool by_w);
   int place(Program& p, const char* name);
   bool resize(int wide, int tall, int out_wide, int out_tall);
@@ -139,7 +139,7 @@ class Gpu {
   bool tells_ = false;               // the chip measures its time
   unsigned clocks_[4] = {};
   unsigned asked_ = 0, answered_ = 0;
-  unsigned vertices_ = 0, points_ = 0, order_ = 0, empty_ = 0, behinds_[2] = {}, samplers_[2][9] = {}, layers_[3][5] = {};
+  unsigned vertices_ = 0, points_ = 0, order_ = 0, empty_ = 0, behinds_[2] = {}, samplers_[4][9] = {}, layers_[3][5] = {};
   Target target_;
   Out outs_[3], joined_;             // the last ones: what a game repeats is among them. And one put together with the 2D around it
   uint64_t solid_of_ = 0;            // whose 3D part is in `target_`
