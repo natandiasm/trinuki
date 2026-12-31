@@ -1,0 +1,109 @@
+// dsrun: plays a game without a window, and says how it went.
+#include <dlfcn.h>
+
+#include <algorithm>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <fstream>
+#include <map>
+#include <sstream>
+
+#include "ds.hpp"
+
+namespace {
+
+// "60:A,65:,120:A+Right": from which picture on, which buttons
+std::map<int, uint32_t> script(const std::string& text) {
+  static const char* kNames[] = {"A", "B", "Select", "Start", "Right", "Left", "Up", "Down", "R", "L", "X", "Y"};
+  std::map<int, uint32_t> out;
+  std::istringstream steps(text);
+  for (std::string step; std::getline(steps, step, ',');) {
+    const size_t colon = step.find(':');
+    if (colon == std::string::npos) continue;
+    uint32_t pressed = 0;
+    std::istringstream names(step.substr(colon + 1));
+    for (std::string name; std::getline(names, name, '+');)
+      for (int i = 0; i < 12; ++i)
+        if (name == kNames[i]) pressed |= 1u << i;
+    out[std::atoi(step.c_str())] = pressed;
+  }
+  return out;
+}
+
+void save(const std::filesystem::path& path, const ds::Picture& p) {
+  std::ofstream out(path, std::ios::binary);
+  out << "P6\n256 384\n255\n";
+  for (const auto* screen : {&p.top, &p.bottom})
+    for (uint32_t v : *screen) out.put(char(v)).put(char(v >> 8)).put(char(v >> 16));
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+  std::vector<std::string> files;
+  std::string shots, press, seen;
+  int frames = 600, every = 60;
+  bool interpret = false;
+  for (int i = 1; i < argc; ++i) {
+    const std::string a = argv[i];
+    const bool more = i + 1 < argc;
+    if (a == "--interpret") interpret = true;
+    else if (a == "--frames" && more) frames = std::atoi(argv[++i]);
+    else if (a == "--shot" && more) shots = argv[++i];
+    else if (a == "--every" && more) every = std::max(1, std::atoi(argv[++i]));
+    else if (a == "--press" && more) press = argv[++i];
+    else if (a == "--seen" && more) seen = argv[++i];
+    else files.push_back(a);
+  }
+  if (files.empty() || files.size() > 2) {
+    std::fputs("dsrun game.nds [game.so] [--interpret] [--frames 600] [--shot folder] [--every 60] [--press 60:A,65:] [--seen game.seen]\n", stderr);
+    return 2;
+  }
+  std::string why;
+  const auto rom = ds::load_rom(files[0], why);
+  if (!rom) {
+    std::fprintf(stderr, "dsrun: %s: %s\n", files[0].c_str(), why.c_str());
+    return 1;
+  }
+  ds::reset(*rom);
+  if (files.size() == 2 && !interpret) {
+    void* library = dlopen(std::filesystem::absolute(files[1]).c_str(), RTLD_NOW);
+    const auto module = library ? reinterpret_cast<const DsModule* (*)()>(dlsym(library, "ds_module")) : nullptr;
+    if (!module) why = library ? "this is not a game's code" : dlerror();
+    if (!module || !ds::attach(module(), rom->sha256, why)) {
+      std::fprintf(stderr, "dsrun: %s: %s\n", files[1].c_str(), why.c_str());
+      return 1;
+    }
+  }
+  const auto steps = script(press);
+  if (!shots.empty()) std::filesystem::create_directories(shots);
+
+  static ds::Picture picture;
+  std::string pictures;  // the hash of all of them, one after another
+  double total = 0, worst = 0;
+  for (int f = 0; f < frames; ++f) {
+    if (const auto it = steps.find(f); it != steps.end()) ds::set_buttons(it->second);
+    const auto before = std::chrono::steady_clock::now();
+    ds::run_frame(picture);
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - before).count();
+    total += ms, worst = std::max(worst, ms);
+    std::string bytes(reinterpret_cast<const char*>(&picture), sizeof picture);
+    bytes += pictures;
+    pictures = ds::sha256({reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size()});
+    if (!shots.empty() && (f + 1) % every == 0) {
+      char name[24];
+      std::snprintf(name, sizeof name, "%05d.ppm", f + 1);
+      save(std::filesystem::path(shots) / name, picture);
+    }
+  }
+  uint64_t executed = 0, interpreted = 0;
+  for (const auto& p : ds::processors) executed += p.executed, interpreted += p.interpreted;
+  std::printf("pictures %s\n", pictures.c_str());
+  std::printf("native %.2f %%, %.2f ms a picture (worst %.2f), %.2f million instructions a picture\n",
+              executed ? 100.0 * double(executed - std::min(executed, interpreted)) / double(executed) : 0, total / frames, worst,
+              double(executed) / frames / 1e6);
+  if (!seen.empty() && !ds::save_seen(seen, ds::seen_code())) std::fprintf(stderr, "dsrun: %s cannot be written\n", seen.c_str());
+  for (int c = 0; c < 2; ++c)
+    if (ds::processors[c].dead) return 3;
+}

@@ -11,3 +11,5 @@
 *.jks
 *.p12
 SIGNING_KEY*
+*.nds
+*.seen
