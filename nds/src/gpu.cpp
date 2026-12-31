@@ -116,6 +116,23 @@ void main() {
 }
 )";
 
+const char* const kBehindFragment = R"(
+uniform sampler2D colors, depths;
+uniform int each, side;
+uniform float id;
+layout(location = 0) out vec4 color;
+layout(location = 1) out vec4 mark;
+void main() {
+  ivec2 p = ivec2(gl_FragCoord.xy) / each;
+  p.x = clamp(p.x - side, 0, 255);
+  vec4 c = texelFetch(colors, p, 0);
+  int is = int(c.a * 3.0 + 0.5);  // 1: a color is there, 2: the fog covers it
+  color = (is & 1) != 0 ? vec4(c.rgb, 1) : vec4(0);
+  mark = vec4(id, (is & 2) != 0 ? 1.0 : 0.0, 0, 1);
+  gl_FragDepth = texelFetch(depths, p, 0).r;
+}
+)";
+
 const char* const kComposeFragment = R"(
 uniform sampler2D solid, marks, plains, mores, unders, lines;
 uniform highp sampler2D depths;
@@ -257,7 +274,7 @@ void Gpu::close() {
   display_ = surface_ = context_ = nullptr;
   for (auto& two : programs_)
     for (Program& p : two) p = {};
-  compose_ = copy_ = {}, target_ = {}, textures_.clear(), uploaded_ = nullptr;
+  compose_ = copy_ = behind_ = {}, behinds_[0] = behinds_[1] = 0, target_ = {}, textures_.clear(), uploaded_ = nullptr;
 }
 
 bool Gpu::prepare() {
@@ -349,6 +366,32 @@ bool Gpu::resize(int wide, int tall, int out_wide, int out_tall) {
   return good && glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
 }
 
+void Gpu::behind(const Behind& b, const GpuPicture& p) {
+  if (!behind_.name) {
+    behind_.name = compiled("", kAllVertex, kBehindFragment);
+    if (!behind_.name) return;
+    glGenTextures(2, behinds_), glActiveTexture(GL_TEXTURE0);
+    for (int i = 0; i < 2; ++i) plain_texture(behinds_[i], GL_NEAREST), glTexStorage2D(GL_TEXTURE_2D, 1, i ? GL_R32F : GL_RGBA8, 256, 192);
+  }
+  static thread_local std::vector<uint32_t> colors(256 * 192);
+  static thread_local std::vector<float> depths(256 * 192);
+  for (size_t i = 0; i < colors.size(); ++i) {
+    const uint32_t v = b.colors[i], there = v >> 24 & 31, fog = v >> 31;
+    colors[i] = (there ? fog ? 255u : 85u : fog ? 170u : 0u) << 24;
+    for (int n = 0; n < 24; n += 8) colors[i] |= (v >> n & 63) * 255 / 63 << n;
+    depths[i] = b.depths[i] / 16777215;
+  }
+  glUseProgram(behind_.name), glBindVertexArray(empty_);
+  glActiveTexture(GL_TEXTURE1), glBindTexture(GL_TEXTURE_2D, behinds_[1]), glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 256, 192, GL_RED, GL_FLOAT, depths.data());
+  glActiveTexture(GL_TEXTURE0), glBindTexture(GL_TEXTURE_2D, behinds_[0]), glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 256, 192, GL_RGBA, GL_UNSIGNED_BYTE, colors.data());
+  glUniform1i(place(behind_, "colors"), 0), glUniform1i(place(behind_, "depths"), 1), glUniform1f(place(behind_, "id"), float(p.clear >> 24 & 63) / 255);
+  glUniform1i(place(behind_, "each"), p.scale * (p.edges ? 2 : 1)), glUniform1i(place(behind_, "side"), p.side);
+  glUniform4f(place(behind_, "to"), -1, -1, 1, 1), glUniform4f(place(behind_, "from"), 0, 0, 1, 1);
+  glEnable(GL_DEPTH_TEST), glDepthFunc(GL_ALWAYS);
+  glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+  glDisable(GL_DEPTH_TEST);
+}
+
 void Gpu::solid(const GpuPicture& p) {
   glBindFramebuffer(GL_FRAMEBUFFER, target_.frame), glViewport(0, 0, target_.wide, target_.tall);
   glColorMask(true, true, true, true), glDepthMask(true), glStencilMask(0xFF), glDisable(GL_BLEND);
@@ -361,6 +404,7 @@ void Gpu::solid(const GpuPicture& p) {
   for (int i = 0; i < 3; ++i) clear[i] *= clear[3];
   glClearBufferfv(GL_COLOR, 0, clear), glClearBufferfv(GL_COLOR, 1, mark);
   glClearBufferfi(GL_DEPTH_STENCIL, 0, float(p.far) / 16777215, 0);
+  if (p.behind) behind(*p.behind, p);
   if (p.batches.empty()) return;
 
   std::vector<GLuint> names;

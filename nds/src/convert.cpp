@@ -226,7 +226,7 @@ bool credible(const Code& code, const std::vector<uint8_t>& bytes) {
 bool plausible(const Code& code) {
   const auto& all = code.instructions;
   if (all.size() < 2 || all[0].cond != Cond::AL) return false;
-  const bool keeps = all[0].op == IrOp::STM && all[0].block.rn == 13 && all[0].block.reg_list & 0x4000;
+  const bool keeps = (all[0].op == IrOp::STM && all[0].block.rn == 13 && all[0].block.reg_list & 0x4000) || (all[0].op == IrOp::STR && all[0].rd == 14 && all[0].mem.rn == 13);
   const bool returns = std::any_of(all.begin(), all.end(), [](const Instr& i) { return i.op == IrOp::BX || (i.op == IrOp::LDM && i.block.reg_list & 0x8000); });
   if (!returns || (!keeps && all.size() > 48)) return false;
   size_t always = 0;
@@ -331,7 +331,29 @@ Converted write_code(const Rom& rom, const std::vector<Seen>& seen, const std::f
     if (add(core, std::move(code), std::move(bytes), entries)) follow(core, calls, literals, guess);
    }
   };
+  // by how functions start, or what they come after
+  const auto starts = [&](int core, uint32_t from, uint32_t to) {
+    uint32_t last = 0;
+    for (uint32_t at = from & ~3u; at + 4 <= to; at += 4) {
+      const uint8_t* p = code_at(core, at);
+      if (!p) continue;
+      uint32_t w;
+      std::memcpy(&w, p, 4);
+      const bool returned = last == 0xE12FFF1E || (last & 0xFFFF8000) == 0xE8BD8000 || last == 0xE49DF004;
+      if (p[1] == 0xB5) ahead.emplace_back(core, at | 1, true);
+      if (p[3] == 0xB5) ahead.emplace_back(core, at | 3, true);
+      if ((w >> 16 == 0xE92D && w & 0x4000) || w == 0xE52DE004 || returned) ahead.emplace_back(core, at, true);
+      if (w & 1 || !(w & 3)) ahead.emplace_back(core, w, true);  // it points to a short one, perhaps
+      last = w;
+    }
+  };
   reach(everywhere, false);
+  for (int core = 0; core < 2; ++core) {
+    const Binary& its = core ? rom.arm7 : rom.arm9;
+    starts(core, its.address, its.address + uint32_t(its.bytes.size()));
+    core ? starts(core, 0x037F8000, 0x03810000) : starts(core, 0x01FF8000, 0x02000000);
+    reach(everywhere, false);
+  }
 
   // What is brought in later is put where it will run, one at a time: many take the same place. What is reached from the
   // rest is found by how functions start
@@ -348,16 +370,7 @@ Converted write_code(const Rom& rom, const std::vector<Seen>& seen, const std::f
     }
     put(o.bytes);
     done.clear();
-    for (size_t i = 0; i + 4 <= o.bytes.size(); i += 2) {
-      const uint8_t* p = o.bytes.data() + i;
-      const uint32_t at = o.address + uint32_t(i);
-      if (p[1] == 0xB5) ahead.emplace_back(o.core, at | 1, true);
-      if (at & 2) continue;
-      uint32_t w;
-      std::memcpy(&w, p, 4);
-      if (w >> 16 == 0xE92D && w & 0x4000) ahead.emplace_back(o.core, at, true);
-      else if (w & 1 || !(w & 3)) ahead.emplace_back(o.core, w, true);  // it points to a short one, perhaps
-    }
+    starts(o.core, o.address, end);
     for (const Piece& p : pieces)
       if (p.core == o.core)
         for (uint32_t c : p.code.calls)

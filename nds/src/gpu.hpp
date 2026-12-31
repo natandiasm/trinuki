@@ -46,7 +46,14 @@ struct Layers {
   std::array<std::array<float, 4>, 192> lines;  // the brightness (times, plus), and how far the 3D is moved to the left
 };
 
+// A picture behind the 3D, with how far each of its points is
+struct Behind {
+  std::array<uint32_t, 256 * 192> colors;  // as a texel; bit 31: the fog covers it
+  std::array<float, 256 * 192> depths;     // of 24 bits
+};
+
 struct GpuPicture {
+  std::shared_ptr<const Behind> behind;  // often none
   std::vector<GpuPoint> points;
   std::vector<uint32_t> order;
   std::vector<Batch> batches;
@@ -91,15 +98,16 @@ class Gpu {
   int place(Program& p, const char* name);
   bool resize(int wide, int tall, int out_wide, int out_tall);
   void solid(const GpuPicture& p);
+  void behind(const Behind& b, const GpuPicture& p);
   void compose(const GpuPicture& p);
 
   void *display_ = nullptr, *surface_ = nullptr, *context_ = nullptr;
-  Program programs_[4][2], compose_, copy_;
+  Program programs_[4][2], compose_, copy_, behind_;
   int set_ = 0;                      // of the layers: the chip may still be reading those of the picture before
   bool tells_ = false;               // the chip measures its time
   unsigned clocks_[4] = {};
   unsigned asked_ = 0, answered_ = 0;
-  unsigned vertices_ = 0, points_ = 0, order_ = 0, empty_ = 0, samplers_[2][9] = {}, layers_[3][5] = {};
+  unsigned vertices_ = 0, points_ = 0, order_ = 0, empty_ = 0, behinds_[2] = {}, samplers_[2][9] = {}, layers_[3][5] = {};
   Target target_;
   std::unordered_map<uint64_t, Kept> textures_;
   std::shared_ptr<const Layers> uploaded_;

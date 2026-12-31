@@ -122,6 +122,7 @@ struct Interrupts {
 };
 extern Interrupts interrupts[2];
 extern uint16_t io[2][0x1080 / 2];  // registers as they were last written, by address / 2
+extern std::array<uint16_t, 256> sent_line;  // a line of points sent through the display's own door, from main memory
 extern uint32_t power;              // POWCNT1
 
 struct Picture {

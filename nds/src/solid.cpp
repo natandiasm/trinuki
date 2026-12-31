@@ -1089,6 +1089,25 @@ void solid_swap() {
 }
 
 namespace {
+// from the third and the fourth of the textures' banks
+std::shared_ptr<const Behind> picture_behind() {
+  const auto out = std::make_shared<Behind>();
+  const uint32_t moved = io[0][0x356 / 2];
+  const auto half = [](int slot, uint32_t at) {
+    uint16_t v = 0;
+    if (const int32_t base = views.textures[size_t(slot)]; base >= 0) std::memcpy(&v, memory + base + at * 2, 2);
+    return v;
+  };
+  for (uint32_t y = 0; y < 192; ++y)
+    for (uint32_t x = 0; x < 256; ++x) {
+      const uint32_t at = ((y + (moved >> 8)) & 255) * 256 + ((x + moved) & 255), far = half(3, at);
+      const uint16_t color = half(2, at);
+      out->colors[y * 256 + x] = wider(color, color >> 15 ? 31 : 0) | (far >> 15) << 31;
+      out->depths[y * 256 + x] = float((far & 0x7FFF) * 0x200 + ((far & 0x7FFF) == 0x7FFF ? 0x1FF : 0));
+    }
+  return out;
+}
+
 // The 3D part made of `shown`, into `out`. `kept`: into `solid` as well
 void draw_all(const std::vector<Polygon>& shown, std::vector<uint32_t>& finer, bool better, bool kept) {
   const uint32_t control = io[0][0x60 / 2];
@@ -1097,7 +1116,7 @@ void draw_all(const std::vector<Polygon>& shown, std::vector<uint32_t>& finer, b
   Dot empty;
   empty.color = wider(uint16_t(clear), clear >> 16 & 31), empty.depth = float(far * 0x200 + (far == 0x7FFF ? 0x1FF : 0));
   empty.solid_id = clear >> 24 & 63, empty.clear_id = 255, empty.fog = clear & 0x8000, empty.stencil = false;
-  if (control & 0x4000) say_once("a picture behind the 3D is not drawn yet", 0);
+  const auto behind = control & 0x4000 ? picture_behind() : nullptr;
   const int fine = fineness, line = (256 + 2 * side) * fine;
   dots.resize(size_t(line * 192 * fine));
   if (better) finer.resize(dots.size());
@@ -1112,6 +1131,12 @@ void draw_all(const std::vector<Polygon>& shown, std::vector<uint32_t>& finer, b
   bands([&](int band) {
     const int from = band * kBand * fine, to = from + kBand * fine;
     std::fill(dots.begin() + from * line, dots.begin() + to * line, empty);
+    if (behind)
+      for (int n = from * line; n < to * line; ++n) {
+        const size_t at = size_t(n / line / fine * 256 + std::clamp(n % line / fine - side, 0, 255));
+        Dot& d = dots[size_t(n)];
+        d.color = behind->colors[at] & 0x7FFFFFFF, d.fog = behind->colors[at] >> 31, d.depth = behind->depths[at];
+      }
     for (size_t n = 0; n < shown.size(); ++n) draw(shown[n], its[n], control, swap_with & 2, from, to);
   });
 
@@ -1206,7 +1231,7 @@ std::shared_ptr<GpuPicture> hand_over(const std::vector<Polygon>& list) {
   for (size_t i = 0; i < 32; ++i) g.toon[i] = wider(io[0][0x380 / 2 + i], 31);
   for (size_t i = 0; i < 8; ++i) g.outline[i] = wider(io[0][0x330 / 2 + i], 31);
   std::memcpy(g.fog.data(), io[0] + 0x360 / 2, 32);
-  if (g.control & 0x4000) say_once("a picture behind the 3D is not drawn yet", 0);
+  if (g.control & 0x4000) g.behind = picture_behind();
   if (textures.size() > 2048) textures.clear();
 
   struct One { uint64_t key; uint32_t polygon; Batch batch; };

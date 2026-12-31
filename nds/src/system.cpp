@@ -12,6 +12,7 @@ namespace ds {
 
 Interrupts interrupts[2];
 uint16_t io[2][0x1080 / 2];
+std::array<uint16_t, 256> sent_line;
 uint32_t power;
 
 namespace {
@@ -87,6 +88,8 @@ int64_t next_overflow() {
   return next;
 }
 
+int sent;  // of `sent_line`
+
 int dma_start(int core, const Dma& d) { return core == Arm9 ? d.control >> 27 & 7 : (d.control >> 28 & 3) == 1 ? 1 : (d.control >> 28 & 3) ? 5 : 0; }
 
 void run_dma(int core, int n) {
@@ -149,7 +152,7 @@ void dma_written(int core, int n, int part, uint16_t value) {
   } else if (start == 7) {
     if (!dma_busy) run_dma(core, n);
     d.control &= ~(1u << 31);
-  } else if (start > 2) {
+  } else if (start == 6) {
     say_once("a DMA started by %u is not made yet", uint32_t(start));
     d.control &= ~(1u << 31);
   }
@@ -340,11 +343,22 @@ void write16(int core, uint32_t at, uint16_t value, uint16_t mask) {
   if (core == Arm7 && at >= 0x400 && at < 0x520) return sound_until(clock_now()), sound_write(at, whole);
   io[core][at / 2] = whole;
   if (core == Arm9) {
+    if ((at & ~2u) == 0x68 && sent < 256) sent_line[size_t(sent++)] = whole;
     if (at < 0x70 || at >= 0x1000) video_register_written(at >= 0x1000, at & 0xFF);
     if (at >= 0x280 && at < 0x2A0) divide();
     if (at == 0x2B0 || (at >= 0x2B8 && at < 0x2C0)) square_root();
     if (at == 0x600 && whole & 0x8000) solid_clear_error();
     if (at == 0x602 && whole >> 14) raise(Arm9, kCommands);
+  }
+}
+
+// a line from main memory, a few words at a time
+void send_line() {
+  sent = 0;
+  for (int turn = 0; turn < 128 && sent < 256; ++turn) {
+    const int before = sent;
+    start_dmas(4);
+    if (sent == before) return;
   }
 }
 
@@ -358,6 +372,12 @@ void start_line() {
   }
   if (line == 192) solid_swap(), start_dmas(1);
   if (line == 0) solid_draw();
+  if (line < 192) send_line();
+  if (line >= 2 && line < 194) start_dmas(3);
+  if (line == 194)
+    for (auto& core : dmas)
+      for (Dma& d : core)
+        if (&core == &dmas[Arm9] && dma_start(Arm9, d) == 3) d.control &= ~(1u << 31);
 }
 
 void start_blank(Picture& picture) {
@@ -424,7 +444,7 @@ void reset(const Rom& rom) {
     for (int n = 0; n < 4; ++n) timers[c][n] = {}, dmas[c][n] = {};
   }
   now = 0, line = 0, in_blank = false, buttons = 0, power = 0x820F;
-  frames = 0;
+  frames = 0, sent = 0, sent_line.fill(0);
   memory_reset();
   video_reset();
   solid_reset();

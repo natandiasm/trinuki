@@ -26,6 +26,25 @@ Code find_code(const Reader& memory, uint32_t start, bool thumb) {
   uint32_t top = start;
   bool whole = true;
 
+  const auto word = [&](uint32_t at, uint32_t& value) {
+    const uint8_t* p = memory(at);
+    if (p) value = uint32_t(p[0] | p[1] << 8 | p[2] << 16) | uint32_t(p[3]) << 24;
+    return p != nullptr;
+  };
+  // `cmp rN, #most`, then `addls pc, pc, rN, lsl #2` with a branch for each, or `ldrls pc, [pc, rN, lsl #2]` with where each goes
+  const auto table = [&](uint32_t pc, uint32_t raw) {
+    const bool adds = (raw & 0xFFFFFFF0) == 0x908FF100, loads = (raw & 0xFFFFFFF0) == 0x979FF100;
+    uint32_t before;
+    if (thumb || (!adds && !loads) || pc < start + 4 || !found(pc - 4) || !word(pc - 4, before)) return;
+    if ((before & 0xFFF0FF00) != 0xE3500000 || (before >> 16 & 15) != (raw & 15)) return;
+    for (uint32_t i = 0; i <= (before & 255); ++i) {
+      uint32_t to = pc + 8 + i * 4;
+      if (loads && !word(to, to)) return;
+      if (to & 3 || to < start || to - start >= kLongest || to > pc + 0x2000) continue;
+      ahead.insert(to), entries.insert(to), top = std::max(top, to);
+    }
+  };
+
   while (!ahead.empty()) {
     uint32_t pc = *ahead.begin();
     ahead.erase(ahead.begin());
@@ -76,13 +95,14 @@ Code find_code(const Reader& memory, uint32_t start, bool thumb) {
             const uint32_t base = thumb ? (pc + 4) & ~3u : pc + 8, at = i.mem.add ? base + i.mem.imm_offset : base - i.mem.imm_offset;
             if (const uint8_t* q = memory(at & ~3u)) literals.insert(uint32_t(q[0] | q[1] << 8 | q[2] << 16) | uint32_t(q[3]) << 24);
           }
-          if (i.rd == 15) ends = always;
+          if (i.rd == 15) ends = always, table(pc, raw);
           break;
         case IrOp::LDM:
           if (i.block.reg_list & 0x8000 || !i.block.reg_list) ends = always;
           break;
         default:
           if (i.is_pc_writing) {
+            table(pc, raw);
             ends = always;
             // `mov lr, pc` before it: it comes back
             entries.insert(next);

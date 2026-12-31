@@ -62,8 +62,15 @@ struct Engine {
   uint32_t tiles(uint16_t c) const { return (c >> 2 & 15) * 0x4000 + (e ? 0 : (control >> 24 & 7) * 0x10000); }
   uint32_t screens(uint16_t c) const { return (c >> 8 & 31) * 0x800 + (e ? 0 : (control >> 27 & 7) * 0x10000); }
 
+  // larger points: how many one takes, across and down
+  uint32_t coarse(int which) const { return (r[0x26] >> (4 * which) & 15) + 1u; }
+  static void spread(Line& out, uint32_t by) {
+    for (uint32_t x = 0; x < 256; ++x) out[x] = out[x - x % by];
+  }
+
   void text(int n, int y, Line& out) const {
     const uint16_t c = r[4 + n];
+    if (c & 0x40) y -= y % int(coarse(1));
     const uint32_t chars = tiles(c), map = screens(c), wide = c >> 14 & 1, tall = c >> 15 & 1;
     const uint32_t sx = r[8 + n * 2] & 511, sy = (r[9 + n * 2] + uint32_t(y)) & 511;
     const uint32_t row = map + (sy >> 3 & 31) * 64 + (tall && sy & 256 ? (wide ? 0x1000 : 0x800) : 0);
@@ -89,13 +96,14 @@ struct Engine {
   }
 
   // turned and scaled: `kind` 0 tiles of one byte, 1 tiles of two, 2 a picture of 256 colors, 3 a picture of its own colors
-  void turned(int n, int kind, Line& out) const {
+  void turned(int n, int kind, int y, Line& out) const {
     const uint16_t c = r[4 + n];
     const uint16_t* m = r + 0x10 + (n - 2) * 8;
     const uint32_t size = c >> 14;
     const uint32_t wide = kind == 4 ? 512u << (size & 1) : kind < 2 ? 128u << size : size == 0 ? 128 : size == 1 ? 256 : 512, tall = kind == 4 ? 1024u >> (size & 1) : kind < 2 ? wide : size == 0 ? 128 : size == 3 ? 512 : 256;
     const uint32_t chars = tiles(c), map = kind < 2 ? screens(c) : (c >> 8 & 31) * 0x4000;
     int32_t px = reference[e][n - 2][0], py = reference[e][n - 2][1];
+    if (const int past = c & 0x40 ? y % int(coarse(1)) : 0) px -= past * int16_t(m[1]), py -= past * int16_t(m[3]);
     for (uint32_t x = 0; x < 256; ++x, px += int16_t(m[0]), py += int16_t(m[2])) {
       uint32_t ux = uint32_t(px >> 8), uy = uint32_t(py >> 8);
       if (c & 0x2000) ux &= wide - 1, uy &= tall - 1;
@@ -128,8 +136,10 @@ struct Engine {
       const bool turns = a & 0x100;
       if ((!turns && a & 0x200) || a >> 14 == 3) continue;
       const int w = kSizes[a >> 14][b >> 14][0], h = kSizes[a >> 14][b >> 14][1], twice = turns && a & 0x200 ? 2 : 1;
-      const int row = (y - (a & 255)) & 255;
+      int row = (y - (a & 255)) & 255;
       if (row >= h * twice) continue;
+      const bool large = a & 0x1000 && r[0x26] >> 8;
+      if (large) row = std::max(0, row - y % int(coarse(3)));
       const int mode = a >> 10 & 3;
       const int left = (b & 511) - (b & 256 ? 512 : 0);
       const bool deep = a & 0x2000;
@@ -137,7 +147,7 @@ struct Engine {
       int16_t m[4] = {256, 0, 0, 256};
       if (turns)
         for (uint32_t i = 0; i < 4; ++i) m[i] = fetch<int16_t>(list + (b >> 9 & 31) * 32u + 6 + i * 8);
-      if (!turns && mode != 3) {  // most of them: a tile at a time
+      if (!turns && mode != 3 && !large) {  // most of them: a tile at a time
         const uint32_t uy = uint32_t(b & 0x2000 ? h - 1 - row : row), turn = b & 0x1000 ? 7 : 0, tile = c & 1023, size = deep ? 64 : 32;
         const uint32_t first = (control & 0x10 ? tile * (32u << (control >> 20 & 3)) + (uy >> 3) * uint32_t(w >> 3) * size : tile * 32 + (uy >> 3) * 1024) + (uy & 7) * (size / 8);
         for (int t = 0; t < w >> 3; ++t) {
@@ -169,9 +179,10 @@ struct Engine {
       for (int i = std::max(0, -left); i < w * twice && left + i < 256; ++i) {
         const size_t x = size_t(left + i);
         if (mode != 2 && out[x] && order[x] <= priority) continue;
-        int tx = i, ty = row;
+        const int column = large ? std::max(0, i - int(x % coarse(2))) : i;
+        int tx = column, ty = row;
         if (turns) {
-          const int dx = i - w * twice / 2, dy = row - h * twice / 2;
+          const int dx = column - w * twice / 2, dy = row - h * twice / 2;
           tx = ((m[0] * dx + m[1] * dy) >> 8) + w / 2, ty = ((m[2] * dx + m[3] * dy) >> 8) + h / 2;
           if (tx < 0 || ty < 0 || tx >= w || ty >= h) continue;
         } else {
@@ -266,9 +277,10 @@ struct Engine {
       }
       const uint8_t kind = n < 2 ? (mode == 6 ? 0 : 1) : n == 2 ? kThird[mode] : kFourth[mode];
       if (kind == 1) text(n, y, drawn[n]);
-      if (kind == 2) turned(n, 0, drawn[n]);
-      if (kind == 4) turned(n, 4, drawn[n]);
-      if (kind == 3) turned(n, !(r[4 + n] & 0x80) ? 1 : r[4 + n] & 4 ? 3 : 2, drawn[n]);
+      if (kind == 2) turned(n, 0, y, drawn[n]);
+      if (kind == 4) turned(n, 4, y, drawn[n]);
+      if (kind == 3) turned(n, !(r[4 + n] & 0x80) ? 1 : r[4 + n] & 4 ? 3 : 2, y, drawn[n]);
+      if (r[4 + n] & 0x40 && coarse(0) > 1) spread(drawn[n], coarse(0));
     }
     if (control & 0x1000) sprites(y, figures, order, sheer, cut, any_sheer);
     windows(y, cut, allowed);
@@ -451,7 +463,8 @@ struct Engine {
         const uint32_t v = solid[size_t(y) * 256 + x];
         one = uint16_t((v & 0x7FFF) | (v >> 16 ? kSolid : 0));
       }
-      if (source && !(c >> 25 & 1)) other = fetch<uint16_t>(kVram + (((from - kVram) & 0x60000) | ((from - kVram + row + x * 2) & 0x1FFFF)));
+      if (source && c >> 25 & 1) other = sent_line[x];
+      else if (source) other = fetch<uint16_t>(kVram + (((from - kVram) & 0x60000) | ((from - kVram + row + x * 2) & 0x1FFFF)));
       uint16_t v = source == 0 ? one : other;
       if (source >= 2) {
         const uint32_t of_one = one & kSolid ? a : 0, of_other = other & kSolid ? b : 0;
@@ -479,7 +492,7 @@ struct Engine {
       case 2:
         for (uint32_t x = 0; x < 256; ++x) out[x] = fetch<uint16_t>(kVram + (control >> 18 & 3) * 0x20000 + (uint32_t(y) * 256 + x) * 2);
         break;
-      case 3: say_once("pictures sent to the screen from main memory are not drawn yet", 0); [[fallthrough]];
+      case 3: out = sent_line; break;
       default: out.fill(0xFFFF);
     }
     const uint32_t bright = r[0x36] >> 14, by = std::min(16, r[0x36] & 31);
