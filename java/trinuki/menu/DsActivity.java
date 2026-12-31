@@ -54,7 +54,12 @@ public final class DsActivity extends Activity implements GameMenu.Over, Surface
   // nds/android/player.cpp
   private static native String open(String rom, String module, String save, String seen, String log, long clock);
   private static native int picture(int buttons, int x, int y, ByteBuffer pixels, short[] sound);
-  private static native void look(int scale, boolean smooth, boolean edges, boolean wide, int each);  // scale: of the 3D; 0: 2, and 1 where that is too heavy
+  private static native void look(int scale, boolean smooth, boolean edges, boolean wide, int each, boolean gpu);  // scale: of the 3D; 0: 4 by the graphics chip, else 2, and 1 where that is too heavy
+  private static native long take(int which);                 // of the pictures to show, for the graphics chip; 0: no more
+  private static native void giveBack(long picture);
+  private static native boolean openGpu(Surface surface);
+  private static native boolean paintGpu(long picture, float[] places, boolean crisp);
+  private static native void closeGpu();
   private static native int finer(ByteBuffer pixels, int which);  // the screen with 3D, finer, of each picture to show: 4 * its scale + 1 for the upper, 2 for the lower; 0: none
   private static native boolean keep();
 
@@ -77,7 +82,8 @@ public final class DsActivity extends Activity implements GameMenu.Over, Surface
   private final Object drawing = new Object();
   /** A picture to be shown, once it is its time. */
   private static final class Shot {
-    final Bitmap both = Bitmap.createBitmap(WIDE, 2 * TALL, Bitmap.Config.ARGB_8888);
+    Bitmap both;
+    long taken;                                          // for the graphics chip, in place of the two others; 0: none
     Bitmap fine;                                         // the screen with 3D, when it is better than the console's
     int how;                                             // (as `finer` says)
     long due;                                            // (as System.nanoTime)
@@ -86,6 +92,7 @@ public final class DsActivity extends Activity implements GameMenu.Over, Surface
   private final ArrayDeque<Shot> ready = new ArrayDeque<>(), free = new ArrayDeque<>(); // (under `drawing`)
   private volatile int painted;                          // how many were shown
   private volatile int look;                             // how the 3D is drawn: its scale, and 8 smooth textures, 16 smooth edges, 32 a wide view, from 64 the pictures for each of the console's, or 0
+  private volatile boolean gpu;                          // the graphics chip draws the 3D
   private boolean again;                                 // the screens' places changed: the same picture once more
   private volatile RectF upper = new RectF(), lower = new RectF();
   private volatile boolean crisp;
@@ -101,6 +108,7 @@ public final class DsActivity extends Activity implements GameMenu.Over, Surface
     }
     Settings.displayRate(getWindowManager().getDefaultDisplay());
     settings = Settings.of(this, new File(base, name));
+    gpu = settings.value("ds_gpu").equals("on");
     if (settings.value("turn").equals("on")) setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_FULL_USER);
     getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
     getWindow().getAttributes().layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
@@ -246,6 +254,7 @@ public final class DsActivity extends Activity implements GameMenu.Over, Surface
     List<Shot> made = new ArrayList<>();
     long last = 0, apart = 0;                            // when the last picture is shown, and how long
     int asked = -1;
+    boolean byGpu = false;
     short[] samples = new short[8192];
     long due = System.nanoTime(), since = due;
     int count = painted;
@@ -253,13 +262,21 @@ public final class DsActivity extends Activity implements GameMenu.Over, Surface
       long before = System.nanoTime();
       int at = touched, n, now3d = look, wide = (now3d & 32) != 0 ? Settings.DS_WIDE : WIDE;
       synchronized (ENGINE) {
-        if (now3d != asked) look(now3d & 7, (now3d & 8) != 0, (now3d & 16) != 0, (now3d & 32) != 0, now3d / 64);
+        if (now3d != asked || byGpu != gpu) look(now3d & 7, (now3d & 8) != 0, (now3d & 16) != 0, (now3d & 32) != 0, now3d / 64, byGpu = gpu);
         asked = now3d;
         n = picture(fingers | keys | sticks, at < 0 ? -1 : at & 255, at < 0 ? -1 : at >> 8, pixels, samples);
         pixels.rewind();
         made.clear();
-        if (n >= 0) made.add(shot(pixels));
-        if ((now3d & ~8) != 1 && n >= 0) { // (else the picture has all there is)
+        if (byGpu && n >= 0) {
+          long taken;
+          for (int i = 0; (taken = take(i)) != 0; ++i) {
+            Shot s = shot(null);
+            s.taken = taken;
+            made.add(s);
+          }
+        }
+        if (made.isEmpty() && n >= 0) made.add(shot(pixels));
+        if (!byGpu && (now3d & ~8) != 1 && n >= 0) { // (else the picture has all there is)
           if (finer == null) finer = ByteBuffer.allocateDirect(16 * Settings.DS_WIDE * TALL * 4);
           for (int i = 0, how; (how = finer(finer, i)) != 0; ++i) {
             if (i > 0) made.add(shot(pixels));
@@ -321,9 +338,13 @@ public final class DsActivity extends Activity implements GameMenu.Over, Surface
       s = ready.size() >= 6 ? ready.poll() : free.poll();
     }
     if (s == null) s = new Shot();
+    if (s.taken != 0) giveBack(s.taken);
+    s.taken = 0;
+    s.how = 0;
+    if (pixels == null) return s;
+    if (s.both == null) s.both = Bitmap.createBitmap(WIDE, 2 * TALL, Bitmap.Config.ARGB_8888);
     pixels.rewind();
     s.both.copyPixelsFromBuffer(pixels);
-    s.how = 0;
     return s;
   }
 
@@ -398,6 +419,8 @@ public final class DsActivity extends Activity implements GameMenu.Over, Surface
     Paint p = new Paint();
     Rect one = new Rect(0, 0, WIDE, TALL), two = new Rect(0, TALL, WIDE, 2 * TALL);
     Shot now = null;
+    boolean open = false;                                // the graphics chip has the surface: only it may draw there
+    float[] places = new float[8];
     while (true) {
       RectF up, low;
       boolean once = false;
@@ -409,11 +432,12 @@ public final class DsActivity extends Activity implements GameMenu.Over, Surface
             if (left == 0) drawing.wait();
             else drawing.wait(left / 1_000_000, (int) (left % 1_000_000));
           } catch (InterruptedException e) {
-            return;
+            surface = false;
           }
         }
         if (!surface) {
           if (now != null) free.add(now);
+          if (open) closeGpu();
           return;
         }
         while (!ready.isEmpty() && ready.peek().due <= System.nanoTime()) { // (late: the newest of those whose time came)
@@ -426,6 +450,21 @@ public final class DsActivity extends Activity implements GameMenu.Over, Surface
         up = upper;
         low = lower;
       }
+      if (now.taken != 0) {
+        if (!gpu) continue;                              // one of the last before it failed
+        RectF[] both = {up, low};
+        for (int i = 0; i < 8; ++i) places[i] = i % 4 == 0 ? both[i / 4].left : i % 4 == 1 ? both[i / 4].top : i % 4 == 2 ? both[i / 4].right : both[i / 4].bottom;
+        if (!open) open = openGpu(holder.getSurface());
+        if (open && paintGpu(now.taken, places, crisp)) continue;
+        if (open) closeGpu();
+        open = false;
+        synchronized (drawing) {
+          if (surface) gpu = false;                      // from now on the processor does it
+        }
+        continue;
+      }
+      if (open) closeGpu();
+      open = false;
       Canvas c;
       try {
         c = holder.lockHardwareCanvas();

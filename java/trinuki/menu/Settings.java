@@ -60,15 +60,17 @@ final class Settings {
         v("Automatic", "1× (original)", "2×", "3×", "4×", "5×", "6×", "7×", "8×"),
         "How many times the 3DS's resolution. Higher is sharper and heavier. “Automatic” is 2×, and 1× for a while in scenes too heavy for this device."),
     new Option("ds_scale", "3D resolution (DS)", 0, v("auto", "1", "2", "3", "4"), v("Automatic", "1× (original)", "2×", "3×", "4×"),
-        "How many times the DS's resolution, for what a DS game draws in 3D. Higher is sharper and heavier. “Automatic” is 2×, and 1× when that is too heavy for this device."),
+        "How many times the DS's resolution, for what a DS game draws in 3D. Higher is sharper and heavier. “Automatic” is 4×; drawn by the processor, 2×, and 1× when that is too heavy for this device."),
     new Option("ds_smooth", "Smooth textures (DS)", 1, NO_YES, OFF_ON,
         "Blends the large squares of the textures of a DS game's 3D. Off shows them as the console did."),
     new Option("ds_edges", "Smooth edges (DS)", 0, NO_YES, OFF_ON,
-        "Draws a DS game's 3D twice as fine, then scales it down: no more jagged edges. Quite heavy."),
+        "Draws a DS game's 3D twice as fine, then scales it down: no more jagged edges. Heavier."),
     new Option("ds_rate", "Frame rate (DS)", 0, v("own", "60", "120"), v("As the game", "60 FPS", "120 FPS"),
         "Makes a DS game's 3D move more smoothly, with frames in between its own. The game keeps its speed. Its picture comes a little later, and small faults may show. 2D games stay as they are."),
     new Option("ds_wide", "Wide view (DS)", 0, NO_YES, v("Off", "16:9"),
         "The top screen shows more of a DS game's 3D world at its sides, without stretching it. Menus and 2D games stay as they are. In some games, things may appear late at the sides."),
+    new Option("ds_gpu", "3D drawn by (DS)", 0, v("on", "off"), v("Graphics chip", "Processor"),
+        "What draws a DS game's 3D. The graphics chip is much faster. Try the processor if the picture has faults."),
     new Option("ssaa", "Smooth edges", 0, v("1", "2"), v("Off", "2×"),
         "Draws at twice the resolution, then scales down: no more jagged edges on 3D objects. Quite heavy."),
     new Option("fps", "Frame rate", 6, v("original", ALWAYS_60, "60", "90", "120", "144", "auto"),
@@ -205,7 +207,7 @@ final class Settings {
   }
 
   // what a DS game has of them
-  private static final List<String> DS = Arrays.asList("show_fps", "touch", "touch_size", "touch_seen", "pad", "layout", "turn", "sharpen", "ds_scale", "ds_smooth", "ds_edges", "ds_wide", "ds_rate");
+  private static final List<String> DS = Arrays.asList("show_fps", "touch", "touch_size", "touch_seen", "pad", "layout", "turn", "sharpen", "ds_scale", "ds_smooth", "ds_edges", "ds_wide", "ds_rate", "ds_gpu");
 
   /** The rows shown: the small screen's four only with the custom layout. ds: for a DS game; null: for all games. */
   List<Option> visibleOnes(Boolean ds) {

@@ -11,6 +11,7 @@ On a computer, from the command line:
   writes it as C and compiles it with clang.
 - `dsrun game.nds game.so` plays it with no window: it can press buttons (`--press`), save pictures (`--shot`), the sound (`--wave`) and the save (`--save`), and tell how fast it went.
   Without the second file, or with `--interpret`, it goes one instruction at a time. Both ways must give the same pictures.
+- `dsrun` draws the 3D on the processor (`src/solid.cpp`). The app hands it to the graphics chip instead (`src/gpu.cpp`), and goes back to the processor if that fails.
 - `dsrun --seen file` writes down code that was not converted; `dsrecomp --seen file` adds it.
 
 ```

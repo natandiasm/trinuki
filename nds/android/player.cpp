@@ -11,6 +11,10 @@
 #include <set>
 
 #include "ds.hpp"
+#include "gpu.hpp"
+#ifdef __ANDROID__
+#include <android/native_window_jni.h>
+#endif
 
 namespace {
 
@@ -22,6 +26,10 @@ ds::Picture picture;
 int pictures;
 bool by_itself;      // the 3D's fineness goes down when it is too heavy
 int heavy_seconds;
+ds::Gpu gpu;         // of the drawing's thread
+#ifdef __ANDROID__
+ANativeWindow* window;
+#endif
 struct Second {
   Clock::time_point since = Clock::now();
   int pictures = 0;
@@ -123,12 +131,14 @@ JNIEXPORT jint JNICALL Java_trinuki_menu_DsActivity_picture(JNIEnv* env, jclass,
   return n;
 }
 
-JNIEXPORT void JNICALL Java_trinuki_menu_DsActivity_look(JNIEnv*, jclass, jint scale, jboolean smooth, jboolean edges, jboolean wide, jint each) {
+JNIEXPORT void JNICALL Java_trinuki_menu_DsActivity_look(JNIEnv*, jclass, jint scale, jboolean smooth, jboolean edges, jboolean wide, jint each, jboolean gpu) {
   by_itself = scale == 0, heavy_seconds = 0;
   const int shown = std::clamp(scale == 0 ? 2 : int(scale), 1, 4);
-  ds::fineness = shown * (edges ? 2 : 1), ds::smooth_edges = edges, ds::smooth_textures = smooth, ds::side = wide ? ds::kSide : 0;
+  // the graphics chip draws it at any size; what is left to the processor is what the game reads back
+  ds::to_gpu = gpu, ds::gpu_scale = scale == 0 ? 4 : shown;
+  ds::fineness = gpu ? 1 : shown * (edges ? 2 : 1), ds::smooth_edges = edges, ds::smooth_textures = smooth, ds::side = wide ? ds::kSide : 0;
   ds::pictures_each = std::clamp(int(each), 0, ds::kMostPictures);
-  std::fprintf(stderr, "ds: 3D at %dx%s, textures %s, edges %s, %s, %d pictures a second%s\n", shown, by_itself ? " (automatic)" : "", smooth ? "smooth" : "as they are",
+  std::fprintf(stderr, "ds: 3D at %dx%s by the %s, textures %s, edges %s, %s, %d pictures a second%s\n", gpu ? ds::gpu_scale : shown, by_itself ? " (automatic)" : "", gpu ? "graphics chip" : "processor", smooth ? "smooth" : "as they are",
                edges ? "smooth" : "as they are", wide ? "16:9" : "4:3", 60 * std::max(1, ds::pictures_each),
                ds::pictures_each ? ", with pictures in between" : "");
 }
@@ -141,6 +151,46 @@ JNIEXPORT jint JNICALL Java_trinuki_menu_DsActivity_finer(JNIEnv* env, jclass, j
   if (!f.screen || size > size_t(env->GetDirectBufferCapacity(pixels))) return 0;
   std::memcpy(env->GetDirectBufferAddress(pixels), f.pixels.data(), size);
   return jint(f.scale * 4 + f.screen);  // (how wide it is, whoever asked for it knows)
+}
+
+// The last picture for the graphics chip, one of those to show: to be drawn, then given back. 0: no more of them
+JNIEXPORT jlong JNICALL Java_trinuki_menu_DsActivity_take(JNIEnv*, jclass, jint which) {
+  if (!ds::to_gpu || which < 0 || which >= ds::solid_views || !ds::gpu_pictures[size_t(which)] || !ds::gpu_pictures[size_t(which)]->layers) return 0;
+  return reinterpret_cast<jlong>(new std::shared_ptr<const ds::GpuPicture>(ds::gpu_pictures[size_t(which)]));
+}
+
+JNIEXPORT void JNICALL Java_trinuki_menu_DsActivity_giveBack(JNIEnv*, jclass, jlong taken) { delete reinterpret_cast<std::shared_ptr<const ds::GpuPicture>*>(taken); }
+
+// The three below from the drawing's thread. False: this device's graphics chip is not to be used, the processor draws
+JNIEXPORT jboolean JNICALL Java_trinuki_menu_DsActivity_openGpu(JNIEnv* env, jclass, jobject surface) {
+#ifdef __ANDROID__
+  window = ANativeWindow_fromSurface(env, surface);
+  if (window && gpu.open(window)) return true;
+  if (window) ANativeWindow_release(window);
+  window = nullptr;
+  return false;
+#else
+  (void)env, (void)surface;
+  return gpu.open(nullptr);
+#endif
+}
+
+JNIEXPORT jboolean JNICALL Java_trinuki_menu_DsActivity_paintGpu(JNIEnv* env, jclass, jlong taken, jfloatArray places, jboolean crisp) {
+  float at[8] = {};
+  env->GetFloatArrayRegion(places, 0, 8, at);
+  int wide = 256, tall = 384;
+#ifdef __ANDROID__
+  wide = ANativeWindow_getWidth(window), tall = ANativeWindow_getHeight(window);
+#endif
+  return gpu.draw(**reinterpret_cast<std::shared_ptr<const ds::GpuPicture>*>(taken), at, crisp, wide, tall);
+}
+
+JNIEXPORT void JNICALL Java_trinuki_menu_DsActivity_closeGpu(JNIEnv*, jclass) {
+  gpu.close();
+#ifdef __ANDROID__
+  if (window) ANativeWindow_release(window);
+  window = nullptr;
+#endif
 }
 
 // The game is left, or out of sight: nothing is lost if Android ends it. True: it met code not converted yet

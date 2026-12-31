@@ -4,6 +4,7 @@
 #include <vector>
 
 #include "ds.hpp"
+#include "gpu.hpp"
 
 namespace ds {
 
@@ -16,6 +17,8 @@ using Line = std::array<uint16_t, 256>;  // colors of 15 bits; the highest one: 
 
 bool sides_shown, sides_now;  // the wider view: in this picture, and in the next one
 int in_front, deep;           // (counted for that)
+std::shared_ptr<Layers> mixing;  // this picture's, for the graphics chip
+bool has_solid_here;             // in this line
 int32_t reference[2][2][2];  // [engine][background - 2][x, y]: where a turned background's line starts
 
 template <class T>
@@ -251,6 +254,7 @@ struct Engine {
       return over;
     };
     if (finer && has_solid) {
+      has_solid_here = true;
       if (y == 0) sides_shown = sides_now, sides_now = false, in_front = deep = 0;
       // the two uppermost without the 3D part, and how many are over it
       Line over, below;
@@ -274,7 +278,42 @@ struct Engine {
       const size_t k = size_t(fineness);
       const size_t across = size_t(256 + 2 * side);
       const uint32_t from = r[8] & 511;
-      for (int view = 0; view < solid_views; ++view) {
+      if (to_gpu) {
+        const size_t row = size_t(y) * Layers::kWide;
+        const auto part = [](uint16_t a, uint32_t of_a, uint16_t b = 0, uint32_t of_b = 0) {  // 16ths of two colors, 8 bits each
+          uint32_t v = 0;
+          for (int i = 0; i < 3; ++i) v |= std::min(255u, ((a >> (5 * i) & 31) * of_a + (b >> (5 * i) & 31) * of_b) * 255 / (31 * 16)) << (8 * i);
+          return v;
+        };
+        // what a point takes of a 3D part over all other layers
+        const auto uppermost = [&](size_t to, size_t x, uint16_t next, uint8_t of) {
+          const bool can_mix = how >> (8 + of) & 1 && of < 6, changes = allowed[x] & 32 && how & 1;
+          uint32_t more = 0, stays = 16;
+          if (changes && effect == 1 && can_mix) more = part(next, second), stays = first;
+          if (changes && effect == 2) more = part(0x7FFF, by), stays = 16 - by;
+          if (changes && effect == 3) stays = 16 - by;
+          mixing->plain[to] = (mixing->plain[to] & 0xFFFFFF) | (can_mix ? 3u : 2u) << 24, mixing->more[to] = more | stays << 24, mixing->under[to] = part(next, 16);
+        };
+        for (size_t x = 0; x < 256; ++x) {
+          const size_t to = row + x + 1;
+          mixing->plain[to] = part(mixed(over[x], its[x], below[x], of[x], x, 31), 16), mixing->more[to] = mixing->under[to] = 0;
+          if (above[x] == 0) uppermost(to, x, over[x], its[x]), ++in_front;
+          if (above[x] != 1) continue;
+          const bool can_mix = how >> 8 & 1, changes = allowed[x] & 32 && how >> its[x] & 1;
+          uint32_t more = part(over[x], 16), stays = 0;
+          if (its[x] == 4 && sheer[x] && can_mix) more = part(over[x], sheer[x] == 1 ? first : sheer[x] - 1u), stays = sheer[x] == 1 ? second : 17u - sheer[x];
+          else if (changes && effect == 1 && can_mix) more = part(over[x], first), stays = second;
+          else if (changes && effect == 2) more = part(over[x], 16 - by, 0x7FFF, by);
+          else if (changes && effect == 3) more = part(over[x], 16 - by);
+          mixing->plain[to] |= 1u << 24, mixing->more[to] = more | stays << 24;
+        }
+        for (const size_t x : {size_t(0), size_t(255)}) {
+          const size_t to = row + (x ? 257 : 0);
+          mixing->plain[to] = part(mixed(over[x], its[x], below[x], of[x], x, 31), 16), uppermost(to, x, color(0), 5);
+        }
+        mixing->lines[size_t(y)][2] = float(from), mixing->sides = sides_shown;
+      }
+      for (int view = 0; view < (to_gpu ? 0 : solid_views); ++view) {
       std::vector<uint16_t>* const fine = &(*finer)[size_t(view)];
       const std::vector<uint32_t>& solid_fine = *solid_view[size_t(view)];
       fine->resize(across * k * k);
@@ -309,7 +348,7 @@ struct Engine {
       }
       }
       // a wider view is only shown where there is one: the 3D is what the screen shows, and it goes on beyond its sides
-      if (y == 191) sides_now = side && in_front * 4 > 256 * 192 && size_t(deep) * 3 > size_t(2 * side) * 192 * k * k;
+      if (y == 191) sides_now = side && in_front * 4 > 256 * 192 && (to_gpu ? gpu_beyond * 3 > 1 : size_t(deep) * 3 > size_t(2 * side) * 192 * k * k);
     }
     for (size_t x = 0; x < 256; ++x) out[x] = mixed(out[x], who[x], under[x], whose[x], x, opacity[x]);
   }
@@ -346,7 +385,9 @@ struct Engine {
     Line drawn;
     static std::array<std::vector<uint16_t>, kMostPictures> finer;
     for (auto& f : finer) f.clear();
-    const bool better = fineness > 1 || side || pictures_each;
+    const bool better = fineness > 1 || side || pictures_each || to_gpu;
+    if (to_gpu && !e && y == 0) mixing = std::make_shared<Layers>();
+    has_solid_here = false;
     if (show == 1 || captures) layers(y, drawn, !e && better && show == 1 ? &finer : nullptr);
     if (captures) capture(y, drawn);
     switch (show) {
@@ -371,6 +412,17 @@ struct Engine {
     };
     for (size_t x = 0; x < 256; ++x) pixels[x] = seen(out[x] | kSolid);
     if (e) return;
+    if (to_gpu) {
+      if (!has_solid_here)
+        for (size_t x = 0; x < 256; ++x) {
+          uint32_t v = 0;
+          for (int i = 0; i < 3; ++i) v |= (out[x] >> (5 * i) & 31) * 255 / 31 << (8 * i);
+          mixing->plain[size_t(y) * Layers::kWide + x + 1] = v;
+        }
+      else mixing->screen = screen;
+      mixing->lines[size_t(y)][0] = !lit ? 0 : bright == 1 || bright == 2 ? float(16 - by) / 16 : 1, mixing->lines[size_t(y)][1] = lit && bright == 1 ? float(by) / 16 : 0;
+      return;
+    }
     const size_t k = size_t(fineness), part = smooth_edges && k % 2 == 0 ? 2 : 1, shown = k / part, across = size_t(256 + 2 * side), wide = across * shown;
     for (int view = 0; view < solid_views; ++view) {
     FinePicture& fine_picture = fine_pictures[size_t(view)];
@@ -429,6 +481,13 @@ void draw_line(int y, Picture& picture) {
     Engine(e).line(y, ((e == 0) == above ? picture.top : picture.bottom).data() + y * 256, (e == 0) == above ? 1 : 2);
     for (int n = 0; n < 2; ++n)
       for (int axis = 0; axis < 2; ++axis) reference[e][n][axis] += int16_t(io[0][e * 0x800 + 0x10 + n * 8 + 1 + axis * 2]);
+  }
+  if (to_gpu && y == 191 && mixing) {
+    std::copy(picture.top.begin(), picture.top.end(), mixing->both.begin()), std::copy(picture.bottom.begin(), picture.bottom.end(), mixing->both.begin() + 256 * 192);
+    for (int i = 0; i < solid_views; ++i)
+      if (gpu_pictures[size_t(i)]) gpu_pictures[size_t(i)]->layers = mixing;
+    if (!mixing->screen) solid_views = 1;  // it was not shown: nothing moved
+    mixing = nullptr;
   }
   io[0][0x66 / 2] = y == 191 && capturing ? asked & 0x7FFF : asked;
 }

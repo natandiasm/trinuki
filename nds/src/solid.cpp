@@ -10,6 +10,7 @@
 #include <unordered_map>
 
 #include "ds.hpp"
+#include "gpu.hpp"
 
 namespace ds {
 
@@ -20,6 +21,10 @@ bool smooth_textures, smooth_edges;
 int side;
 int pictures_each;
 int solid_views = 1;
+bool to_gpu;
+int gpu_scale = 1;
+float gpu_beyond;
+std::array<std::shared_ptr<GpuPicture>, 4> gpu_pictures;
 std::array<const std::vector<uint32_t>*, kMostPictures> solid_view = {&solid_fine};
 std::array<std::vector<uint32_t>, kMostPictures> solid_between;
 
@@ -448,8 +453,7 @@ void run(int command, const uint32_t* p) {
 
 // ---- the picture
 struct Texture {
-  int wide = 0, tall = 0;
-  std::vector<uint32_t> texels;  // 6 bits a color, the opacity (0 to 31) from bit 24
+  std::shared_ptr<const Pixels> pixels;
   uint32_t version = 0, colors_end = 0;  // of video memory when last looked at; how far its colors go
   uint64_t made_of = 0;                  // the sum of the bytes it comes from
 };
@@ -497,13 +501,13 @@ uint64_t sum_of(uint64_t sum, uint32_t at, uint32_t size, bool palettes) {
 const Texture& texture_of(uint32_t what, uint32_t colors) {
   const uint64_t key = uint64_t(colors) << 32 | (what & 0x3FF0FFFF);
   Texture& t = textures[key];
-  if (t.wide && t.version == texture_version) return t;
-  t.wide = 8 << (what >> 20 & 7), t.tall = 8 << (what >> 23 & 7);
+  if (t.pixels && t.version == texture_version) return t;
+  const int wide = 8 << (what >> 20 & 7), tall = 8 << (what >> 23 & 7);
   const uint32_t from = (what & 0xFFFF) * 8, format = what >> 26 & 7, first = colors * (format == 2 ? 8 : 16);
   const bool hole = what >> 29 & 1;
   // games put textures in video memory all the time, most of them somewhere else: made again only if its own bytes changed
   static constexpr uint32_t kBits[8] = {0, 8, 2, 4, 8, 2, 8, 16}, kColors[8] = {0, 32, 4, 16, 256, 0, 8, 0};
-  const uint32_t points = uint32_t(t.wide * t.tall), second_from = 0x20000 + ((from & 0x1FFFF) >> 1) + (from >= 0x40000 ? 0x10000 : 0);
+  const uint32_t points = uint32_t(wide * tall), second_from = 0x20000 + ((from & 0x1FFFF) >> 1) + (from >= 0x40000 ? 0x10000 : 0);
   const auto look = [&] {
     uint64_t sum = sum_of(1, from, points * kBits[format] / 8, false);
     if (format == 5) sum = sum_of(sum, second_from, points / 8, false);
@@ -511,12 +515,15 @@ const Texture& texture_of(uint32_t what, uint32_t colors) {
   };
   if (!t.colors_end) t.colors_end = first + kColors[format] * 2;
   t.version = texture_version;
-  if (!t.texels.empty() && look() == t.made_of) return t;
+  if (t.pixels && look() == t.made_of) return t;
   t.colors_end = first + kColors[format] * 2;
-  t.texels.resize(points);
-  for (uint32_t y = 0; y < uint32_t(t.tall); ++y)
-    for (uint32_t x = 0; x < uint32_t(t.wide); ++x) {
-      const uint32_t n = y * uint32_t(t.wide) + x;
+  static uint64_t number;
+  const auto made = std::make_shared<Pixels>();
+  made->wide = wide, made->tall = tall, made->number = ++number;
+  made->texels.resize(points);
+  for (uint32_t y = 0; y < uint32_t(tall); ++y)
+    for (uint32_t x = 0; x < uint32_t(wide); ++x) {
+      const uint32_t n = y * uint32_t(wide) + x;
       uint32_t out = 0;
       switch (format) {
         case 1: {
@@ -532,7 +539,7 @@ const Texture& texture_of(uint32_t what, uint32_t colors) {
           break;
         }
         case 5: {
-          const uint32_t block = (y / 4) * uint32_t(t.wide / 4) + x / 4, at = from + block * 4;
+          const uint32_t block = (y / 4) * uint32_t(wide / 4) + x / 4, at = from + block * 4;
           const uint32_t v = texture_byte(at + (y & 3)) >> ((x & 3) * 2) & 3;
           const uint32_t second = 0x20000 + ((at & 0x1FFFF) >> 1) + (at >= 0x40000 ? 0x10000 : 0);
           const uint32_t info = uint32_t(texture_byte(second) | texture_byte(second + 1) << 8), base = first + (info & 0x3FFF) * 4;
@@ -562,9 +569,9 @@ const Texture& texture_of(uint32_t what, uint32_t colors) {
           break;
         }
       }
-      t.texels[n] = out;
+      made->texels[n] = out, made->whole &= out >> 24 == 31;
     }
-  t.made_of = look();
+  t.pixels = made, t.made_of = look();
   return t;
 }
 
@@ -601,7 +608,7 @@ struct Smooth {
     }
     s0 = int(std::floor(a + .01f)), s1 = std::max(s0, int(std::ceil(b - .01f)) - 1), t0 = int(std::floor(c + .01f)), t1 = std::max(t0, int(std::ceil(d - .01f)) - 1);
   }
-  [[gnu::always_inline]] uint32_t of(const Texture& t, uint32_t how, float s, float v) const {
+  [[gnu::always_inline]] uint32_t of(const Pixels& t, uint32_t how, float s, float v) const {
     constexpr int kFar = 1 << 20;  // more than any texel in 16ths: what is rounded is never negative
     const int in_16ths = int(s * 16 + float(kFar - 8)) - kFar, down_16ths = int(v * 16 + float(kFar - 8)) - kFar;
     const int x = in_16ths >> 4, y = down_16ths >> 4, fx = in_16ths & 15, fy = down_16ths & 15;
@@ -632,7 +639,7 @@ using FourWhole = int32_t __attribute__((vector_size(16)));
 
 // The lines from `first` to before `end`, of the finer ones. `plain`: a solid polygon with a texture and no effects,
 // as nearly all are: the same, with less to ask at each point
-template <bool plain> void draw_as(const Polygon& p, const Texture* t, uint32_t control, bool by_w, int first, int end) {
+template <bool plain> void draw_as(const Polygon& p, const Pixels* t, uint32_t control, bool by_w, int first, int end) {
   if (p.top * fineness >= end || (p.bottom + 1) * fineness < first) return;
   const uint16_t* toon = io[0] + 0x380 / 2;
   const int kind = plain ? 0 : p.attributes >> 4 & 3;
@@ -747,7 +754,7 @@ template <bool plain> void draw_as(const Polygon& p, const Texture* t, uint32_t 
   }
 }
 
-void draw(const Polygon& p, const Texture* t, uint32_t control, bool by_w, int first, int end) {
+void draw(const Polygon& p, const Pixels* t, uint32_t control, bool by_w, int first, int end) {
   const bool plain = t && !(p.attributes & 0x4030) && (p.attributes >> 16 & 31) == 31;
   (plain ? draw_as<true> : draw_as<false>)(p, t, control, by_w, first, end);
 }
@@ -1094,9 +1101,9 @@ void draw_all(const std::vector<Polygon>& shown, std::vector<uint32_t>& finer, b
   const int fine = fineness, line = (256 + 2 * side) * fine;
   dots.resize(size_t(line * 192 * fine));
   if (better) finer.resize(dots.size());
-  std::vector<const Texture*> its;  // before the threads: this fills the table
+  std::vector<const Pixels*> its;  // before the threads: this fills the table
   its.reserve(shown.size());
-  for (const Polygon& p : shown) its.push_back(control & 1 && p.texture >> 26 & 7 ? &texture_of(p.texture, p.palette) : nullptr);
+  for (const Polygon& p : shown) its.push_back(control & 1 && p.texture >> 26 & 7 ? texture_of(p.texture, p.palette).pixels.get() : nullptr);
   constexpr int kBand = 12;
   const auto bands = [&](const std::function<void(int)>& work) {
     if (shown.empty()) for (int i = 0; i < 192 / kBand; ++i) work(i);
@@ -1160,7 +1167,123 @@ void draw_all(const std::vector<Polygon>& shown, std::vector<uint32_t>& finer, b
 }
 }  // namespace
 
+namespace {
+// How much of the places beyond the screen's sides the polygons cover, from 0 to 1
+float beyond_covered(const std::vector<Polygon>& list) {
+  constexpr int kAcross = 4, kDown = 16;
+  std::array<bool, 2 * kAcross * kDown> covered{};
+  for (const Polygon& p : list) {
+    int least = INT32_MAX, most = INT32_MIN;
+    for (int i = 0; i < p.count; ++i) least = std::min(least, p.corners[i].x), most = std::max(most, p.corners[i].x);
+    if (least >= 0 && most <= 256 * 256) continue;
+    for (int n = 0; n < int(covered.size()); ++n) {
+      const int row = n / (2 * kAcross), column = n % (2 * kAcross), off = (column / 2 * 2 + 1) * side * 128 / kAcross;
+      const float x = float(column & 1 ? 256 * 256 + off : -off), y = float((row * 2 + 1) * 192 * 128 / kDown);
+      bool left = false, right = false;
+      for (int i = 0; i < p.count; ++i) {
+        const Corner &a = p.corners[i], &b = p.corners[(i + 1) % p.count];
+        const float turn = float(b.x - a.x) * (y - float(a.y)) - float(b.y - a.y) * (x - float(a.x));
+        left |= turn > 0, right |= turn < 0;
+      }
+      covered[size_t(n)] |= left != right;
+    }
+  }
+  return float(std::count(covered.begin(), covered.end(), true)) / float(covered.size());
+}
+
+// The polygons as the graphics chip takes them. They come in the order the game's are drawn: the solid ones may change
+// places, so that those of one texture go together
+std::shared_ptr<GpuPicture> hand_over(const std::vector<Polygon>& list) {
+  const auto out = std::make_shared<GpuPicture>();
+  GpuPicture& g = *out;
+  const auto wide_one = [](uint32_t at) { return io[0][at / 2] | uint32_t(io[0][at / 2 + 1]) << 16; };
+  g.scale = gpu_scale, g.side = side, g.smooth = smooth_textures, g.edges = smooth_edges;
+  g.control = io[0][0x60 / 2], g.clear = wide_one(0x350), g.by_w = swap_with & 2;
+  const uint32_t far = io[0][0x354 / 2] & 0x7FFF;
+  g.far = far * 0x200 + (far == 0x7FFF ? 0x1FF : 0);
+  g.least = g.control & 4 ? io[0][0x340 / 2] & 31 : 0;
+  g.fog_color = wider(io[0][0x358 / 2], io[0][0x35A / 2] & 31), g.fog_from = io[0][0x35C / 2] & 0x7FFF;
+  for (size_t i = 0; i < 32; ++i) g.toon[i] = wider(io[0][0x380 / 2 + i], 31);
+  for (size_t i = 0; i < 8; ++i) g.outline[i] = wider(io[0][0x330 / 2 + i], 31);
+  std::memcpy(g.fog.data(), io[0] + 0x360 / 2, 32);
+  if (g.control & 0x4000) say_once("a picture behind the 3D is not drawn yet", 0);
+  if (textures.size() > 2048) textures.clear();
+
+  struct One { uint64_t key; uint32_t polygon; Batch batch; };
+  std::vector<One> solid, holes, through;
+  std::unordered_map<const Pixels*, int> numbers;
+  g.points.reserve(list.size() * 5);
+  std::vector<uint32_t> first;
+  for (const Polygon& p : list) {
+    const uint32_t n = uint32_t(first.size());
+    first.push_back(uint32_t(g.points.size()));
+    const Pixels* t = nullptr;
+    Batch b{};
+    b.texture = -1;
+    if (g.control & 1 && p.texture >> 26 & 7) {
+      const auto& its = texture_of(p.texture, p.palette).pixels;
+      t = its.get();
+      const auto [it, added] = numbers.try_emplace(t, int(g.textures.size()));
+      if (added) g.textures.push_back(its);
+      b.texture = it->second;
+    }
+    const uint32_t opacity = p.attributes >> 16 & 31, kind = p.attributes >> 4 & 3, format = p.texture >> 26 & 7;
+    b.wrap = p.texture >> 16 & 15, b.id = p.attributes >> 24 & 63, b.same_depth = p.attributes & 0x4000, b.keeps_depth = true;
+    const uint64_t key = uint64_t(b.texture + 1) << 8 | uint64_t(b.wrap) << 1 | b.same_depth;
+    if (kind == 3) b.way = b.id ? Way::Shadow : Way::Mask, b.keeps_depth = false, through.push_back({0, n, b});
+    else if (!opacity) b.way = Way::Lines, solid.push_back({key | 1ull << 62, n, b});
+    else if (!p.see_through) {
+      const bool whole = !t || t->whole;
+      b.way = whole ? Way::Whole : Way::Holes, solid.push_back({key | uint64_t(!whole) << 60 | uint64_t(b.same_depth) << 61, n, b});
+    } else {
+      if (opacity == 31) b.way = Way::Holes, holes.push_back({key, n, b});
+      b.way = Way::Through, b.keeps_depth = p.attributes & 0x800, through.push_back({0, n, b});
+    }
+
+    float least_s = -1e6f, most_s = 1e6f, least_t = -1e6f, most_t = 1e6f, by_s = 1, by_t = 1;
+    if (t) {
+      by_s = 1 / float(16 * t->wide), by_t = 1 / float(16 * t->tall);
+      if (smooth_textures)
+        if (const Smooth room(p); room.s0 != INT32_MIN)
+          least_s = (float(room.s0) + .5f) / float(t->wide), most_s = (float(room.s1) + .5f) / float(t->wide), least_t = (float(room.t0) + .5f) / float(t->tall), most_t = (float(room.t1) + .5f) / float(t->tall);
+    }
+    for (int i = 0; i < p.count; ++i) {
+      const Corner& c = p.corners[i];
+      const float w = 1 / c.w, in_clip = w / 4096;
+      const float z = std::max(c.z - (b.same_depth ? 512.f : 0.f), 0.f);
+      GpuPoint v;
+      v.x = (float(c.x + side * 256) / float((256 + 2 * side) * 128) - 1) * in_clip, v.y = (float(c.y) / (192 * 128) - 1) * in_clip, v.z = (z * 2 / 16777215 - 1) * in_clip, v.w = in_clip;
+      v.s = c.s * w * by_s, v.t = c.t * w * by_t;
+      v.least_s = least_s, v.least_t = least_t, v.most_s = most_s, v.most_t = most_t;
+      for (int k = 0; k < 3; ++k) v.color[k] = uint8_t(std::clamp(c.color[k] * w * 255 / 63 + .5f, 0.f, 255.f));
+      v.color[3] = uint8_t((opacity ? opacity : 31) * 255 / 31);
+      v.kind = uint8_t(kind), v.id = b.id, v.fog = p.attributes & 0x8000 ? 1 : 0, v.bits = uint8_t((t ? 1 : 0) | (format == 1 || format == 6 ? 2 : 0));
+      g.points.push_back(v);
+    }
+  }
+  first.push_back(uint32_t(g.points.size()));
+
+  const auto alike = [](const Batch& a, const Batch& b) {
+    return a.texture == b.texture && a.wrap == b.wrap && a.way == b.way && a.same_depth == b.same_depth && a.keeps_depth == b.keeps_depth && (a.way < Way::Through || a.id == b.id);
+  };
+  for (auto* part : {&solid, &holes, &through}) {
+    if (part != &through) std::stable_sort(part->begin(), part->end(), [](const One& a, const One& b) { return a.key < b.key; });
+    for (const One& o : *part) {
+      if (g.batches.empty() || !alike(g.batches.back(), o.batch)) g.batches.push_back(o.batch), g.batches.back().first = uint32_t(g.order.size()), g.batches.back().count = 0;
+      const uint32_t from = first[o.polygon], n = first[o.polygon + 1] - from, was = uint32_t(g.order.size());
+      if (o.batch.way == Way::Lines)
+        for (uint32_t i = 0; i < n; ++i) g.order.push_back(from + i), g.order.push_back(from + (i + 1) % n);
+      else
+        for (uint32_t i = 2; i < n; ++i) g.order.push_back(from), g.order.push_back(from + i - 1), g.order.push_back(from + i);
+      g.batches.back().count += uint32_t(g.order.size()) - was;
+    }
+  }
+  return out;
+}
+}  // namespace
+
 void solid_draw() {
+  for (auto& p : gpu_pictures) p = nullptr;
   const int n = std::clamp(pictures_each, 1, kMostPictures);
   solid_views = 1, solid_view[0] = &solid_fine;
   if (io[0][0x66 / 2] & 0x8000) still = 30;  // a game that keeps its 3D shows it on both screens by turns, or stops it
@@ -1177,12 +1300,24 @@ void solid_draw() {
         continue;
       }
       part_way(double(at) / of, list);
+      if (to_gpu) {
+        gpu_pictures[size_t(i)] = hand_over(list), ++moved;
+        continue;
+      }
       draw_all(list, solid_between[size_t(moved)], true, false);
       solid_view[size_t(i)] = &solid_between[size_t(moved++)];
     }
     if (!moved) solid_views = 1;
   }
-  if (real) draw_all(shown, solid_fine, fineness > 1 || side || pictures_each, true);
+  if (!to_gpu) {
+    if (real) draw_all(shown, solid_fine, fineness > 1 || side || pictures_each, true);
+    return;
+  }
+  if (still) draw_all(shown, solid_fine, side, true);  // the game may read it back
+  std::shared_ptr<GpuPicture> last;
+  for (int i = 0; i < solid_views; ++i)
+    if (auto& p = gpu_pictures[size_t(i)]; !p) p = last = last ? last : hand_over(shown);
+  gpu_beyond = side ? beyond_covered(shown) : 0;
 }
 
 }  // namespace ds

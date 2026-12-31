@@ -40,6 +40,6 @@ target_link_libraries(dsrun nds ${CMAKE_DL_LIBS})
 set_target_properties(dsrun PROPERTIES ENABLE_EXPORTS ON)
 
 if(ANDROID)  # what the app opens a game with
-  add_library(trinuki_ds SHARED android/player.cpp)
-  target_link_libraries(trinuki_ds nds log)
+  add_library(trinuki_ds SHARED android/player.cpp src/gpu.cpp)
+  target_link_libraries(trinuki_ds nds log android EGL GLESv3)
 endif()

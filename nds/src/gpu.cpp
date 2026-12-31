@@ -1,0 +1,471 @@
+// The 3D part drawn with OpenGL ES 3: its polygons, then the 2D part around them, then the two screens in their places
+#include "gpu.hpp"
+
+#include <EGL/egl.h>
+#include <GLES3/gl3.h>
+
+#include <algorithm>
+#include <cstdio>
+#include <string>
+
+namespace ds {
+namespace {
+
+const char* const kPolygonVertex = R"(
+layout(location = 0) in vec4 at;
+layout(location = 1) in vec2 uv;
+layout(location = 2) in vec4 room;
+layout(location = 3) in vec4 color;
+layout(location = 4) in uvec4 what;
+out vec2 v_uv;
+out vec4 v_color;
+flat out vec4 v_room;
+flat out uvec4 v_what;
+void main() {
+  gl_Position = at;
+  v_uv = uv, v_color = color, v_room = room, v_what = what;
+}
+)";
+
+// WAY: 0 nothing see-through, 1 holes, 2 only what is half see-through, 3 a shadow
+const char* const kPolygonFragment = R"(
+uniform sampler2D picture;
+uniform vec4 toon[32];
+uniform bool highlight;
+uniform float least;
+#if WAY == 3
+uniform sampler2D marks;
+#endif
+in vec2 v_uv;
+in vec4 v_color;
+flat in vec4 v_room;
+flat in uvec4 v_what;
+layout(location = 0) out vec4 color;
+#if WAY < 2
+layout(location = 1) out vec4 mark;
+#endif
+void main() {
+  vec4 c = v_color, more = vec4(0);
+  if (v_what.x == 2u) {
+    vec4 shade = toon[int(c.r * 31.5 + 0.01)];
+    if (highlight) more = shade, c.gb = c.rr;
+    else c.rgb = shade.rgb;
+  }
+  if ((v_what.w & 1u) != 0u) {
+    vec4 t = texture(picture, clamp(v_uv, v_room.xy, v_room.zw));  // its colors are already times its opacity
+#if WAY > 0
+    if (t.a > 0.0) t.rgb /= t.a;
+    if ((v_what.w & 2u) == 0u) t.a = t.a < 0.5 ? 0.0 : 1.0;
+#endif
+    if (v_what.x == 1u) c.rgb = mix(c.rgb, t.rgb, t.a);
+    else c *= t;
+  }
+  c.rgb = min(c.rgb + more.rgb, 1.0);
+#if WAY == 0
+  c.a = 1.0;
+#else
+  float opaque = floor(c.a * 31.0 + 0.5);
+  if (opaque <= least) discard;
+#if WAY == 1
+  if (opaque < 31.0) discard;
+  c.a = 1.0;
+#else
+  if (opaque >= 31.0 && WAY == 2) discard;
+  c.a = opaque >= 31.0 ? 1.0 : (opaque + 1.0) / 32.0;
+#endif
+#endif
+#if WAY == 3
+  if (int(texelFetch(marks, ivec2(gl_FragCoord.xy), 0).r * 255.0 + 0.5) == int(v_what.y)) discard;
+#endif
+  color = vec4(c.rgb * c.a, c.a);
+#if WAY < 2
+  mark = vec4(float(v_what.y) / 255.0, float(v_what.z), 0, 1);
+#endif
+#ifdef BY_W
+  gl_FragDepth = min(4096.0 / gl_FragCoord.w / 16777216.0, 1.0);
+#endif
+}
+)";
+
+const char* const kAllVertex = R"(
+uniform vec4 to, from;
+out vec2 uv;
+void main() {
+  vec2 c = vec2(gl_VertexID & 1, gl_VertexID >> 1);
+  uv = mix(from.xy, from.zw, c);
+  gl_Position = vec4(mix(to.xy, to.zw, c), 0, 1);
+}
+)";
+
+const char* const kCopyFragment = R"(
+uniform sampler2D picture;
+in vec2 uv;
+out vec4 color;
+void main() { color = vec4(texture(picture, uv).rgb, 1); }
+)";
+
+const char* const kComposeFragment = R"(
+uniform sampler2D solid, marks, plains, mores, unders, lines;
+uniform highp sampler2D depths;
+uniform int scale, part, side, control, thick;
+uniform bool sides;
+uniform vec4 outline[8], fog_color, clear_mark;
+uniform float fog[32], far, fog_from;
+out vec4 color;
+
+float deep(ivec2 p) { return texelFetch(depths, p, 0).r; }
+
+// is what is there of another object, and behind?
+bool ends(ivec2 p, float id, float depth, ivec2 size) {
+  bool there = all(greaterThanEqual(p, ivec2(0))) && all(lessThan(p, size));
+  float other = there ? texelFetch(marks, p, 0).r : clear_mark.r;
+  return abs(other - id) > 0.002 && depth < (there ? deep(p) : far);
+}
+
+vec4 dot_at(ivec2 p) {  // its color, not times its opacity
+  vec4 c = texelFetch(solid, p, 0);
+  if (c.a <= 0.0) return vec4(0);
+  c.rgb = min(c.rgb / c.a, 1.0);
+  if ((control & 0xA0) == 0) return c;
+  vec4 mark = texelFetch(marks, p, 0);
+  float depth = deep(p);
+  if ((control & 0x20) != 0 && c.a > 0.99) {
+    ivec2 size = textureSize(solid, 0);
+    if (ends(p + ivec2(thick, 0), mark.r, depth, size) || ends(p - ivec2(thick, 0), mark.r, depth, size) || ends(p + ivec2(0, thick), mark.r, depth, size) || ends(p - ivec2(0, thick), mark.r, depth, size))
+      c.rgb = outline[int(mark.r * 255.0 + 0.5) >> 3].rgb;
+  }
+  if ((control & 0x80) != 0 && mark.g > 0.5) {
+    float from = floor(depth * 32768.0) - fog_from;
+    int step = 0x400 >> (control >> 8 & 15);
+    int at = from <= 0.0 ? 0 : step == 0 ? 31 : min(31, int(from) / step);
+    vec4 all = mix(c, fog_color, fog[at]);
+    c = (control & 0x40) != 0 ? vec4(c.rgb, all.a) : all;
+  }
+  return c;
+}
+
+void main() {
+  ivec2 p = ivec2(gl_FragCoord.xy);
+  int x = p.x / scale - side, y = p.y / scale;
+  bool beyond = x < 0 || x > 255;
+  vec4 line = texelFetch(lines, ivec2(y, 0), 0);
+  int moved = int(line.z);
+  color = vec4(0, 0, 0, 1);
+  if (beyond && !sides) return;
+  ivec2 at = ivec2(clamp(x + 1, 0, 257), y);
+  vec4 plain = texelFetch(plains, at, 0), more = texelFetch(mores, at, 0), under = texelFetch(unders, at, 0);
+  int what = int(plain.a * 255.0 + 0.5);
+  vec3 all = vec3(0);
+  int from = (x + moved) & 511;
+  bool none = what == 0 || (beyond ? moved != 0 : from > 255);
+  if (none) all = plain.rgb;
+  else {
+    ivec2 first = ivec2(beyond ? p.x : p.x + (from - x) * scale, p.y) * part;
+    for (int i = 0; i < part * part; ++i) {
+      vec4 s = dot_at(first + ivec2(i & 1, i >> 1));
+      if (s.a <= 0.0) all += plain.rgb;
+      else if (what == 3 && s.a < 0.99) all += s.rgb * s.a + under.rgb * (1.0 - s.a);
+      else all += min(s.rgb * more.a * 255.0 / 16.0 + more.rgb, 1.0);
+    }
+    all /= float(part * part);
+  }
+  color.rgb = all * line.x + line.y;
+}
+)";
+
+GLuint compiled(const std::string& head, const char* vertex, const char* fragment) {
+  const GLuint name = glCreateProgram();
+  for (const auto& [kind, text] : {std::pair<GLenum, const char*>{GL_VERTEX_SHADER, vertex}, {GL_FRAGMENT_SHADER, fragment}}) {
+    const GLuint s = glCreateShader(kind);
+    const std::string all = "#version 300 es\nprecision highp float;\nprecision highp int;\nprecision highp sampler2D;\n" + head + text;
+    const char* const its = all.c_str();
+    glShaderSource(s, 1, &its, nullptr), glCompileShader(s), glAttachShader(name, s), glDeleteShader(s);
+    GLint good = 0;
+    glGetShaderiv(s, GL_COMPILE_STATUS, &good);
+    if (!good) {
+      char why[600] = "";
+      glGetShaderInfoLog(s, sizeof why, nullptr, why);
+      std::fprintf(stderr, "gpu: a shader was not taken: %s\n", why);
+    }
+  }
+  glLinkProgram(name);
+  GLint good = 0;
+  glGetProgramiv(name, GL_LINK_STATUS, &good);
+  if (good) return name;
+  glDeleteProgram(name);
+  return 0;
+}
+
+void color_of(uint32_t c, float* out) {  // 6 bits a color, the opacity from bit 24
+  for (int i = 0; i < 3; ++i) out[i] = float(c >> (8 * i) & 63) / 63;
+  out[3] = float(c >> 24 & 31) / 31;
+}
+
+void plain_texture(GLuint name, GLenum filter) {
+  glBindTexture(GL_TEXTURE_2D, name);
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GLint(filter)), glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GLint(filter));
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE), glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+}
+
+const void* past(size_t n) { return reinterpret_cast<const void*>(n); }
+
+}  // namespace
+
+bool Gpu::open(void* window) {
+  close();
+  display_ = eglGetDisplay(EGL_DEFAULT_DISPLAY);
+  if (!display_ || !eglInitialize(display_, nullptr, nullptr)) {
+    display_ = nullptr;
+    return false;
+  }
+  const EGLint wanted[] = {EGL_RENDERABLE_TYPE, EGL_OPENGL_ES3_BIT, EGL_SURFACE_TYPE, window ? EGL_WINDOW_BIT : EGL_PBUFFER_BIT, EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8, EGL_NONE};
+  EGLConfig config;
+  EGLint found = 0;
+  const EGLint version[] = {EGL_CONTEXT_CLIENT_VERSION, 3, EGL_NONE}, small[] = {EGL_WIDTH, 16, EGL_HEIGHT, 16, EGL_NONE};
+  if (eglChooseConfig(display_, wanted, &config, 1, &found) && found) {
+    surface_ = window ? eglCreateWindowSurface(display_, config, reinterpret_cast<EGLNativeWindowType>(window), nullptr) : eglCreatePbufferSurface(display_, config, small);
+    context_ = eglCreateContext(display_, config, EGL_NO_CONTEXT, version);
+  }
+  if (!surface_ || !context_ || !eglMakeCurrent(display_, surface_, surface_, context_) || !prepare()) {
+    std::fprintf(stderr, "gpu: not to be used, %x\n", unsigned(eglGetError()));
+    close();
+    return false;
+  }
+  std::fprintf(stderr, "gpu: %s, %s\n", reinterpret_cast<const char*>(glGetString(GL_RENDERER)), reinterpret_cast<const char*>(glGetString(GL_VERSION)));
+  return true;
+}
+
+void Gpu::close() {
+  if (display_) {
+    eglMakeCurrent(display_, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+    if (context_) eglDestroyContext(display_, context_);  // and all that was made in it
+    if (surface_) eglDestroySurface(display_, surface_);
+    eglReleaseThread();
+  }
+  display_ = surface_ = context_ = nullptr;
+  for (auto& two : programs_)
+    for (Program& p : two) p = {};
+  compose_ = copy_ = {}, target_ = {}, textures_.clear(), uploaded_ = nullptr;
+}
+
+bool Gpu::prepare() {
+  compose_.name = compiled("", kAllVertex, kComposeFragment), copy_.name = compiled("", kAllVertex, kCopyFragment);
+  if (!compose_.name || !copy_.name) return false;
+  for (int way = 0; way < 4; ++way)
+    if (!program(way, false).name) return false;
+  glGenVertexArrays(1, &vertices_), glGenVertexArrays(1, &empty_), glGenBuffers(1, &points_), glGenBuffers(1, &order_);
+  glBindVertexArray(vertices_), glBindBuffer(GL_ARRAY_BUFFER, points_), glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, order_);
+  constexpr GLsizei each = sizeof(GpuPoint);
+  for (GLuint i = 0; i < 5; ++i) glEnableVertexAttribArray(i);
+  glVertexAttribPointer(0, 4, GL_FLOAT, false, each, past(offsetof(GpuPoint, x)));
+  glVertexAttribPointer(1, 2, GL_FLOAT, false, each, past(offsetof(GpuPoint, s)));
+  glVertexAttribPointer(2, 4, GL_FLOAT, false, each, past(offsetof(GpuPoint, least_s)));
+  glVertexAttribPointer(3, 4, GL_UNSIGNED_BYTE, true, each, past(offsetof(GpuPoint, color)));
+  glVertexAttribIPointer(4, 4, GL_UNSIGNED_BYTE, each, past(offsetof(GpuPoint, kind)));
+  glGenSamplers(18, &samplers_[0][0]);
+  static constexpr GLint kWraps[3] = {GL_CLAMP_TO_EDGE, GL_REPEAT, GL_MIRRORED_REPEAT};
+  for (int smooth = 0; smooth < 2; ++smooth)
+    for (int n = 0; n < 9; ++n) {
+      const GLuint s = samplers_[smooth][n];
+      glSamplerParameteri(s, GL_TEXTURE_MIN_FILTER, smooth ? GL_LINEAR : GL_NEAREST), glSamplerParameteri(s, GL_TEXTURE_MAG_FILTER, smooth ? GL_LINEAR : GL_NEAREST);
+      glSamplerParameteri(s, GL_TEXTURE_WRAP_S, kWraps[n % 3]), glSamplerParameteri(s, GL_TEXTURE_WRAP_T, kWraps[n / 3]);
+    }
+  glPixelStorei(GL_UNPACK_ALIGNMENT, 4), glPixelStorei(GL_PACK_ALIGNMENT, 4);
+  glGenTextures(5, layer_);
+  for (int i = 0; i < 5; ++i) {
+    plain_texture(layer_[i], GL_NEAREST);
+    if (i < 3) glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, Layers::kWide, 192);
+    if (i == 3) glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA32F, 192, 1);
+    if (i == 4) glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, 256, 384);
+  }
+  return glGetError() == GL_NO_ERROR;
+}
+
+Gpu::Program& Gpu::program(int way, bool by_w) {
+  Program& p = programs_[way][by_w];
+  if (!p.name) p.name = compiled("#define WAY " + std::to_string(way) + (by_w ? "\n#define BY_W\n" : "\n"), kPolygonVertex, kPolygonFragment);
+  return p;
+}
+
+int Gpu::place(Program& p, const char* name) {
+  const auto it = p.places.find(name);
+  return it != p.places.end() ? it->second : p.places[name] = glGetUniformLocation(p.name, name);
+}
+
+unsigned Gpu::texture(const Pixels& p) {
+  if (const auto it = textures_.find(p.number); it != textures_.end()) {
+    it->second.used = turn_;
+    return it->second.name;
+  }
+  static thread_local std::vector<uint32_t> out;
+  out.resize(p.texels.size());
+  for (size_t i = 0; i < out.size(); ++i) {
+    const uint32_t v = p.texels[i], a = v >> 24;
+    uint32_t c = (a * 255 + 15) / 31 << 24;
+    for (int n = 0; n < 24; n += 8) c |= ((v >> n & 63) * 255 * a + 976) / (63 * 31) << n;
+    out[i] = c;
+  }
+  GLuint name;
+  glGenTextures(1, &name), glBindTexture(GL_TEXTURE_2D, name);
+  glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, p.wide, p.tall), glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, p.wide, p.tall, GL_RGBA, GL_UNSIGNED_BYTE, out.data());
+  textures_[p.number] = {name, turn_};
+  return name;
+}
+
+bool Gpu::resize(int wide, int tall, int out_wide, int out_tall) {
+  Target& t = target_;
+  if (t.wide == wide && t.tall == tall && t.out_wide == out_wide && t.out_tall == out_tall) return true;
+  const GLuint frames[] = {t.frame, t.bare, t.out_frame}, textures[] = {t.color, t.marks, t.depth, t.out};
+  glDeleteFramebuffers(3, frames), glDeleteTextures(4, textures);
+  t = {0, 0, 0, 0, 0, 0, 0, wide, tall, out_wide, out_tall};
+  const auto make = [](unsigned& name, GLenum format, int w, int h) { glGenTextures(1, &name), plain_texture(name, GL_NEAREST), glTexStorage2D(GL_TEXTURE_2D, 1, format, w, h); };
+  make(t.color, GL_RGBA8, wide, tall), make(t.marks, GL_RG8, wide, tall), make(t.depth, GL_DEPTH24_STENCIL8, wide, tall), make(t.out, GL_RGBA8, out_wide, out_tall);
+  const auto part = [](GLenum where, unsigned name) { glFramebufferTexture2D(GL_FRAMEBUFFER, where, GL_TEXTURE_2D, name, 0); };
+  static constexpr GLenum kBoth[] = {GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT1};
+  bool good = true;
+  glGenFramebuffers(1, &t.frame), glBindFramebuffer(GL_FRAMEBUFFER, t.frame);
+  part(GL_COLOR_ATTACHMENT0, t.color), part(GL_COLOR_ATTACHMENT1, t.marks), part(GL_DEPTH_STENCIL_ATTACHMENT, t.depth), glDrawBuffers(2, kBoth);
+  good &= glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
+  glGenFramebuffers(1, &t.bare), glBindFramebuffer(GL_FRAMEBUFFER, t.bare);  // while the marks are read
+  part(GL_COLOR_ATTACHMENT0, t.color), part(GL_DEPTH_STENCIL_ATTACHMENT, t.depth);
+  good &= glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
+  glGenFramebuffers(1, &t.out_frame), glBindFramebuffer(GL_FRAMEBUFFER, t.out_frame), part(GL_COLOR_ATTACHMENT0, t.out);
+  return good && glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
+}
+
+void Gpu::solid(const GpuPicture& p) {
+  glBindFramebuffer(GL_FRAMEBUFFER, target_.frame), glViewport(0, 0, target_.wide, target_.tall);
+  glColorMask(true, true, true, true), glDepthMask(true), glStencilMask(0xFF), glDisable(GL_BLEND);
+  float clear[4], mark[4] = {float(p.clear >> 24 & 63) / 255, p.clear & 0x8000 ? 1.f : 0.f, 0, 1};
+  for (int i = 0; i < 3; ++i) {
+    const uint32_t v = p.clear >> (5 * i) & 31;
+    clear[i] = float(v ? v * 2 + 1 : 0) / 63;
+  }
+  clear[3] = float(p.clear >> 16 & 31) / 31;
+  for (int i = 0; i < 3; ++i) clear[i] *= clear[3];
+  glClearBufferfv(GL_COLOR, 0, clear), glClearBufferfv(GL_COLOR, 1, mark);
+  glClearBufferfi(GL_DEPTH_STENCIL, 0, float(p.far) / 16777215, 0);
+  if (p.batches.empty()) return;
+
+  std::vector<GLuint> names;
+  glActiveTexture(GL_TEXTURE0);
+  for (const auto& t : p.textures) names.push_back(texture(*t));
+  glBindVertexArray(vertices_), glBindBuffer(GL_ARRAY_BUFFER, points_);
+  glBufferData(GL_ARRAY_BUFFER, GLsizeiptr(p.points.size() * sizeof(GpuPoint)), p.points.data(), GL_STREAM_DRAW);
+  glBufferData(GL_ELEMENT_ARRAY_BUFFER, GLsizeiptr(p.order.size() * 4), p.order.data(), GL_STREAM_DRAW);
+  glEnable(GL_DEPTH_TEST);
+  int now = -1;
+  bool through = false;
+  for (const Batch& b : p.batches) {
+    const int way = b.way == Way::Whole || b.way == Way::Lines ? 0 : b.way == Way::Holes ? 1 : b.way == Way::Shadow ? 3 : 2;
+    if (b.way >= Way::Through && !through) {
+      through = true;
+      glBindFramebuffer(GL_FRAMEBUFFER, target_.bare), glEnable(GL_STENCIL_TEST);
+      if (p.control & 8) glEnable(GL_BLEND);
+      glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+    }
+    if (way != now) {
+      now = way;
+      Program& its = program(way, p.by_w);
+      if (!its.name) return;
+      glUseProgram(its.name);
+      float toon[32][4];
+      for (size_t i = 0; i < 32; ++i) color_of(p.toon[i], toon[i]);
+      glUniform1i(place(its, "picture"), 0), glUniform1i(place(its, "marks"), 1), glUniform1f(place(its, "least"), float(p.least));
+      glUniform4fv(place(its, "toon"), 32, toon[0]), glUniform1i(place(its, "highlight"), p.control & 2 ? 1 : 0);
+      if (way == 3) glActiveTexture(GL_TEXTURE1), glBindTexture(GL_TEXTURE_2D, target_.marks), glActiveTexture(GL_TEXTURE0);
+    }
+    glDepthFunc(b.same_depth ? GL_LEQUAL : GL_LESS), glDepthMask(b.keeps_depth);
+    if (b.way == Way::Through) glStencilMask(0x7F), glStencilFunc(GL_NOTEQUAL, b.id + 1, 0x7F), glStencilOp(GL_KEEP, GL_KEEP, GL_REPLACE);  // once for each object
+    if (b.way == Way::Mask) glStencilMask(0x80), glStencilFunc(GL_ALWAYS, 0x80, 0x80), glStencilOp(GL_KEEP, GL_REPLACE, GL_KEEP);
+    if (b.way == Way::Shadow) glStencilMask(0x80), glStencilFunc(GL_EQUAL, 0x80, 0x80), glStencilOp(GL_KEEP, GL_ZERO, GL_ZERO);
+    const bool seen = b.way != Way::Mask;
+    glColorMask(seen, seen, seen, seen);
+    if (b.texture >= 0) {
+      const auto along = [&](int axis) { return !(b.wrap >> axis & 1) ? 0 : b.wrap >> (axis + 2) & 1 ? 2 : 1; };
+      glBindTexture(GL_TEXTURE_2D, names[size_t(b.texture)]), glBindSampler(0, samplers_[p.smooth][along(0) + along(1) * 3]);
+    }
+    glDrawElements(b.way == Way::Lines ? GL_LINES : GL_TRIANGLES, GLsizei(b.count), GL_UNSIGNED_INT, past(size_t(b.first) * 4));
+  }
+  glBindSampler(0, 0), glDisable(GL_STENCIL_TEST), glDisable(GL_BLEND), glDisable(GL_DEPTH_TEST);
+  glColorMask(true, true, true, true), glDepthMask(true), glStencilMask(0xFF);
+}
+
+void Gpu::compose(const GpuPicture& p) {
+  const Layers& l = *p.layers;
+  const int part = p.edges ? 2 : 1;
+  glBindFramebuffer(GL_FRAMEBUFFER, target_.out_frame), glViewport(0, 0, target_.out_wide, target_.out_tall);
+  glUseProgram(compose_.name), glBindVertexArray(empty_);
+  const char* const names[] = {"solid", "marks", "depths", "plains", "mores", "unders", "lines"};
+  const GLuint textures[] = {target_.color, target_.marks, target_.depth, layer_[0], layer_[1], layer_[2], layer_[3]};
+  for (int i = 0; i < 7; ++i) glActiveTexture(GLenum(GL_TEXTURE0 + i)), glBindTexture(GL_TEXTURE_2D, textures[i]), glUniform1i(place(compose_, names[i]), i);
+  float colors[8][4], fog[32], fog_color[4];
+  for (size_t i = 0; i < 8; ++i) color_of(p.outline[i], colors[i]);
+  for (size_t i = 0; i < 32; ++i) fog[i] = float((p.fog[i] & 127) == 127 ? 128 : p.fog[i] & 127) / 128;
+  color_of(p.fog_color, fog_color);
+  glUniform1i(place(compose_, "scale"), p.scale), glUniform1i(place(compose_, "part"), part), glUniform1i(place(compose_, "side"), p.side);
+  glUniform1i(place(compose_, "control"), int(p.control)), glUniform1i(place(compose_, "thick"), p.scale * part), glUniform1i(place(compose_, "sides"), l.sides);
+  glUniform4fv(place(compose_, "outline"), 8, colors[0]), glUniform4fv(place(compose_, "fog_color"), 1, fog_color), glUniform1fv(place(compose_, "fog"), 32, fog);
+  glUniform4f(place(compose_, "clear_mark"), float(p.clear >> 24 & 63) / 255, 0, 0, 0);
+  glUniform1f(place(compose_, "far"), float(p.far) / 16777215), glUniform1f(place(compose_, "fog_from"), float(p.fog_from));
+  glUniform4f(place(compose_, "to"), -1, -1, 1, 1), glUniform4f(place(compose_, "from"), 0, 0, 1, 1);
+  glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+  glActiveTexture(GL_TEXTURE0);
+}
+
+bool Gpu::draw(const GpuPicture& p, const float* places, bool crisp, int wide, int tall, bool show) {
+  if (!context_ || !p.layers) return false;
+  const Layers& l = *p.layers;
+  ++turn_;
+  if (turn_ % 256 == 0)
+    for (auto it = textures_.begin(); it != textures_.end();) {
+      if (it->second.used + 1200 >= turn_) {
+        ++it;
+        continue;
+      }
+      glDeleteTextures(1, &it->second.name), it = textures_.erase(it);
+    }
+  if (uploaded_ != p.layers) {
+    uploaded_ = p.layers;
+    glActiveTexture(GL_TEXTURE0);
+    const auto fill = [&](int i, int w, int h, GLenum kind, const void* from) { glBindTexture(GL_TEXTURE_2D, layer_[i]), glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, w, h, GL_RGBA, kind, from); };
+    if (l.screen) fill(0, Layers::kWide, 192, GL_UNSIGNED_BYTE, l.plain.data()), fill(1, Layers::kWide, 192, GL_UNSIGNED_BYTE, l.more.data()), fill(2, Layers::kWide, 192, GL_UNSIGNED_BYTE, l.under.data()), fill(3, 192, 1, GL_FLOAT, l.lines.data());
+    fill(4, 256, 384, GL_UNSIGNED_BYTE, l.both.data());
+  }
+  const int across = 256 + 2 * p.side, part = p.edges ? 2 : 1;
+  if (l.screen) {
+    if (!resize(across * p.scale * part, 192 * p.scale * part, across * p.scale, 192 * p.scale)) return false;
+    solid(p), compose(p);
+  }
+  glBindFramebuffer(GL_FRAMEBUFFER, 0), glViewport(0, 0, wide, tall);
+  glClearColor(0, 0, 0, 1), glClear(GL_COLOR_BUFFER_BIT);
+  glUseProgram(copy_.name), glBindVertexArray(empty_), glUniform1i(place(copy_, "picture"), 0), glActiveTexture(GL_TEXTURE0);
+  for (int i = 0; i < 2; ++i) {
+    float left = places[i * 4], right = places[i * 4 + 2];
+    const float top = places[i * 4 + 1], bottom = places[i * 4 + 3];
+    if (right <= left || bottom <= top) continue;
+    // a picture and its place may not be of the same width: the wide view is only for the upper screen
+    const bool finer = l.screen == i + 1;
+    const float has = float(finer ? across : 256), room = (right - left) * 192 / (bottom - top);
+    float cut = 0;
+    if (has > room + 1) cut = (1 - room / has) / 2;
+    else if (has < room - 1) {
+      const float off = (right - left) * (1 - has / room) / 2;
+      left += off, right -= off;
+    }
+    glBindTexture(GL_TEXTURE_2D, finer ? target_.out : layer_[4]);
+    const GLint filter = crisp ? GL_NEAREST : GL_LINEAR;
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filter), glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filter);
+    glUniform4f(place(copy_, "to"), left * 2 / float(wide) - 1, 1 - top * 2 / float(tall), right * 2 / float(wide) - 1, 1 - bottom * 2 / float(tall));
+    const float half = crisp ? 0 : .5f / 384;  // the other screen does not leak in
+    glUniform4f(place(copy_, "from"), cut, finer ? 0 : i ? .5f + half : 0, 1 - cut, finer || i ? 1 : .5f - half);
+    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+  }
+  if (const GLenum wrong = glGetError(); wrong != GL_NO_ERROR) {
+    std::fprintf(stderr, "gpu: error %x\n", wrong);
+    return false;
+  }
+  return !show || eglSwapBuffers(display_, surface_);
+}
+
+}  // namespace ds
