@@ -93,6 +93,9 @@ final class Settings {
     new Option("language", "Game language", LANGUAGE, v("fr", "en", "es", "de", "it", "ja", "zh", "zh-tw", "ko", "nl", "pt", "ru"),
         v("French", "English", "Spanish", "German", "Italian", "Japanese", "Simplified Chinese", "Traditional Chinese", "Korean", "Dutch", "Portuguese", "Russian"),
         "The language the game is told, and the engine's pause menu. The game only changes if it has that language."),
+    new Option("diagnose", "Diagnostics", 0, v("off", "one_thread", "one_sender", "wait_gpu", "compare", "all_draws"),
+        v("Off", "Draw on the game's thread", "Send on the drawing thread", "Wait for the GPU", "Compare memory", "Draw everything"),
+        "For tracking down a graphics fault: each changes one part of how the engine works, most of them slower. Leave it off to play, and say which one you tried when you send a report."),
   };
 
   private final File file;        // the game's, or the one for every game
@@ -235,6 +238,14 @@ final class Settings {
     l.add("CTRN_FPS_ALWAYS=" + (always ? "1" : ""));
     // the engine has no counter on the screen, but writes its rate to host.log each second: GameActivity shows it
     l.add("CTRN_SHOW_RATES=1");
+    // Diagnostics: an empty value unsets the variable, and the game's env.txt asks for the drawing thread
+    String diagnose = value("diagnose");
+    if (diagnose.equals("one_thread")) l.add("CTRN_GPU_THREAD=");
+    l.add("PN_NO_SENDER=" + (diagnose.equals("one_sender") ? "1" : ""));
+    l.add("PN_NO_LATE=" + (diagnose.equals("wait_gpu") ? "1" : ""));
+    l.add("CTRN_NO_WATCH=" + (diagnose.equals("compare") ? "1" : ""));
+    l.add("PN_KEEP_OUTSIDE=" + (diagnose.equals("all_draws") ? "1" : ""));
+    l.add("PN_KEEP_UNSEEN=" + (diagnose.equals("all_draws") ? "1" : ""));
     return l;
   }
 
