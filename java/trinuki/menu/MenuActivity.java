@@ -331,7 +331,8 @@ public final class MenuActivity extends Activity {
         if (view.page() instanceof PreparationPage) view.replace(new GamePage(view, j.name));
         if (seen == t) { // before the player's eyes: the last step, its shaders. Otherwise the first start asks
           seen = null;
-          compileShaders(j);
+          if (j.rom.ds) ready(j, "its code is translated and compiled.");
+          else compileShaders(j);
         }
       }
     }
@@ -370,6 +371,10 @@ public final class MenuActivity extends Activity {
       return;
     }
     notes().edit().remove("learned").apply();
+    if (j.rom.ds) {
+      run(j, new ArrayList<>());
+      return;
+    }
     ownLists(j);
     if (new File(j.folder, SEEN_TO).isFile() || !GameActivity.hasShaders(j.folder)) {
       play(j);
@@ -441,8 +446,12 @@ public final class MenuActivity extends Activity {
     SaveFiles.erase(new File(j.folder, "trial"));
     if (log.contains("GPU pipelines made ahead and kept")) {
       seenTo(j);
-      view.ask(new Dialog(view, "Ready to play", j.rom.title + " is prepared: its code and the shaders known so far.").button("Later", Art.GREY, null).button("Play", 0xFF0B7F59, () -> startGame(j)));
+      ready(j, "its code and the shaders known so far.");
     } else Toast.makeText(this, "Stopped. The shaders already compiled are kept", Toast.LENGTH_LONG).show();
+  }
+
+  private void ready(Game j, String what) {
+    view.ask(new Dialog(view, "Ready to play", j.rom.title + " is prepared: " + what).button("Later", Art.GREY, null).button("Play", 0xFF0B7F59, () -> startGame(j)));
   }
 
   private void play(Game j) {
@@ -485,7 +494,7 @@ public final class MenuActivity extends Activity {
       return;
     }
     keep("last", j.name);
-    Intent i = new Intent().setClassName(this, "trinuki.menu.GameActivity");
+    Intent i = new Intent().setClassName(this, j.rom.ds ? "trinuki.menu.DsActivity" : "trinuki.menu.GameActivity");
     i.putExtra("game", j.name);
     i.putExtra("shaders", shaders);
     i.putExtra("newOnly", j.rom.newOnly);
@@ -556,7 +565,7 @@ public final class MenuActivity extends Activity {
     // or it did not start: no GPU driver it can use, no window
     String[] lines = String.valueOf(SaveFiles.tail(new File(Game.base(this), "host.log"), 4096)).trim().split("\n");
     Matcher unable = Pattern.compile("(?:picanative|window): (.+)").matcher(lines[lines.length - 1].trim());
-    if (reason == null && unable.matches()) stopped(j, "The game could not start", "The graphics engine said: “" + unable.group(1) + "”.");
+    if (reason == null && unable.matches()) stopped(j, "The game could not start", (j.rom.ds ? "The engine said: “" : "The graphics engine said: “") + unable.group(1) + "”.");
     else if (reason == null) stopped(j, "The game closed suddenly", "The engine stopped without saying why. A report helps to find out.");
     else if (!reason.equals("the game exited") && !reason.equals("the window was closed"))
       stopped(j, "The game stopped", "The engine said: “" + reason + "”. A report helps to find out why.");

@@ -47,6 +47,7 @@ process to the phone, with a menu, touch controls and controller support.
 - **Screen layouts:** like a 3DS, side by side, large top screen, top screen only, or your own.
 - **Ponpoko, its own graphics engine.** Draws the 3DS's graphics on the phone's GPU, keeping what it learns about each game so
   that it runs smoother the next time. It is based on picanative.
+- **Nintendo DS games (experimental).** `.nds` files are converted too, by [an engine of their own](nds/README.md), with both screens, sound and saves.
 - **Graphics settings:** internal resolution, anti-aliasing, FPS counter and more, for all games or for just one.
 
 ## Requirements
@@ -57,7 +58,7 @@ process to the phone, with a menu, touch controls and controller support.
 | Processor | 64-bit ARM. Older ones (Cortex-A53, A72, A73) should work, but are [not tested on a phone](#older-processors) |
 | Graphics | Vulkan 1.1 |
 | Storage | about 1 GB, plus the game |
-| Game | dumped from your own console: `.3ds`, `.cci`, `.cia`, `.cxi`, `.app` or `.3dsx` ([more](#game-files)) |
+| Game | dumped from your own console: `.3ds`, `.cci`, `.cia`, `.cxi`, `.app` or `.3dsx`; `.nds` for DS ([more](#game-files)) |
 
 More memory makes converting a game faster. A phone short of it compiles one file at a time.
 
@@ -144,6 +145,8 @@ commits. I am a developer, and I review the changes before publishing them.
 - [Pocket Native](https://github.com/whovian64/pocket-native), by whovian64 and contributors (MIT): the ideas of running
   the games' vertex programs on the processor, many vertices at a time, of keeping
   textures compressed for the GPU, and what earlier draws came to.
+- For DS games, [arm-recomp-core](nds/third_party/arm-recomp-core) (MIT) and [FreeBIOS](nds/third_party/freebios) (BSD
+  2-Clause).
 - [Mars3DS](https://github.com/BotRandomness/Mars3DS), by BotRandomness (MIT), in the screenshots.
 
 ## License and legal

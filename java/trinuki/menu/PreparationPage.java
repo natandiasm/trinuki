@@ -67,8 +67,10 @@ final class PreparationPage extends Page {
   static final int SHADERS = 4, NEW_CODE = 5;
 
   /** The steps of a preparation, now at the one of that number; where they end. */
-  static float steps(Canvas c, Art d, float x, float y, int phase, float wide) {
-    String[] steps = {"Unpack the tools", "Translate the 3DS code", "Compile for this device", "Link the module", "Compile the shaders", "Find new code", "Finish"};
+  static float steps(Canvas c, Art d, float x, float y, int phase, float wide) { return steps(c, d, x, y, phase, wide, false); }
+
+  private static float steps(Canvas c, Art d, float x, float y, int phase, float wide, boolean ds) {
+    String[] steps = ds ? new String[] {"Unpack the tools", "Translate the DS code", "Compile for this device", "Link the module", "Finish"} : new String[] {"Unpack the tools", "Translate the 3DS code", "Compile for this device", "Link the module", "Compile the shaders", "Find new code", "Finish"};
     for (int i = 0; i < steps.length; ++i, y += 37) {
       boolean finished = i < phase, now = i == phase;
       RectF o = new RectF(x, y - 16, x + 32, y + 16);
@@ -117,7 +119,7 @@ final class PreparationPage extends Page {
     float y = b.top + 112;
     if (!copying) {
       // the module's last touches are part of its linking; the shaders and the new code come once this work ended (Loading)
-      y = steps(c, d, e, y, ta.ended ? 4 : Math.min(ta.phase.ordinal() - 1, 3), l);
+      y = steps(c, d, e, y, ta.ended ? 4 : Math.min(ta.phase.ordinal() - 1, 3), l, j != null && j.rom.ds);
       y += 12;
     } else y = b.top + 220;
     d.bar(c, new RectF(e, y, b.right - 40, y + 38), ta.part(), ta.part() < 0 ? t.stripe() : 0);

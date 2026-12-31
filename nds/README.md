@@ -1,7 +1,11 @@
 # Nintendo DS
 
-A converter and an engine for Nintendo DS games, apart from the 3DS ones. **It is not in the app yet**: it runs on a
-computer, from the command line.
+A converter and an engine for Nintendo DS games, apart from the 3DS ones. **Experimental**, and not tried on many games yet.
+
+In the app, a `.nds` game (or a `.zip` with one) is added, prepared and played like the others. Code met only while playing
+runs too, slower; preparing the game again converts it, and compiles only what changed.
+
+On a computer, from the command line:
 
 - `dsrecomp game.nds -o game.so` turns a game's code into native code. It starts the game for some seconds to learn where its code is,
   writes it as C and compiles it with clang.
@@ -18,8 +22,7 @@ ninja -C build-nds
 
 Both processors, memory, timers, DMA, the cartridge, the 2D screens, the 3D part, sound, saves of any size, buttons, touch and clock.
 
-Missing: the wireless, the microphone, mosaic, a picture
-behind the 3D, smoothed edges, and joining the app.
+Missing: the wireless, the microphone, mosaic, a picture behind the 3D, smoothed edges, a higher resolution. Games for the DSi alone do not run.
 
 ## Where it comes from
 

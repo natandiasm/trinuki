@@ -1,0 +1,132 @@
+// What the app's DS screen (java/trinuki/menu/DsActivity.java) calls: a game opened, a picture and its sound at a time.
+#include <dlfcn.h>
+#include <jni.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <chrono>
+#include <cstdio>
+#include <cstring>
+#include <ctime>
+#include <fstream>
+#include <iterator>
+#include <set>
+
+#include "ds.hpp"
+
+namespace {
+
+using Clock = std::chrono::steady_clock;
+
+std::string save_path, seen_path;
+int until_saved;  // pictures before what changed is written: a game saves in many small pieces
+ds::Picture picture;
+int pictures;
+struct Second {
+  Clock::time_point since = Clock::now();
+  int pictures = 0;
+  double total = 0, worst = 0;
+  uint64_t executed = 0, interpreted = 0;
+} second;
+
+std::string text(JNIEnv* env, jstring s) {
+  const char* c = env->GetStringUTFChars(s, nullptr);
+  std::string out = c;
+  env->ReleaseStringUTFChars(s, c);
+  return out;
+}
+
+// whole or not at all
+bool put(const std::string& path, const std::vector<uint8_t>& bytes) {
+  const std::string part = path + ".part";
+  FILE* f = std::fopen(part.c_str(), "wb");
+  if (!f) return false;
+  bool well = std::fwrite(bytes.data(), 1, bytes.size(), f) == bytes.size() && !std::fflush(f) && !fsync(fileno(f));
+  well = !std::fclose(f) && well;
+  return well && !std::rename(part.c_str(), path.c_str());
+}
+
+void write_save() {
+  until_saved = 0;
+  if (!put(save_path, ds::save)) std::fprintf(stderr, "ds: the save could not be written\n");
+  else std::fprintf(stderr, "ds: saved, %zu bytes\n", ds::save.size());
+}
+
+}  // namespace
+
+extern "C" {
+
+// null: it goes; else why not
+JNIEXPORT jstring JNICALL Java_trinuki_menu_DsActivity_open(JNIEnv* env, jclass, jstring rom, jstring module, jstring save, jstring seen, jstring log, jlong clock) {
+  if (std::freopen(text(env, log).c_str(), "w", stderr)) std::setvbuf(stderr, nullptr, _IOLBF, 4096);
+  const auto no = [&](const std::string& why) {
+    std::fprintf(stderr, "window: %s\n", why.c_str());
+    return env->NewStringUTF(why.c_str());
+  };
+  save_path = text(env, save), seen_path = text(env, seen);
+  std::string why;
+  static std::optional<ds::Rom> game;  // the engine reads it as it goes
+  game = ds::load_rom(text(env, rom), why);
+  if (!game) return no(why);
+  std::ifstream in(save_path, std::ios::binary);
+  if (in) ds::save.assign(std::istreambuf_iterator<char>(in), {});
+  ds::reset(*game);
+  ds::set_clock(clock);
+  void* library = dlopen(text(env, module).c_str(), RTLD_NOW);
+  const auto its = library ? reinterpret_cast<const DsModule* (*)()>(dlsym(library, "ds_module")) : nullptr;
+  if (!its) return no(library ? "this is not a game's code" : dlerror());
+  if (!ds::attach(its(), game->sha256, why)) return no(why);
+  std::fprintf(stderr, "[host] Nintendo DS game, %u pieces of code\n", its()->count);
+  second = {};
+  return nullptr;
+}
+
+// The next picture into `pixels` (256x384, the upper screen first), its sound into `sound`: how many numbers; -1: it stopped
+JNIEXPORT jint JNICALL Java_trinuki_menu_DsActivity_picture(JNIEnv* env, jclass, jint buttons, jint x, jint y, jobject pixels, jshortArray sound) {
+  ds::set_buttons(uint32_t(buttons) & 0xFFF);
+  ds::set_touch(x, y);
+  const auto before = Clock::now();
+  ds::run_frame(picture);
+  const auto now = Clock::now();
+  std::memcpy(env->GetDirectBufferAddress(pixels), &picture, sizeof picture);
+  ++pictures;
+  if (ds::save_changed) ds::save_changed = false, until_saved = 30;
+  else if (until_saved && --until_saved == 0) write_save();
+
+  const double ms = std::chrono::duration<double, std::milli>(now - before).count();
+  second.total += ms, second.worst = std::max(second.worst, ms), ++second.pictures;
+  if (const double passed = std::chrono::duration<double>(now - second.since).count(); passed >= 1) {
+    uint64_t executed = 0, interpreted = 0;
+    for (const auto& p : ds::processors) executed += p.executed, interpreted += p.interpreted;
+    const uint64_t did = executed - second.executed, slow = interpreted - second.interpreted;
+    std::fprintf(stderr, "[fps] shown %.1f/s, %.1f ms a picture (worst %.1f), %.1f %% native\n", second.pictures / passed, second.total / second.pictures, second.worst,
+                 did ? 100.0 - 100.0 * double(std::min(slow, did)) / double(did) : 100.0);
+    second = {now, 0, 0, 0, executed, interpreted};
+  }
+
+  const jsize n = std::min<jsize>(env->GetArrayLength(sound), jsize(ds::sound.size()));
+  env->SetShortArrayRegion(sound, 0, n, ds::sound.data());
+  ds::sound.clear();
+  for (int c = 0; c < 2; ++c)
+    if (ds::processors[c].dead) {
+      std::fprintf(stderr, "[host] stopped after %d frames: the ARM%d met something that is not code\n", pictures, c ? 7 : 9);
+      return -1;
+    }
+  return n;
+}
+
+// The game is left, or out of sight: nothing is lost if Android ends it. True: it met code not converted yet
+JNIEXPORT jboolean JNICALL Java_trinuki_menu_DsActivity_keep(JNIEnv*, jclass) {
+  if (ds::save_changed || until_saved) ds::save_changed = false, write_save();
+  std::vector<ds::Seen> all = ds::load_seen(seen_path);
+  std::set<std::tuple<int, bool, uint32_t, std::vector<uint8_t>>> known;
+  for (const auto& s : all) known.emplace(s.core, s.thumb, s.start, s.bytes);
+  const size_t before = all.size();
+  for (auto& s : ds::seen_code())
+    if (all.size() < 50000 && known.emplace(s.core, s.thumb, s.start, s.bytes).second) all.push_back(std::move(s));
+  if (all.size() == before) return false;
+  if (ds::save_seen(seen_path + ".part", all)) std::rename((seen_path + ".part").c_str(), seen_path.c_str());
+  std::fprintf(stderr, "ds: %zu pieces of new code\n", all.size() - before);
+  return true;
+}
+}

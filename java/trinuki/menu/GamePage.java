@@ -26,13 +26,14 @@ final class GamePage extends Page {
     for (Game one : Game.all(t.owner)) if (one.name.equals(name)) j = one;
     if (j == null) return;
     ready = j.ready();
-    module = ready ? (j.olderCode(t.owner) ? "Prepared by an earlier version  ·  " : "Prepared on this device  ·  ") + SaveFiles.sizeText(j.module().length()) : "Not prepared on this device yet";
+    module = j.newCode() ? "New code was found while you played  ·  prepare it again to make it faster" : ready ? (j.olderCode(t.owner) ? "Prepared by an earlier version  ·  " : "Prepared on this device  ·  ") + SaveFiles.sizeText(j.module().length()) : "Not prepared on this device yet";
     List<File> f = SaveFiles.walk(j.saves());
     long bytes = 0;
     for (File one : f) bytes += one.length();
     saves = f.isEmpty() ? "No saves yet" : (f.size() == 1 ? "1 file" : f.size() + " files") + "  ·  " + SaveFiles.sizeText(bytes);
     Settings a = Settings.of(t.owner, j);
-    settings = "Picture " + (a.value("scale").equals("auto") ? "automatic" : a.value("scale") + "×") + "  ·  FPS " + (a.value("show_fps").equals("on") ? "on screen" : "hidden");
+    if (j.rom.ds) settings = "Screens, touch controls  ·  FPS " + (a.value("show_fps").equals("on") ? "on screen" : "hidden");
+    else settings = "Picture " + (a.value("scale").equals("auto") ? "automatic" : a.value("scale") + "×") + "  ·  FPS " + (a.value("show_fps").equals("on") ? "on screen" : "hidden");
   }
 
   @Override void moved() {
@@ -59,7 +60,7 @@ final class GamePage extends Page {
   private void options() {
     Dialog q = new Dialog(t, j.rom.title, "").list();
     q.button("Add shortcut to home screen", Art.INK, () -> t.owner.createShortcut(j));
-    if (ready && GameActivity.hasShaders(j.folder)) q.button("Compile shaders", Art.INK, () -> t.owner.compileShaders(j));
+    if (ready && !j.rom.ds && GameActivity.hasShaders(j.folder)) q.button("Compile shaders", Art.INK, () -> t.owner.compileShaders(j));
     if (ready) q.button("Prepare again", Art.INK, () -> t.owner.prepare(j));
     q.button("Save problem report", Art.INK, () -> t.owner.saveReport(j));
     q.button("Remove game from this device", Art.RED, () -> t.owner.removeGame(j));

@@ -88,7 +88,7 @@ public final class Shortcuts extends Activity {
       List<ActivityManager.AppTask> tasks = getSystemService(ActivityManager.class).getAppTasks();
       for (ActivityManager.AppTask t : tasks) {
         android.content.ComponentName head = t.getTaskInfo().topActivity;
-        if (head == null || !head.getClassName().endsWith(".GameActivity")) continue;
+        if (head == null || !head.getClassName().endsWith(".GameActivity") && !head.getClassName().endsWith(".DsActivity")) continue;
         t.moveToFront();
         if (!opened.equals(name)) Toast.makeText(this, "Another game is open. Leave it (Back) to open this one.", Toast.LENGTH_LONG).show();
         finish();

@@ -23,7 +23,7 @@ final class SettingsPage extends Page {
   @Override void build(float x0, float x1) {
     float e = x0 + 40, f = x1 - 40;
     window = new RectF(e, 128, f, 540);
-    List<Settings.Option> options = a.visibleOnes();
+    List<Settings.Option> options = a.visibleOnes(j != null && j.rom.ds);
     for (int i = 0; i < options.size(); ++i) {
       Settings.Option o = options.get(i);
       float y = window.top + 20 + i * STEP;
@@ -95,7 +95,7 @@ final class SettingsPage extends Page {
     // what the chosen one does
     RectF b = new RectF(x0 + 40, 554, x1 - 40, 634);
     d.gradient(c, b, 22, 0xF5FFFFFF, 0xF0F1F1F5);
-    Settings.Option o = a.visibleOnes().get(focus);
+    Settings.Option o = a.visibleOnes(j != null && j.rom.ds).get(focus);
     d.paragraph(c, o.over, b.left + 26, b.top + 11, b.width() - 52, 23, Art.INK, false, 0, 2);
     paintItems(c, false);
   }

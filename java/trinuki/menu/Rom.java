@@ -7,17 +7,21 @@ import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
+import java.util.zip.CRC32;
 
-// What a decrypted cartridge dump (.3ds/.cci: NCSD) says of itself: title id, and its SMDH's name, publisher and icon.
+// What a DS cartridge says of itself (readDs), and what a decrypted cartridge dump (.3ds/.cci: NCSD) says of itself: title id, and its SMDH's name, publisher and icon.
 // The same reading as the engine's own menu (src/menu/menu.cpp, load_game).
 final class Rom {
   long id;
   String title = "", description = "", publisher = "";
   boolean newOnly; // made for the New 3DS alone: more memory, a C-stick, ZL and ZR
+  boolean ds; // a Nintendo DS cartridge (.nds), for the engine of nds/
   Bitmap icon; // 48x48 drawn four times as large, pixel by pixel; null when the ROM has none
 
   static Rom read(FileChannel f) throws IOException {
     ByteBuffer h = chunk(f, 0, 0x200);
+    if (h != null && !magic(h, 0x100, "NCSD") && Import.isDs(h)) return readDs(f, h);
     if (h == null || !magic(h, 0x100, "NCSD"))
       throw new Refused(h != null && magic(h, 0x100, "NCCH")
           ? "This file is a lone .cxi/.app. Use the full cartridge ROM (.3ds or .cci)."
@@ -53,6 +57,46 @@ final class Rom {
       rom.icon = icon(smdh);
     }
     return rom;
+  }
+
+  // its names and its icon are in its banner; a homebrew may have none
+  private static Rom readDs(FileChannel f, ByteBuffer h) throws IOException {
+    for (int part : new int[] {0x20, 0x30}) // the two processors' programs
+      if (u32(h, part) + u32(h, part + 12) > f.size()) throw new Refused("The file is incomplete. Copy the ROM again and retry.");
+    Rom rom = new Rom();
+    rom.ds = true;
+    CRC32 same = new CRC32(); // homebrews have no code of their own: the whole header tells a game from another
+    same.update(h.array(), 0, 0x200);
+    rom.id = same.getValue();
+    ByteBuffer b = u32(h, 0x68) == 0 ? null : chunk(f, u32(h, 0x68), 0x840);
+    if (b == null) {
+      rom.title = new String(h.array(), 0, 12, StandardCharsets.US_ASCII).replaceAll("[^ -~]", " ").trim();
+      return rom;
+    }
+    for (int language : new int[] {1, 5, 2, 0, 3, 4}) { // English, Spanish, French, Japanese, German, Italian
+      String all = lines(b, 0x240 + language * 0x100);
+      if (all.isEmpty()) continue;
+      String[] l = all.split("\n"); // one line of title or two, then who made it
+      int names = l.length > 1 ? l.length - 1 : 1;
+      rom.title = String.join(" ", Arrays.copyOf(l, names)).trim();
+      if (l.length > 1) rom.publisher = l[l.length - 1].trim();
+      break;
+    }
+    int[] color = new int[32 * 32]; // 8x8 tiles, 16 colors, the first one clear
+    boolean some = false;
+    for (int i = 0; i < color.length; ++i) {
+      int tile = i / 64, n = i % 64, v = b.get(0x20 + i / 2) >> (i % 2 * 4) & 15, c = b.getShort(0x220 + 2 * v) & 0x7FFF;
+      some |= v != 0;
+      color[(tile / 4 * 8 + n / 8) * 32 + tile % 4 * 8 + n % 8] = v == 0 ? 0xFFF4F4F7 : 0xFF000000 | (c & 31) * 255 / 31 << 16 | (c >> 5 & 31) * 255 / 31 << 8 | (c >> 10) * 255 / 31;
+    }
+    if (some) rom.icon = Bitmap.createScaledBitmap(Bitmap.createBitmap(color, 32, 32, Bitmap.Config.ARGB_8888), 192, 192, false);
+    return rom;
+  }
+
+  private static String lines(ByteBuffer b, int where) { // up to 128 letters, their lines kept
+    int n = 0;
+    while (n < 128 && b.getShort(where + 2 * n) != 0 && b.getShort(where + 2 * n) != -1) ++n;
+    return new String(b.array(), where, 2 * n, StandardCharsets.UTF_16LE).replaceAll("[ \t\r]+", " ").replaceAll(" ?\n[ \n]*", "\n").trim();
   }
 
   private static ByteBuffer chunk(FileChannel f, long where, int sizeText) throws IOException {

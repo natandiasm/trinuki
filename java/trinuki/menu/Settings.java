@@ -55,7 +55,7 @@ final class Settings {
     new Option("touch_seen", "Touch controls: visibility", 0, v("100", "70", "45"), v("Normal", "Faint", "Very faint"),
         "How much the buttons cover the game under them."),
     new Option("pad", "Controller buttons", 0, v("open"), v("Configure…"),
-        "Which of your gamepad's buttons does each of the 3DS's, by Bluetooth or cable. The same for every game."),
+        "Which of your gamepad's buttons does each of the console's, by Bluetooth or cable. The same for every game."),
     new Option("scale", "Internal resolution", 0, v("auto", "1", "2", "3", "4", "5", "6", "7", "8"),
         v("Automatic", "1× (original)", "2×", "3×", "4×", "5×", "6×", "7×", "8×"),
         "How many times the 3DS's resolution. Higher is sharper and heavier. “Automatic” is 2×, and 1× for a while in scenes too heavy for this device."),
@@ -74,7 +74,7 @@ final class Settings {
         "Sharper textures when seen at an angle, such as floors and roads."),
     new Option("layout", "Screen layout", 3, v("auto", "stacked", "side", "large", "top", "custom"),
         v("Automatic", "Like a 3DS", "Side by side", "Large top screen", "Top screen only", "Custom"),
-        "How the two 3DS screens are shown on this device. “Custom” opens four options for the small screen."),
+        "How the console's two screens are shown on this device. “Custom” opens four options for the small screen."),
     new Option("turn", "Screen rotation", 0, NO_YES, v("Landscape", "Follow the phone"),
         "“Follow the phone” also lets the game turn upright, with the screens one above the other and smaller."),
     new Option("small_place", "Small screen: place", 0, v("right", "below", "left", "above"), v("Right", "Below", "Left", "Above"),
@@ -194,11 +194,17 @@ final class Settings {
     SaveFiles.write(file, s.toString());
   }
 
-  /** The rows shown: the small screen's four only with the custom layout. */
-  List<Option> visibleOnes() {
+  // what a DS game has of them
+  private static final List<String> DS = Arrays.asList("show_fps", "touch", "touch_size", "touch_seen", "pad", "layout", "turn", "sharpen");
+
+  /** The rows shown: the small screen's four only with the custom layout. ds: for a DS game. */
+  List<Option> visibleOnes(boolean ds) {
     List<Option> l = new ArrayList<>();
     boolean own = value("layout").equals("custom");
-    for (Option o : OPTIONS) if (own || !o.key.startsWith("small_") && !o.key.equals("swap")) l.add(o);
+    for (Option o : OPTIONS) {
+      boolean small = o.key.startsWith("small_") || o.key.equals("swap");
+      if (small ? own : !ds || DS.contains(o.key)) l.add(o);
+    }
     return l;
   }
 
@@ -210,7 +216,7 @@ final class Settings {
     l.add("PN_SCALE_DROPS=" + (open ? "1" : ""));
     l.add("CTRN_LAYOUT=" + value("layout"));
     l.add("CTRN_LANG=" + value("language"));
-    float[][] screens = value("layout").equals("custom") ? screens() : null;
+    float[][] screens = value("layout").equals("custom") ? screens(400, 320, 240) : null;
     l.add("CTRN_LAYOUT_TOP=" + (screens == null ? "" : list(screens[0])));
     l.add("CTRN_LAYOUT_BOTTOM=" + (screens == null ? "" : list(screens[1])));
     StringBuilder effects = new StringBuilder();
@@ -246,18 +252,32 @@ final class Settings {
     return s.toString();
   }
 
+  /** Where a DS's two screens go, in its pixels: top, bottom (null: not shown). wide: the place for them is wider than tall. */
+  float[][] dsScreens(boolean wide) {
+    float w = 256, h = 192;
+    switch (value("layout")) {
+      case "custom": return screens(w, w, h);
+      case "large": return wide ? new float[][] {{0, 0, w, h}, {w, 0, w / 2, h / 2}} // (at the top: A, B, X and Y are under it)
+          : new float[][] {{0, 0, w, h}, {0, h, w, h}};
+      case "top": return new float[][] {{0, 0, w, h}, null};
+      case "stacked": return new float[][] {{0, 0, w, h}, {0, h, w, h}};
+      case "side": return new float[][] {{0, 0, w, h}, {w, 0, w, h}};
+      default: return new float[][] {{0, 0, w, h}, wide ? new float[] {w, 0, w, h} : new float[] {0, h, w, h}};
+    }
+  }
+
   // the custom layout: where the two screens go, in the console's pixels (menu.cpp, arrange): top, bottom
-  private float[][] screens() {
+  private float[][] screens(float top, float bottom, float tall) {
     boolean swapped = value("swap").equals("on");
     String t = value("small_size"), place = value("small_place"), align = value("small_align");
     float part = t.equals("33") ? 1 / 3f : Integer.parseInt(t) / 100f;
-    float gl = swapped ? 320 : 400, pl = (swapped ? 400 : 320) * part, pa = 240 * part;
+    float gl = swapped ? bottom : top, pl = (swapped ? top : bottom) * part, pa = tall * part;
     float onto = align.equals("end") ? 1 : align.equals("center") ? .5f : 0;
-    float[] large = {0, 0, gl, 240}, small = {0, 0, pl, pa};
+    float[] large = {0, 0, gl, tall}, small = {0, 0, pl, pa};
     switch (place) {
-      case "right": small[0] = gl; small[1] = (240 - pa) * onto; break;
-      case "below": small[1] = 240; small[0] = (gl - pl) * onto; break;
-      case "left": small[0] = -pl; small[1] = (240 - pa) * onto; break;
+      case "right": small[0] = gl; small[1] = (tall - pa) * onto; break;
+      case "below": small[1] = tall; small[0] = (gl - pl) * onto; break;
+      case "left": small[0] = -pl; small[1] = (tall - pa) * onto; break;
       default: small[1] = -pa; small[0] = (gl - pl) * onto; break;
     }
     return swapped ? new float[][] {small, large} : new float[][] {large, small};

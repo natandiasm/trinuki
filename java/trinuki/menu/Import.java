@@ -11,7 +11,7 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.Locale;
 
-// Any file a 3DS program comes in, made the one the app uses: a decrypted cartridge image (NCSD) whose first partition is
+// Any file a 3DS program comes in (a DS one is copied as it is), made the one the app uses: a decrypted cartridge image (NCSD) whose first partition is
 // the program (NCCH). What a file is, is told by its content, never by its name. Written from the formats' public
 // descriptions (3dbrew.org). No Android in here.
 abstract class Import {
@@ -27,12 +27,21 @@ abstract class Import {
   /** The file itself, not one inside it, is what the app uses already. */
   boolean asIs() { return false; }
 
-  private static final String OTHER = "This is not a 3DS game Trinuki knows. It takes .3ds, .cci, .cxi, .app, .cia and .3dsx files, their compressed versions (.zcci and the like), and a .zip with one inside.";
+  private static final String OTHER = "This is not a game Trinuki knows. It takes .nds, .3ds, .cci, .cxi, .app, .cia and .3dsx files, their compressed versions (.zcci and the like), and a .zip with one inside.";
 
   /** name: the file's own, only for a program that does not say its title. Refused when it cannot be used. */
   static Import open(Source f, String name, Keys keys) throws IOException { return open(f, name, keys, 0); }
 
-  private static final int CARTRIDGE = 0, CIA = 1, NCCH = 2, PACKED = 3, HOMEBREW = 4, ELF = 5, ZIP = 6, NONE = 7;
+  private static final int CARTRIDGE = 0, CIA = 1, NCCH = 2, PACKED = 3, HOMEBREW = 4, ELF = 5, DS = 6, ZIP = 7, NONE = 8;
+
+  /** h: the file's first 0x200 bytes. A cartridge has the console's logo, told by its checksum; a homebrew may not, but both
+   * have two programs that go to the console's memory and start in it. */
+  static boolean isDs(ByteBuffer h) { return h.getShort(0x15C) == (short) 0xCF56 || program(h, 0x20, 0x02400000) && program(h, 0x30, 0x03810000); }
+
+  private static boolean program(ByteBuffer h, int at, int end) {
+    long from = Source.u32(h, at), entry = Source.u32(h, at + 4), to = Source.u32(h, at + 8), size = Source.u32(h, at + 12);
+    return from >= 0x200 && size > 0 && size <= 0x400000 && to >= 0x02000000 && to < end && entry >= to && entry < to + size;
+  }
 
   private static int kind(Source f) throws IOException {
     ByteBuffer h = ByteBuffer.allocate(0x200).order(ByteOrder.LITTLE_ENDIAN);
@@ -45,6 +54,7 @@ abstract class Import {
     if (Source.magic(h, 0, "\177ELF")) return ELF;
     if (h.getInt(0) == 0x2020 && h.getInt(4) == 0 && h.getInt(12) > 0 && h.getInt(16) > 0) return CIA;
     if (Source.magic(h, 0, "PK\3\4") || Source.magic(h, 0, "PK\5\6")) return ZIP;
+    if (n == 0x200 && isDs(h) && h.get(0x12) != 3) return DS; // (3: for the DSi alone)
     return NONE;
   }
 
@@ -56,6 +66,11 @@ abstract class Import {
     case CIA: return Cia.open(f, keys);
     case HOMEBREW: return Homebrew.of3dsx(f, name);
     case ELF: return Homebrew.ofElf(f, name);
+    case DS: {
+      ByteBuffer h = f.chunk(0, 0x200);
+      for (int part : new int[] {0x20, 0x30}) if (Source.u32(h, part) + Source.u32(h, part + 12) > f.size()) throw new Refused(Refused.CUT);
+      return new Copy(f);
+    }
     case PACKED:
       if (depth > 1) break;
       return open(new Zstd.Seekable(f), name, keys, 2);
@@ -76,9 +91,8 @@ abstract class Import {
     f.read(0, h.array(), 0, n);
     if (Source.magic(h, 0, "7z\274\257\47\34") || Source.magic(h, 0, "Rar!") || Source.magic(h, 0, "\37\213") || Source.magic(h, 0, "\3757zXZ") || Source.magic(h, 0, "(\265/\375"))
       return "This is a compressed archive Trinuki does not open. Extract the game from it, or make it a .zip.";
-    if (h.getShort(0x15C) == (short) 0xCF56) // the checksum of the logo every DS cartridge has
-      return (h.get(0x12) & 2) != 0 ? "This is a DSi game or DSiWare. Trinuki only runs 3DS games." : "This is a Nintendo DS game. Trinuki only runs 3DS games.";
-    if (h.get(0xB2) == (byte) 0x96 && Source.magic(h, 4, "\44\377\256\121")) return "This is a Game Boy Advance game. Trinuki only runs 3DS games.";
+    if (isDs(h)) return "This is a game for the DSi alone, or DSiWare. Trinuki runs DS and 3DS games.";
+    if (h.get(0xB2) == (byte) 0x96 && Source.magic(h, 4, "\44\377\256\121")) return "This is a Game Boy Advance game. Trinuki runs DS and 3DS games.";
     if (Source.magic(h, 0, "SMDH")) return "This is only a program's icon and title (.smdh). Choose the .3dsx beside it.";
     if (Source.magic(h, 0, "FIRM")) return "This is a console's firmware, not a game.";
     return OTHER;
@@ -133,7 +147,7 @@ abstract class Import {
     if (category >>> 16 != 4) return null;
     if ((category & 0xFFFF) == 0x000E) return new Refused("This is a game's update, not the game. Add the game itself: updates are not used yet.");
     if ((category & 0xFFFF) == 0x008C) return new Refused("This is a game's extra content (DLC), not the game. Add the game itself: extra content is not used yet.");
-    if ((category & 0x8000) != 0) return new Refused("This is DSiWare. Trinuki only runs 3DS games.");
+    if ((category & 0x8000) != 0) return new Refused("This is DSiWare. Trinuki runs DS and 3DS games.");
     return null;
   }
 
@@ -204,7 +218,7 @@ abstract class Import {
     if (found != null) return found;
     if (why != null) throw why;
     throw new Refused(locked ? "This zip has a password. Unzip it and add the game itself."
-        : unknown ? "This zip is compressed in a way Trinuki does not open. Unzip it and add the game itself." : "There is no 3DS game in this zip.");
+        : unknown ? "This zip is compressed in a way Trinuki does not open. Unzip it and add the game itself." : "There is no DS or 3DS game in this zip.");
   }
 
   private static final class Several extends Refused {

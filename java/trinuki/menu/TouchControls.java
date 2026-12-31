@@ -1,5 +1,6 @@
 package trinuki.menu;
 
+import android.app.Activity;
 import android.content.Context;
 import android.graphics.Canvas;
 import android.graphics.LinearGradient;
@@ -40,24 +41,30 @@ final class TouchControls implements InputManager.InputDeviceListener {
 
   /** What the player holds, for the host (patches/ctrnative-touch-controls.patch): PN_* bits, the circle pad and the
    * New 3DS's C-stick, -1 to 1. */
-  private static native void hold(int buttons, float x, float y, float cx, float cy);
+  static native void hold(int buttons, float x, float y, float cx, float cy);
 
-  private final GameActivity activity;
+  interface Held { void hold(int buttons, float x, float y, float cx, float cy); }
+  enum Console { THE_3DS, NEW_3DS, DS } // what buttons there are
+
+  private final Activity activity;
+  private final Held host;
   private final File places; // where the player moved them: "land.L=0.1,0.2", each one's middle as a part of the screen
   private final InputManager devices;
   private final boolean always;
   private final float size, seen;
   private final List<Group> groups = new ArrayList<>();
-  private final Stick circle, cStick; // the C-stick: null but in a New 3DS game
+  private final Stick circle, cStick; // the C-stick: null but in a New 3DS game; a DS has neither
   private int held;
   private String pad = Pads.connected();
   private boolean hidden;       // by the player's button over the game
   private FrameLayout arranger; // while the player moves the buttons
   private final Map<String, float[]> moved = new TreeMap<>();
 
-  /** choice: "auto" (none while a gamepad is there) or "on". newOnly: a New 3DS game, which has more buttons. size, seen: 1 as they are, less for smaller and fainter ones. */
-  TouchControls(GameActivity activity, File places, String choice, boolean newOnly, float size, float seen) {
+  /** choice: "auto" (none while a gamepad is there) or "on". size, seen: 1 as they are, less for smaller and fainter ones. */
+  TouchControls(Activity activity, Held host, File places, String choice, Console console, float size, float seen) {
     this.activity = activity;
+    this.host = host;
+    boolean newOnly = console == Console.NEW_3DS, ds = console == Console.DS;
     this.places = places;
     this.size = size;
     this.seen = seen;
@@ -65,10 +72,13 @@ final class TouchControls implements InputManager.InputDeviceListener {
     devices = activity.getSystemService(InputManager.class);
     read();
     int bottom = Gravity.BOTTOM, left = Gravity.START, right = Gravity.END;
-    circle = new Stick(activity, "Circle pad");
+    circle = ds ? null : new Stick(activity, "Circle pad");
     cStick = newOnly ? new Stick(activity, "C-stick") : null;
-    add("circle", circle, 132, 132, bottom | left, 22, 20);
-    add("cross", new Cross(activity), 108, 108, bottom | left, 34, 166);
+    if (ds) add("cross", new Cross(activity), 150, 150, bottom | left, 20, 24);
+    else {
+      add("circle", circle, 132, 132, bottom | left, 22, 20);
+      add("cross", new Cross(activity), 108, 108, bottom | left, 34, 166);
+    }
     add("abxy", new Diamond(activity), 164, 164, bottom | right, 18, 20);
     add("l", new Key(activity, "L", L), 92, 44, Gravity.TOP | left, 22, 44);
     add("r", new Key(activity, "R", R), 92, 44, Gravity.TOP | right, 22, 44);
@@ -185,11 +195,11 @@ final class TouchControls implements InputManager.InputDeviceListener {
     text.setPadding(0, 0, 0, dp(10));
     box.addView(text);
     LinearLayout row = new LinearLayout(activity);
-    row.addView(activity.button("Reset", 0xFFDB4A3F, () -> {
+    row.addView(GameActivity.button(activity, "Reset", 0xFFDB4A3F, () -> {
       moved.clear();
       for (Group g : groups) place(g);
     }));
-    row.addView(activity.button("Done", 0xFF0B7F59, this::arranged));
+    row.addView(GameActivity.button(activity, "Done", 0xFF0B7F59, this::arranged));
     for (int i = 0; i < 2; ++i) row.getChildAt(i).getLayoutParams().width = dp(120);
     box.addView(row);
     arranger.addView(box, new FrameLayout.LayoutParams(FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.CENTER));
@@ -229,7 +239,7 @@ final class TouchControls implements InputManager.InputDeviceListener {
     if ((all & ~held) != 0) groups.get(0).performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
     held = all;
     try {
-      hold(all, circle.padX, circle.padY, cStick == null ? 0 : cStick.padX, cStick == null ? 0 : cStick.padY);
+      host.hold(all, circle == null ? 0 : circle.padX, circle == null ? 0 : circle.padY, cStick == null ? 0 : cStick.padX, cStick == null ? 0 : cStick.padY);
     } catch (UnsatisfiedLinkError e) { // the engine is not loaded yet
       android.util.Log.w("Trinuki", "touch controls: " + e.getMessage());
     }

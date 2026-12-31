@@ -1,5 +1,6 @@
 package trinuki.menu;
 
+import android.app.Activity;
 import android.graphics.Typeface;
 import android.view.Gravity;
 import android.view.KeyEvent;
@@ -18,7 +19,17 @@ import java.util.function.Consumer;
 final class GameMenu extends FrameLayout {
   private static final int INK = 0xFF3A3B42, GREY = 0xFF62636C, GREEN = 0xFF0B7F59, RED = 0xFFDB4A3F;
 
-  private final GameActivity game;
+  /** The activity under it. */
+  interface Over {
+    int dp(float n);
+    void resumeGame();
+    void moveButtons();
+    void exit();
+  }
+
+  private final Activity game;
+  private final Over over;
+  private final boolean ds;
   private final Settings settings;
   private final Consumer<String> changed;
   private final LinearLayout list;
@@ -26,9 +37,11 @@ final class GameMenu extends FrameLayout {
   private final View goesOn;
 
   /** changed: told the key of each setting as the player changes it. */
-  GameMenu(GameActivity game, Settings settings, Consumer<String> changed) {
+  GameMenu(Activity game, Over over, Settings settings, boolean ds, Consumer<String> changed) {
     super(game);
     this.game = game;
+    this.over = over;
+    this.ds = ds;
     this.settings = settings;
     this.changed = changed;
     setBackgroundColor(0x40202128);
@@ -48,20 +61,20 @@ final class GameMenu extends FrameLayout {
     warning.setGravity(Gravity.CENTER);
     box.addView(warning, wide(6));
     LinearLayout ends = new LinearLayout(game);
-    goesOn = game.button("Continue", GREEN, game::resumeGame);
+    goesOn = GameActivity.button(game, "Continue", GREEN, over::resumeGame);
     ends.addView(goesOn, half());
-    ends.addView(game.button("Leave game", RED, game::exit), half());
+    ends.addView(GameActivity.button(game, "Leave game", RED, over::exit), half());
     box.addView(ends, wide(6));
     FrameLayout.LayoutParams where = new FrameLayout.LayoutParams(dp(372), ViewGroup.LayoutParams.MATCH_PARENT, Gravity.END);
     where.setMargins(dp(10), dp(10), dp(10), dp(10));
     addView(box, where);
-    setOnClickListener(v -> game.resumeGame()); // beside the panel
+    setOnClickListener(v -> over.resumeGame()); // beside the panel
     fill();
   }
 
   void focus() { goesOn.requestFocus(); }
 
-  private int dp(float n) { return game.dp(n); }
+  private int dp(float n) { return over.dp(n); }
 
   private TextView text(String s, float size, int color, boolean strong) {
     TextView t = new TextView(game);
@@ -87,10 +100,10 @@ final class GameMenu extends FrameLayout {
   private void fill() {
     list.removeAllViews();
     head("Picture");
-    for (Settings.Option o : settings.visibleOnes()) if (o.live && !o.key.startsWith("touch")) row(o);
+    for (Settings.Option o : settings.visibleOnes(ds)) if (o.live && !o.key.startsWith("touch")) row(o);
     head("Touch controls");
-    for (Settings.Option o : settings.visibleOnes()) if (o.live && o.key.startsWith("touch")) row(o);
-    if (!settings.value("touch").equals("off")) list.addView(game.button("Move the touch buttons", INK, game::moveButtons), sized(46));
+    for (Settings.Option o : settings.visibleOnes(ds)) if (o.live && o.key.startsWith("touch")) row(o);
+    if (!settings.value("touch").equals("off")) list.addView(GameActivity.button(game, "Move the touch buttons", INK, over::moveButtons), sized(46));
     TextView rest = text("The other settings are in the app's menu, for the next start.", 12, GREY, false);
     rest.setPadding(dp(6), dp(6), dp(6), dp(4));
     list.addView(rest);

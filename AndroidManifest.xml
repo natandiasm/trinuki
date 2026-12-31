@@ -36,6 +36,10 @@
         <activity android:name="trinuki.menu.GameActivity" android:theme="@android:style/Theme.NoTitleBar.Fullscreen"
             android:exported="false" android:process=":game" android:launchMode="singleTop" android:screenOrientation="sensorLandscape"
             android:configChanges="layoutDirection|smallestScreenSize|screenSize|uiMode|screenLayout|orientation|navigation|keyboardHidden|keyboard|locale" />
+        <!-- a DS game: our own engine (nds/), in the same process a 3DS game would have -->
+        <activity android:name="trinuki.menu.DsActivity" android:theme="@android:style/Theme.NoTitleBar.Fullscreen"
+            android:exported="false" android:process=":game" android:launchMode="singleTop" android:screenOrientation="sensorLandscape"
+            android:configChanges="layoutDirection|smallestScreenSize|screenSize|uiMode|screenLayout|orientation|navigation|keyboardHidden|keyboard|locale|density|fontScale" />
         <service android:name="trinuki.menu.WorkService" android:exported="false" android:foregroundServiceType="specialUse">
             <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
                 android:value="Copies the chosen ROM and compiles the game on the device; it takes minutes and the user follows its progress." />

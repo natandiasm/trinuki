@@ -8,7 +8,7 @@ final class HelpPage extends Page {
   private static final String[][] POINTS = {
     {"1", "Add", "Pick a game dumped from your own console: .3ds, .cci, .cxi, .cia, .3dsx or a .zip with one. The app makes a copy of it."},
     {"2", "Prepare", "This device translates the game and compiles a program of its own. Slow the first time; instant afterwards."},
-    {"3", "Play", "Use the buttons on the screen or a gamepad. The 3DS's bottom screen takes touches. Android's Back button lets you leave."},
+    {"3", "Play", "Use the buttons on the screen or a gamepad. The bottom screen takes touches. Android's Back button lets you leave."},
     {"4", "If the game stops", "When it reaches code not translated yet, the app learns it, recompiles what changed and starts the game again."},
   };
 

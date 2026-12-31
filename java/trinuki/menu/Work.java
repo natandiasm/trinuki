@@ -201,11 +201,11 @@ final class Work {
         rom = Rom.read(copyOf.getChannel());
       }
       if (cancelled) return;
-      String name = Game.nameOf(rom.id);
+      String name = Game.nameOf(rom);
       File destination = new File(base, name);
       if (!destination.isDirectory() && !destination.mkdirs()) throw new IOException("Could not create the game's folder.");
       // there already: its ROM replaced, its saves and settings kept
-      if (!part.renameTo(new File(destination, "rom.3ds"))) throw new IOException("Could not store the ROM.");
+      if (!part.renameTo(new File(destination, Game.fileOf(rom)))) throw new IOException("Could not store the ROM.");
       Game.forgetPreparation(destination);
       game = name;
     } catch (Refused.Keys e) {
@@ -266,7 +266,7 @@ final class Work {
 
   private void run(Context c, Game j, String learn) throws IOException {
     String script;
-    try (InputStream in = c.getAssets().open("prepare.sh")) {
+    try (InputStream in = c.getAssets().open(j.rom.ds ? "prepare-ds.sh" : "prepare.sh")) {
       byte[] b = new byte[65536];
       int n = 0;
       for (int k; (k = in.read(b, n, b.length - n)) > 0;) n += k;
@@ -318,7 +318,7 @@ final class Work {
           : exitCode == 128 + 9 ? "Android stopped the preparation, probably for lack of memory. Close other apps and try again: what was already compiled is reused."
           : "The preparation stopped with an error.";
     } else if (!j.ready()) error = "The preparation ended without producing the game.";
-    else SaveFiles.write(new File(j.folder, "prepared.txt"), Game.recompiler(c));
+    else SaveFiles.write(new File(j.folder, "prepared.txt"), Game.recompiler(c, j.rom.ds));
   }
 
   // the progress, from the lines of ctrn.py and build_module.py, as the engine's menu reads them

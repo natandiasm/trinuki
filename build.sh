@@ -72,6 +72,12 @@ ninja -C "$H/build" --quiet
 "$NV/bin/llvm-nm" -D "$L/libmain.so" | grep ' T Java_trinuki_menu_TouchControls_hold$' > /dev/null || { echo "libmain.so: no TouchControls.hold"; exit 1; }
 (cd "$W/3dsrecomp" && CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$CC cargo build -q --release --target aarch64-linux-android)
 cp "$W/3dsrecomp/target/aarch64-linux-android/release/3dsrecomp" "$L/lib3dsrecomp.so"
+# the Nintendo DS side (nds/): its converter, and the engine that runs what it makes
+cmake -G Ninja -S "$ROOT/nds" -B "$STAGE/nds" -DCMAKE_BUILD_TYPE=Release -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-29 \
+  -DCMAKE_TOOLCHAIN_FILE="$W/ndk/android-ndk-r29/build/cmake/android.toolchain.cmake" "-DCMAKE_CXX_FLAGS=-O2 -mtune=cortex-a55" > /dev/null
+ninja -C "$STAGE/nds" --quiet dsrecomp trinuki_ds
+"$NV/bin/llvm-strip" "$STAGE/nds/dsrecomp" -o "$L/libdsrecomp.so"
+"$NV/bin/llvm-strip" --strip-unneeded "$STAGE/nds/libtrinuki_ds.so" -o "$L/libtrinuki_ds.so"
 $CC -O2 -Wall -DTOOL='"clang"' "$ROOT/native/launcher.c" -o "$L/libclang.so"
 $CC -O2 -Wall -DTOOL='"ld.lld"' "$ROOT/native/launcher.c" -o "$L/liblld.so"
 $CC -O2 -I"$PY/include/python3.14" "$ROOT/native/python.c" -L"$PY/jniLibs/arm64-v8a" -lpython3.14 -o "$L/libpython.so"
@@ -100,6 +106,7 @@ patch -s -d "$P" -p1 < "$ROOT/patches/ctrnative-siblings.patch" # a region's cod
 patch -s -d "$P" -p1 < "$ROOT/patches/ctrnative-known-states.patch" # the draw states known of a game, for its other regions
 patch -s -d "$P" -p1 < "$ROOT/patches/ctrnative-material-states.patch" # and those read in its files, or that most games use
 cp "$ROOT/native/material_states.py" "$P/tools/"
+mkdir "$P/ds"; cp "$ROOT/nds/include/abi.h" "$ROOT"/nds/third_party/arm-recomp-core/common/*.h "$P/ds/" # what a DS game's code includes
 # the shaders translated ahead only save a wait: the engine translates what is missing as the game runs
 sed -i 's/\(subprocess.run(\[str(translator), str(translated), str(shaders)\], \)check=True)/\1check=False)/' "$P/tools/ctrn.py"
 grep -q 'str(shaders)\], check=False)' "$P/tools/ctrn.py"
@@ -127,6 +134,9 @@ if [ $ENGINE = ponpoko ]; then # Help names the engine by its license
 fi
 python3 "$ROOT/native/script.py" "$H/src/src/menu/menu.cpp" "$A/assets/prepare.sh" # the menu runs it
 cat "$ROOT"/patches/3dsrecomp-*.patch "$ROOT/patches/ctrnative-build-module.patch" "$P/tools/engine_overrides"/*.c | sha256sum | cut -c1-16 > "$A/assets/recompiler.txt" # what a game's code is made with
+cp "$ROOT/native/prepare-ds.sh" "$A/assets/"
+cat "$ROOT"/nds/include/abi.h "$ROOT"/nds/src/{convert.cpp,convert.hpp,code.cpp} "$ROOT/native/prepare-ds.sh" | sha256sum | cut -c1-16 > "$A/assets/recompiler-ds.txt"
+for d in "$ROOT"/nds/third_party/*/; do cat "$d"LICENSE* > "$A/assets/licenses/$(basename "$d").txt"; done
 # our Java; the official APK's activity is only seen by the compiler (stubs/), its code comes in classes.dex
 mkdir -p "$A/stubs"
 javac -nowarn --release 11 -cp "$JAR" -d "$A/stubs" "$ROOT"/stubs/fr/portnatif/sm3dl/*.java

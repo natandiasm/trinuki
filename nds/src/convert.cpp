@@ -150,7 +150,7 @@ std::string hex(uint32_t v) {
   return text;
 }
 
-std::string function(const Piece& p, size_t number) {
+std::string function(const Piece& p, const std::string& name) {
   const uint32_t step = p.code.thumb ? 2 : 4;
   armv4t::CodegenCtx context;
   context.current_function_addr = p.code.start, context.current_function_end_addr = p.code.end;
@@ -199,7 +199,7 @@ std::string function(const Piece& p, size_t number) {
   for (uint32_t w : wanted)
     if (!here.count(w)) body += "L_" + hex(w).substr(2, 8) + ":;\n", leave(w);
 
-  std::string out = "void ds_c" + std::to_string(number) + "(void) {\n  switch (g_cpu.R[15]) {\n";
+  std::string out = "void " + name + "(void) {\n  switch (g_cpu.R[15]) {\n";
   for (uint32_t e : p.entries) out += "    case " + hex(e) + ": goto L_" + hex(e).substr(2, 8) + ";\n";
   return out + "    default: __builtin_unreachable();\n  }\n" + body + "}\n\n";
 }
@@ -326,29 +326,41 @@ Converted write_code(const std::string& rom_sha256, const std::vector<Seen>& see
   std::ofstream table(folder / "table.c");
   table << "#include \"abi.h\"\n";
   std::string rows;
-  constexpr size_t kPerFile = 250;
-  for (int core = 0; core < 2; ++core) {
-    std::ofstream file;
-    size_t in_file = 0, files = 0;
-    for (size_t n = 0; n < pieces.size(); ++n) {
-      const Piece& p = pieces[n];
-      if (p.core != core) continue;
-      if (in_file++ % kPerFile == 0) {
-        file.close();
-        file.open(folder / ("arm" + std::to_string(core ? 7 : 9) + "_" + std::to_string(files++) + ".c"));
-        file << "#define DS_CORE " << core << "\n#include \"abi.h\"\n\n";
-      }
-      file << function(p, n);
-      result.instructions += p.code.instructions.size();
-      const std::string name = "ds_c" + std::to_string(n);
-      table << "void " << name << "(void);\nstatic const uint32_t e" << n << "[] = {";
-      for (uint32_t e : p.entries) table << hex(e) << ",";
-      table << "};\nstatic const uint8_t b" << n << "[] = {";
-      for (uint8_t b : p.bytes) table << int(b) << ",";
-      table << "};\n";
-      rows += "  {" + hex(p.code.start) + ", " + hex(p.code.end) + ", " + std::to_string(core) + ", " + (p.code.thumb ? "1" : "0") + ", " +
-              std::to_string(p.entries.size()) + ", e" + std::to_string(n) + ", b" + std::to_string(n) + ", " + name + "},\n";
-    }
+  // A piece is named after what it is, and its file chosen by where it runs: code met later comes in groups, side by side,
+  // so the next conversion makes most of the other files the same, letter for letter, and they are not compiled again.
+  std::vector<std::string> names;
+  std::map<std::string, std::ostringstream> files;
+  std::vector<size_t> by_name(pieces.size());
+  size_t of_core[2] = {}, buckets[2] = {1, 1};
+  for (size_t n = 0; n < pieces.size(); ++n) {
+    const Piece& p = pieces[n];
+    std::vector<uint8_t> all = p.bytes;
+    for (uint32_t v : {p.code.start, uint32_t(p.core * 2 + p.code.thumb)})
+      for (int i = 0; i < 4; ++i) all.push_back(uint8_t(v >> (8 * i)));
+    names.push_back("ds_" + sha256(all).substr(0, 24));
+    by_name[n] = n;
+    ++of_core[p.core];
+  }
+  for (int core = 0; core < 2; ++core)
+    while (buckets[core] * 100 < of_core[core]) buckets[core] *= 2;
+  std::sort(by_name.begin(), by_name.end(), [&](size_t a, size_t b) { return names[a] < names[b]; });
+  for (size_t n : by_name) {
+    const Piece& p = pieces[n];
+    std::ostringstream& file = files["arm" + std::to_string(p.core ? 7 : 9) + "_" + std::to_string((p.code.start >> 12) * 0x9E3779B1u >> 16 & (buckets[p.core] - 1))];
+    if (file.tellp() == 0) file << "#define DS_CORE " << int(p.core) << "\n#include \"abi.h\"\n\n";
+    file << function(p, names[n]);
+  }
+  for (const auto& [name, text] : files) std::ofstream(folder / (name + ".c")) << text.str();
+  for (size_t n = 0; n < pieces.size(); ++n) {
+    const Piece& p = pieces[n];
+    result.instructions += p.code.instructions.size();
+    table << "void " << names[n] << "(void);\nstatic const uint32_t e" << n << "[] = {";
+    for (uint32_t e : p.entries) table << hex(e) << ",";
+    table << "};\nstatic const uint8_t b" << n << "[] = {";
+    for (uint8_t b : p.bytes) table << int(b) << ",";
+    table << "};\n";
+    rows += "  {" + hex(p.code.start) + ", " + hex(p.code.end) + ", " + std::to_string(p.core) + ", " + (p.code.thumb ? "1" : "0") + ", " +
+            std::to_string(p.entries.size()) + ", e" + std::to_string(n) + ", b" + std::to_string(n) + ", " + names[n] + "},\n";
   }
   table << "static const DsChunk chunks[] = {\n" << rows << "};\nstatic const DsModule module = {DS_ABI, \"" << rom_sha256 << "\", " << pieces.size()
         << ", chunks};\n__attribute__((visibility(\"default\"))) const DsModule* ds_module(void) { return &module; }\n";

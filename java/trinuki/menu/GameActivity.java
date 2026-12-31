@@ -1,5 +1,6 @@
 package trinuki.menu;
 
+import android.app.Activity;
 import android.content.Intent;
 import android.content.pm.ActivityInfo;
 import android.graphics.Color;
@@ -36,7 +37,7 @@ import java.util.regex.Pattern;
 
 // The engine's activity, in a process of its own (:game), with a few things over the game: the touch
 // controls, the frame rate, the shaders being compiled, and a way out.
-public final class GameActivity extends fr.portnatif.sm3dl.MainActivity {
+public final class GameActivity extends fr.portnatif.sm3dl.MainActivity implements GameMenu.Over {
   // host.log, each second with CTRN_SHOW_RATES: "[fps] shown 59.9/s, the game 29.9/s, asked 60, ..."
   private static final Pattern RATE = Pattern.compile("\\[fps\\] shown ([0-9.]+)/s");
   // the shaders: those made before the game starts; one ready, with how many were compiling; one the game waited for
@@ -217,7 +218,8 @@ public final class GameActivity extends fr.portnatif.sm3dl.MainActivity {
     fps.setVisibility(settings.value("show_fps").equals("on") ? View.VISIBLE : View.GONE);
     if (touch != null) touch.close();
     String controls = settings.value("touch");
-    touch = controls.equals("off") ? null : new TouchControls(this, new File(getExternalFilesDir(null), "touch.txt"), controls, getIntent().getBooleanExtra("newOnly", false),
+    touch = controls.equals("off") ? null : new TouchControls(this, TouchControls::hold, new File(getExternalFilesDir(null), "touch.txt"), controls,
+        getIntent().getBooleanExtra("newOnly", false) ? TouchControls.Console.NEW_3DS : TouchControls.Console.THE_3DS,
         Integer.parseInt(settings.value("touch_size")) / 100f, Integer.parseInt(settings.value("touch_seen")) / 100f);
     if (paused != null) paused.bringToFront();
   }
@@ -287,7 +289,7 @@ public final class GameActivity extends fr.portnatif.sm3dl.MainActivity {
     return times > 0.97f && Math.abs(times - Math.round(times)) < 0.03f;
   }
 
-  int dp(float n) { return Math.round(TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, n, getResources().getDisplayMetrics())); }
+  @Override public int dp(float n) { return Math.round(TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, n, getResources().getDisplayMetrics())); }
 
   static GradientDrawable backdrop(int color, int edge, float radius) {
     GradientDrawable g = new GradientDrawable();
@@ -512,12 +514,12 @@ public final class GameActivity extends fr.portnatif.sm3dl.MainActivity {
   private void ask() {
     if (touch != null) touch.release();
     closeAdvice(); // the menu has the same choice
-    paused = new GameMenu(this, settings, this::changed);
+    paused = new GameMenu(this, this, settings, false, this::changed);
     addContentView(paused, new ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
     paused.focus();
   }
 
-  void moveButtons() {
+  @Override public void moveButtons() {
     resumeGame();
     touch.arrange();
   }
@@ -529,8 +531,11 @@ public final class GameActivity extends fr.portnatif.sm3dl.MainActivity {
     return s;
   }
 
-  View button(String name, int color, Runnable does) {
-    Button b = new Button(this);
+  private View button(String name, int color, Runnable does) { return button(this, name, color, does); }
+
+  static View button(Activity a, String name, int color, Runnable does) {
+    float dp = a.getResources().getDisplayMetrics().density;
+    Button b = new Button(a);
     b.setText(name);
     b.setAllCaps(false);
     b.setTextSize(16);
@@ -542,23 +547,23 @@ public final class GameActivity extends fr.portnatif.sm3dl.MainActivity {
       return false;
     });
     StateListDrawable s = new StateListDrawable();
-    s.addState(new int[] {android.R.attr.state_pressed}, backdrop(0xFFE4E4E8, 0xFF22C98C, dp(14)));
-    s.addState(new int[] {android.R.attr.state_focused}, backdrop(Color.WHITE, 0xFF3FEBAA, dp(14)));
-    s.addState(new int[0], backdrop(Color.WHITE, 0xFFC4C4CA, dp(14)));
+    s.addState(new int[] {android.R.attr.state_pressed}, backdrop(0xFFE4E4E8, 0xFF22C98C, Math.round(14 * dp)));
+    s.addState(new int[] {android.R.attr.state_focused}, backdrop(Color.WHITE, 0xFF3FEBAA, Math.round(14 * dp)));
+    s.addState(new int[0], backdrop(Color.WHITE, 0xFFC4C4CA, Math.round(14 * dp)));
     b.setBackground(s);
     b.setOnClickListener(v -> does.run());
-    LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(dp(176), dp(52));
-    p.setMargins(dp(6), 0, dp(6), 0);
+    LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(Math.round(176 * dp), Math.round(52 * dp));
+    p.setMargins(Math.round(6 * dp), 0, Math.round(6 * dp), 0);
     b.setLayoutParams(p);
     return b;
   }
 
-  void resumeGame() {
+  @Override public void resumeGame() {
     if (paused != null) ((ViewGroup) paused.getParent()).removeView(paused);
     paused = null;
   }
 
-  void exit() {
+  @Override public void exit() {
     MenuActivity.ended(this);
     finish(); // SDL asks the engine to stop, which ends the process and starts the menu again
   }

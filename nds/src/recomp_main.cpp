@@ -3,13 +3,42 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
+#include <iterator>
+#include <mutex>
+#include <set>
 #include <thread>
 
 #include "convert.hpp"
 
+namespace {
+
+namespace fs = std::filesystem;
+
+// as many compilers at once as there are processors and memory for
+unsigned at_once() {
+  unsigned n = std::max(1u, std::thread::hardware_concurrency());
+  std::ifstream in("/proc/meminfo");
+  for (std::string name, unit; in >> name;) {
+    long long kb;
+    if (!(in >> kb)) break;
+    std::getline(in, unit);
+    if (name == "MemAvailable:") n = std::min(n, std::max(1u, unsigned(kb / (450 << 10))));
+  }
+  return n;
+}
+
+std::string hash_of(const fs::path& file, const std::string& how) {
+  std::ifstream in(file, std::ios::binary);
+  std::string all{std::istreambuf_iterator<char>(in), {}};
+  all += how;
+  return ds::sha256({reinterpret_cast<const uint8_t*>(all.data()), all.size()}).substr(0, 32);
+}
+
+}  // namespace
+
 int main(int argc, char** argv) {
-  namespace fs = std::filesystem;
-  std::string rom_path, out_path, seen_path, compiler = "clang";
+  std::string rom_path, out_path, seen_path, kept_path, compiler = "clang", flags = "-O2", link_flags, headers = DS_INCLUDE, core_headers = DS_CORE_INCLUDE;
   int frames = 600;
   for (int i = 1; i < argc; ++i) {
     const std::string a = argv[i];
@@ -17,14 +46,20 @@ int main(int argc, char** argv) {
     if (a == "-o" && more) out_path = argv[++i];
     else if (a == "--seen" && more) seen_path = argv[++i];
     else if (a == "--cc" && more) compiler = argv[++i];
+    else if (a == "--cflags" && more) flags = argv[++i];
+    else if (a == "--ldflags" && more) link_flags = argv[++i];
+    else if (a == "--include" && more) headers = core_headers = argv[++i];
+    else if (a == "--keep" && more) kept_path = argv[++i];
     else if (a == "--frames" && more) frames = std::atoi(argv[++i]);
     else if (rom_path.empty() && a[0] != '-') rom_path = a;
     else rom_path.clear(), i = argc;
   }
   if (rom_path.empty() || out_path.empty()) {
-    std::fputs("dsrecomp game.nds -o game.so [--seen game.seen] [--frames 600] [--cc clang]\n", stderr);
+    std::fputs("dsrecomp game.nds -o game.so [--seen game.seen] [--frames 600] [--keep folder of what is compiled]\n"
+               "         [--cc clang] [--cflags -O2] [--ldflags ...] [--include folder of the headers]\n", stderr);
     return 2;
   }
+  std::setvbuf(stdout, nullptr, _IOLBF, 4096);
   std::string why;
   const auto rom = ds::load_rom(rom_path, why);
   if (!rom) {
@@ -34,6 +69,7 @@ int main(int argc, char** argv) {
 
   // Many games copy their code to where it runs. So the game is played for a while first, with buttons pressed here and
   // there, to see what is where.
+  std::puts("translating the code");
   ds::reset(*rom);
   static ds::Picture picture;
   uint32_t random = 1;
@@ -45,27 +81,47 @@ int main(int argc, char** argv) {
   if (!seen_path.empty())
     for (auto& s : ds::load_seen(seen_path)) seen.push_back(std::move(s));
 
-  const fs::path folder = out_path + ".c";
+  const fs::path folder = out_path + ".c", kept = kept_path.empty() ? folder : fs::path(kept_path);
   fs::remove_all(folder);
+  fs::create_directories(kept);
   const auto made = ds::write_code(rom->sha256, seen, folder);
   std::printf("%zu pieces of code, %zu instructions\n", made.chunks, made.instructions);
-  std::fflush(stdout);
 
-  std::vector<std::string> sources;
-  for (const auto& e : fs::directory_iterator(folder)) sources.push_back(e.path().string());
-  const std::string options = std::string(" -std=gnu11 -O2 -fPIC -fvisibility=hidden -w -I '") + DS_INCLUDE + "' -I '" + DS_CORE_INCLUDE + "' ";
+  const std::string options = " " + flags + " -std=gnu11 -fPIC -fvisibility=hidden -w -I '" + headers + "' -I '" + core_headers + "' ";
+  struct Part {
+    fs::path source, object;
+  };
+  std::vector<Part> parts, missing;
+  std::set<std::string> objects;
+  for (const auto& e : fs::directory_iterator(folder)) {
+    if (e.path().extension() != ".c") continue;
+    Part p{e.path(), kept / (hash_of(e.path(), options) + ".o")};
+    objects.insert(p.object.filename().string());
+    parts.push_back(p);
+    if (!fs::exists(p.object)) missing.push_back(p);
+  }
+  for (const auto& e : fs::directory_iterator(kept))  // of an earlier code
+    if (e.path().extension() == ".o" && !objects.count(e.path().filename().string())) fs::remove(e.path());
+  std::printf("%zu objects kept, %zu to compile\n", parts.size() - missing.size(), missing.size());
   std::atomic<size_t> next = 0;
   std::atomic<bool> failed = false;
   std::vector<std::thread> workers;
-  for (unsigned t = 0; t < std::max(1u, std::thread::hardware_concurrency()); ++t)
+  for (unsigned t = 0; t < at_once(); ++t)
     workers.emplace_back([&] {
-      for (size_t i; (i = next++) < sources.size();)
-        if (std::system((compiler + options + "-c '" + sources[i] + "' -o '" + sources[i] + ".o'").c_str())) failed = true;
+      for (size_t i; !failed && (i = next++) < missing.size();) {
+        const std::string object = missing[i].object.string(), part = object + ".part";
+        if (std::system(("'" + compiler + "'" + options + "-c '" + missing[i].source.string() + "' -o '" + part + "'").c_str())) {
+          failed = true;
+          break;
+        }
+        fs::rename(part, object);
+        std::printf("compiled %s\n", missing[i].source.filename().c_str());
+      }
     });
   for (auto& w : workers) w.join();
-  std::string link = compiler + " -shared -o '" + out_path + "'";
-  for (const auto& s : sources) link += " '" + s + ".o'";
-  if (failed || std::system(link.c_str())) {
+  std::string link = "'" + compiler + "' -shared -o '" + out_path + "'";
+  for (const auto& p : parts) link += " '" + p.object.string() + "'";
+  if (failed || std::system((link + " " + link_flags).c_str())) {
     std::fputs("dsrecomp: the code could not be compiled\n", stderr);
     return 1;
   }
