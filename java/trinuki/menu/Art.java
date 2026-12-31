@@ -292,7 +292,7 @@ final class Art {
 
   // ---- the small drawings: in a square of 100, centred on (cx, cy) ----
 
-  enum Glyph { PLUS, CARD, HELP, HOUSE, FEWER_TILES, MORE_TILES, PLAY, GEAR, EXIT, ENTER, TRASH, WRENCH, SHORTCUT, CHECK, PLAIN_HOUSE, FAILURE, CLOCK }
+  enum Glyph { PLUS, CARD, HELP, HOUSE, FEWER_TILES, MORE_TILES, PLAY, GEAR, EXIT, ENTER, TRASH, WRENCH, SHORTCUT, CHECK, PLAIN_HOUSE, FAILURE, CLOCK, HEART, STAR, PAGE }
 
   void drawGlyph(Canvas c, Glyph f, float cx, float cy, float side, int color) {
     c.save();
@@ -451,9 +451,43 @@ final class Art {
         path.lineTo(66, 60);
         c.drawPath(path, p);
         break;
+      case HEART:
+        path.moveTo(50, 88);
+        path.cubicTo(18, 66, 6, 48, 8, 32);
+        path.cubicTo(10, 14, 36, 6, 50, 28);
+        path.cubicTo(64, 6, 90, 14, 92, 32);
+        path.cubicTo(94, 48, 82, 66, 50, 88);
+        path.close();
+        c.drawPath(path, p);
+        break;
+      case STAR:
+        star(50, 52, 44, 19);
+        c.drawPath(path, p);
+        break;
+      case PAGE: // a sheet with its corner folded and lines of text
+        path.moveTo(22, 8);
+        path.lineTo(62, 8);
+        path.lineTo(80, 26);
+        path.lineTo(80, 92);
+        path.lineTo(22, 92);
+        path.close();
+        clipping(c, () -> { for (int i = 0; i < 4; ++i) c.drawRoundRect(32, 38 + i * 13, i == 3 ? 56 : 70, 44 + i * 13, 3, 3, p); });
+        break;
     }
     p.setStyle(Paint.Style.FILL);
     c.restore();
+  }
+
+  /** Five points around (x, y) into path. */
+  void star(float x, float y, float outer, float inner) {
+    path.rewind();
+    for (int i = 0; i < 10; ++i) {
+      double a = Math.PI * i / 5 - Math.PI / 2;
+      float r = i % 2 == 0 ? outer : inner, px = x + (float) Math.cos(a) * r, py = y + (float) Math.sin(a) * r;
+      if (i == 0) path.moveTo(px, py);
+      else path.lineTo(px, py);
+    }
+    path.close();
   }
 
   private void key() { // a wrench, its head up to the right

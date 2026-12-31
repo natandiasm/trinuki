@@ -129,6 +129,13 @@ CODE=${VERSION_CODE:-$(( $(tr -dc 0-9 <<< "$CTRN_TAG") * 100 + BUILD ))} # Andro
 sed "s/VERSION_CODE/$CODE/;s/VERSION_NAME/$VERSION/" "$ROOT/AndroidManifest.xml" > "$A/AndroidManifest.xml"
 cp "$W"/ctrnative/sysdata/*.romfs "$A/assets/sysdata/"
 mkdir "$A/assets/licenses"; cp "$ROOT/LICENSE" "$A/assets/licenses/trinuki.txt"
+# what the APK carries, each under its own license: Help's "Licenses and credits" shows them (Credits.java)
+LI=$A/assets/licenses
+cp "$W/ctrnative/LICENSE" "$LI/ctrnative.txt"; cp "$W/ctrnative/LICENSE" "$LI/3dsrecomp.txt" # (3dsrecomp: MIT, the same author; no file of its own)
+tar xzf "$DL/sdl.tgz" -O SDL-release-3.4.10/LICENSE.txt > "$LI/sdl.txt"
+unzip -p "$DL/zig.whl" ziglang/LICENSE > "$LI/zig.txt"; unzip -p "$DL/zig.whl" ziglang/lib/libcxx/LICENSE.TXT > "$LI/llvm.txt"
+cp "$DL/OFL.txt" "$LI/noto.txt"; cp "$ROOT"/native/licenses/{python,chaquopy}.txt "$LI/"
+for f in "$LI"/*.txt; do [ -s "$f" ] || { echo "empty license text: $f" >&2; exit 1; }; done
 if [ $ENGINE = ponpoko ]; then # Help names the engine by its license
   cp "$ROOT/engine/LICENSE" "$A/assets/licenses/ponpoko.txt"; cp "$ROOT/engine/LICENSE-dawn" "$A/assets/licenses/dawn.txt"
 fi

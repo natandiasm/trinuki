@@ -46,6 +46,7 @@ public final class MenuActivity extends Activity {
   static final String GAME = "trinuki.menu.GAME"; // extra: the page of that game
   private static final int OPEN_ROM = 1, WRITE_ZIP = 2, OPEN_ZIP = 3, WRITE_REPORT = 4, OPEN_KEYS = 5;
   private static final int LEARN_IN_A_ROW = 12; // stops learnt in a row before the player is asked
+  private static final long THANKS_AFTER = 60 * 60 * 3; // frames: about three minutes played before the thanks
   private static final String RUNNING = "running.txt";
   private final Handler handler = new Handler();
   private MenuView view;
@@ -143,6 +144,15 @@ public final class MenuActivity extends Activity {
   }
 
   // ---- small services to the pages ----
+
+  /** A page in the browser. */
+  void web(String url) {
+    try {
+      startActivity(new Intent(Intent.ACTION_VIEW, android.net.Uri.parse(url)));
+    } catch (android.content.ActivityNotFoundException e) {
+      Dialog.notice(view, "No browser", "This device has no app to open links. The address is " + url);
+    }
+  }
 
   private SharedPreferences notes() { return getSharedPreferences("menu", MODE_PRIVATE); }
   String remember(String key, String fallback) { return notes().getString(key, fallback); }
@@ -565,6 +575,17 @@ public final class MenuActivity extends Activity {
     // or it did not start: no GPU driver it can use, no window
     String[] lines = String.valueOf(SaveFiles.tail(new File(Game.base(this), "host.log"), 4096)).trim().split("\n");
     Matcher unable = Pattern.compile("(?:picanative|window): (.+)").matcher(lines[lines.length - 1].trim());
+    // after the first real session that ended well, once: well played, and how to help if one wants to
+    if (reason != null && (reason.equals("the game exited") || reason.equals("the window was closed")) && !notes().getBoolean("thanked", false)) {
+      Matcher n = Pattern.compile("\\[host\\] stopped after (\\d+) frames").matcher(SaveFiles.tail(new File(Game.base(this), "host.log"), 16384));
+      long frames = 0;
+      while (n.find()) frames = Long.parseLong(n.group(1));
+      if (frames >= THANKS_AFTER) {
+        notes().edit().putBoolean("thanked", true).apply();
+        view.ask(new Thanks(view, true));
+        return;
+      }
+    }
     if (reason == null && unable.matches()) stopped(j, "The game could not start", (j.rom.ds ? "The engine said: “" : "The graphics engine said: “") + unable.group(1) + "”.");
     else if (reason == null) stopped(j, "The game closed suddenly", "The engine stopped without saying why. A report helps to find out.");
     else if (!reason.equals("the game exited") && !reason.equals("the window was closed"))

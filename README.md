@@ -6,6 +6,11 @@
 
 <p align="center"><b>Play your 3DS and DS games on Android as native apps.</b></p>
 
+<p align="center">
+  <a href="https://buymeacoffee.com/natandiasm"><img src="https://img.shields.io/badge/Buy%20me%20a%20coffee-support%20Trinuki-FFDD00?logo=buymeacoffee&logoColor=black" alt="Buy me a coffee"></a>
+  <a href="../../releases/latest"><img src="https://img.shields.io/github/v/release/natandiasm/trinuki?label=download" alt="Download the latest release"></a>
+</p>
+
 Trinuki is an unofficial Android port of [ctrnative](https://github.com/zeranemesis/ctrnative), by zeranemesis. Add a
 game you own, and your phone converts it into native code and runs it. It is not an emulator, and you don't need a PC.
 
@@ -139,6 +144,11 @@ the repository's secrets.
 This project is developed with AI as a tool (Claude, through Claude Code), which is credited as co-author in the
 commits. I am a developer, and I review the changes before publishing them.
 
+## Support
+
+Trinuki is free and made in spare time. If it is useful to you, you can [buy me a coffee](https://buymeacoffee.com/natandiasm)
+or give the repository a star. Both help it keep going, and neither is needed to use it.
+
 ## Credits
 
 - [ctrnative](https://github.com/zeranemesis/ctrnative), [picanative](https://github.com/zeranemesis/picanative) (which
@@ -155,6 +165,8 @@ commits. I am a developer, and I review the changes before publishing them.
 - For DS games, [arm-recomp-core](nds/third_party/arm-recomp-core) (MIT) and [FreeBIOS](nds/third_party/freebios) (BSD
   2-Clause).
 - [Mars3DS](https://github.com/BotRandomness/Mars3DS), by BotRandomness (MIT), in the screenshots.
+
+The app lists all of these, with the full text of each license, in Help → Licenses and credits.
 
 ## License and legal
 

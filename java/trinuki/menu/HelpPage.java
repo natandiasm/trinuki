@@ -20,12 +20,23 @@ final class HelpPage extends Page {
   }
 
   @Override void build(float x0, float x1) {
+    button(new RectF(x0 + 40, 640, x0 + 340, 706), "Support Trinuki", Art.Glyph.HEART, 0xFFE8505B, () -> t.ask(new Thanks(t, false)));
+    button(new RectF(x0 + 356, 640, x0 + 676, 706), "Licenses and credits", Art.Glyph.PAGE, Art.BLUE, () -> t.open(new Credits(t)));
+    hints.add(new Hint('A', "Select", () -> { if (item() != null) item().does.run(); }));
     hints.add(new Hint('B', "Back", this::back));
     hints.add(new Hint('Y', "Console keys", t.owner::keys));
   }
 
+  private void button(RectF r, String name, Art.Glyph glyph, int color, Runnable does) {
+    items.add(new Item(r, name, does, (c, q, focus, held) -> {
+      d.keycap(c, q, 22, held);
+      d.drawGlyph(c, glyph, q.left + 36, q.centerY(), 34, color);
+      d.text(c, name, q.left + 64, q.centerY() + 9, 25, Art.INK, true, Art.LEFT, q.width() - 80);
+    }));
+  }
+
   @Override void draw(Canvas c, float w, float x0, float x1) {
-    SettingsPage.heading(c, d, "Help", "", x0, x1);
+    SettingsPage.heading(c, d, "Help", version, x0, x1);
     RectF b = new RectF(x0 + 40, 128, x1 - 40, 620);
     d.tray(c, b);
     for (int i = 0; i < POINTS.length; ++i) {
@@ -37,6 +48,6 @@ final class HelpPage extends Page {
       d.text(c, POINTS[i][1], r.left + 108, r.top + 34, 28, Art.INK, true, Art.LEFT, 0);
       d.paragraph(c, POINTS[i][2], r.left + 108, r.top + 41, r.width() - 130, 22, Art.GREY, false, 0, 2);
     }
-    d.text(c, version, x0 + 62, 686, 23, Art.GREY, false, Art.LEFT, 0);
+    paintItems(c, false);
   }
 }

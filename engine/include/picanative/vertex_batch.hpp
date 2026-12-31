@@ -60,6 +60,24 @@ struct Model {
 };
 // the names left, in place, of so many (threes, all below count)
 uint32_t fit(const Model& model, uint32_t* names, uint32_t count);
+// The same on other threads, while the thread that asked goes on with the next draws: a large model's vertices are the
+// longest part of a draw for it (Luigi's Mansion 2's rooms, drawn for each half of the picture and for the shadows). In
+// parts, so that the asking thread, which takes them too when it waits, never waits long for a slow core
+struct Fitting {
+  Placed position[4];
+  const uint8_t* vertices;
+  uint32_t stride, count, type, parts, cull;
+  float width, height;
+  std::vector<uint32_t> names; // from the lowest vertex
+  std::vector<uint32_t> left;  // of each part of the names, the first so many of it are those left
+  struct Made;
+  std::shared_ptr<Made> made;
+};
+constexpr uint32_t kFitApart = 12288; // names, at least
+void fit_soon(std::shared_ptr<Fitting> fitting);
+void fits_done(); // all of those started: done when it returns
+// the names left, at the start of `names`, in their order: how many
+uint32_t fitted(Fitting& fitting); // (after fits_done)
 
 // What one draw's vertices are made of, laid out as the GPU's stages read it: the arrays, draw::DrawUniforms with
 // fill_general's part, and the vertex uniforms (96 vectors, 4 integers' bytes, the booleans)
