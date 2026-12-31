@@ -107,7 +107,6 @@ patch -s -d "$P" -p1 < "$ROOT/patches/ctrnative-known-states.patch" # the draw s
 patch -s -d "$P" -p1 < "$ROOT/patches/ctrnative-material-states.patch" # and those read in its files, or that most games use
 cp "$ROOT/native/material_states.py" "$P/tools/"
 mkdir "$P/ds"; cp "$ROOT/nds/include/abi.h" "$ROOT"/nds/third_party/arm-recomp-core/common/*.h "$P/ds/" # what a DS game's code includes
-cp "$ROOT"/native/overrides/*.c "$P/tools/engine_overrides/" # a game's own changes the tools lack (its region's, from another's)
 # the shaders translated ahead only save a wait: the engine translates what is missing as the game runs
 sed -i 's/\(subprocess.run(\[str(translator), str(translated), str(shaders)\], \)check=True)/\1check=False)/' "$P/tools/ctrn.py"
 grep -q 'str(shaders)\], check=False)' "$P/tools/ctrn.py"
