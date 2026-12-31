@@ -21,7 +21,7 @@ final class Settings {
 
   // what the engine takes during a game (patches/ctrnative-game-menu.patch), and what the app itself draws over it
   private static final List<String> LIVE = Arrays.asList("show_fps", "touch", "touch_size", "touch_seen", "scale", "ssaa", "fps",
-      "texture_upscale", "anisotropy", "layout", "swap", "sharpen", "lcd", "scanlines", "stereo", "ds_scale", "ds_smooth", "ds_edges", "ds_wide", "ds_rate");
+      "texture_upscale", "anisotropy", "layout", "swap", "sharpen", "lcd", "scanlines", "stereo", "ds_scale", "ds_smooth", "ds_edges", "ds_wide", "ds_rate", "ds_pixels");
 
   static final class Option {
     final String key, name, over;
@@ -61,6 +61,8 @@ final class Settings {
         "How many times the 3DS's resolution. Higher is sharper and heavier. “Automatic” is 2×, and 1× for a while in scenes too heavy for this device."),
     new Option("ds_scale", "3D resolution (DS)", 0, v("auto", "1", "2", "3", "4"), v("Automatic", "1× (original)", "2×", "3×", "4×"),
         "How many times the DS's resolution, for what a DS game draws in 3D. Higher is sharper and heavier. “Automatic” is 4×; drawn by the processor, 2×, and 1× when that is too heavy for this device."),
+    new Option("ds_pixels", "2D pixels (DS)", 0, v("even", "smooth", "raw"), v("Pixel AA", "Smooth", "Raw"),
+        "How a DS game's 2D is enlarged. “Pixel AA” is sharp, with pixels that all look the same size. “Smooth” blends them: softer. “Raw” does not blend anything, and some pixels come out larger than others."),
     new Option("ds_smooth", "Smooth textures (DS)", 1, NO_YES, OFF_ON,
         "Blends the large squares of the textures of a DS game's 3D. Off shows them as the console did."),
     new Option("ds_edges", "Smooth edges (DS)", 0, NO_YES, OFF_ON,
@@ -207,7 +209,7 @@ final class Settings {
   }
 
   // what a DS game has of them
-  private static final List<String> DS = Arrays.asList("show_fps", "touch", "touch_size", "touch_seen", "pad", "layout", "turn", "sharpen", "ds_scale", "ds_smooth", "ds_edges", "ds_wide", "ds_rate", "ds_gpu");
+  private static final List<String> DS = Arrays.asList("show_fps", "touch", "touch_size", "touch_seen", "pad", "layout", "turn", "ds_pixels", "ds_scale", "ds_smooth", "ds_edges", "ds_wide", "ds_rate", "ds_gpu");
 
   /** The rows shown: the small screen's four only with the custom layout. ds: for a DS game; null: for all games. */
   List<Option> visibleOnes(Boolean ds) {

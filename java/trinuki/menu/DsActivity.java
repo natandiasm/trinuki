@@ -58,7 +58,7 @@ public final class DsActivity extends Activity implements GameMenu.Over, Surface
   private static native long take(int which);                 // of the pictures to show, for the graphics chip; 0: no more
   private static native void giveBack(long picture);
   private static native boolean openGpu(Surface surface);
-  private static native boolean paintGpu(long picture, float[] places, boolean crisp);
+  private static native boolean paintGpu(long picture, float[] places, int filter);
   private static native void closeGpu();
   private static native int finer(ByteBuffer pixels, int which);  // the screen with 3D, finer, of each picture to show: 4 * its scale + 1 for the upper, 2 for the lower; 0: none
   private static native boolean keep();
@@ -95,7 +95,8 @@ public final class DsActivity extends Activity implements GameMenu.Over, Surface
   private volatile boolean gpu;                          // the graphics chip draws the 3D
   private boolean again;                                 // the screens' places changed: the same picture once more
   private volatile RectF upper = new RectF(), lower = new RectF();
-  private volatile boolean crisp;
+  private static final int SMOOTH = 0, RAW = 1, EVEN = 2; // (Gpu::Filter)
+  private volatile int filter;
   private Thread painter;
 
   @Override protected void onCreate(Bundle saved) {
@@ -135,7 +136,8 @@ public final class DsActivity extends Activity implements GameMenu.Over, Surface
   private void over() {
     fps.setVisibility(settings.value("show_fps").equals("on") ? View.VISIBLE : View.GONE);
     pad = Pads.read(settings.raw("pad"));
-    crisp = settings.value("sharpen").equals("on");
+    String pixels = settings.value("ds_pixels");
+    filter = pixels.equals("smooth") ? SMOOTH : pixels.equals("raw") ? RAW : EVEN;
     look = (settings.value("ds_scale").equals("auto") ? 0 : Integer.parseInt(settings.value("ds_scale")))
         | (settings.value("ds_smooth").equals("on") ? 8 : 0) | (settings.value("ds_edges").equals("on") ? 16 : 0) | (settings.value("ds_wide").equals("on") ? 32 : 0)
         | (settings.value("ds_rate").equals("own") ? 0 : Integer.parseInt(settings.value("ds_rate")) / 60 * 64);
@@ -416,7 +418,9 @@ public final class DsActivity extends Activity implements GameMenu.Over, Surface
   }
 
   private void paint(SurfaceHolder holder) {
-    Paint p = new Paint();
+    Paint p = new Paint(), copy = new Paint();
+    copy.setFilterBitmap(false);
+    Bitmap[] larger = new Bitmap[2];
     Rect one = new Rect(0, 0, WIDE, TALL), two = new Rect(0, TALL, WIDE, 2 * TALL);
     Shot now = null;
     boolean open = false;                                // the graphics chip has the surface: only it may draw there
@@ -455,7 +459,7 @@ public final class DsActivity extends Activity implements GameMenu.Over, Surface
         RectF[] both = {up, low};
         for (int i = 0; i < 8; ++i) places[i] = i % 4 == 0 ? both[i / 4].left : i % 4 == 1 ? both[i / 4].top : i % 4 == 2 ? both[i / 4].right : both[i / 4].bottom;
         if (!open) open = openGpu(holder.getSurface());
-        if (open && paintGpu(now.taken, places, crisp)) continue;
+        if (open && paintGpu(now.taken, places, filter)) continue;
         if (open) closeGpu();
         open = false;
         synchronized (drawing) {
@@ -473,7 +477,8 @@ public final class DsActivity extends Activity implements GameMenu.Over, Surface
       }
       if (c == null) continue;
       try {
-        p.setFilterBitmap(!crisp);
+        int how = filter;
+        p.setFilterBitmap(how != RAW);
         c.drawColor(Color.BLACK);
         for (int i = 0; i < 2; ++i) {
           RectF to = i == 0 ? up : low;
@@ -481,12 +486,20 @@ public final class DsActivity extends Activity implements GameMenu.Over, Surface
           boolean better = (now.how & 3) == i + 1;
           // a picture and its place may not be of the same width: the wide view is only for the top screen
           float across = better ? (float) now.fine.getWidth() * TALL / now.fine.getHeight() : WIDE, room = to.width() * TALL / to.height();
-          if (across > room + 1) c.drawBitmap(now.fine, middle(now.fine, room / across), to, p);
-          else {
-            RectF inside = new RectF(to);
-            if (across < room - 1) inside.inset(to.width() * (1 - across / room) / 2, 0);
-            c.drawBitmap(better ? now.fine : now.both, better ? null : i == 0 ? one : two, inside, p);
+          Rect from = across > room + 1 ? middle(now.fine, room / across) : better ? new Rect(0, 0, now.fine.getWidth(), now.fine.getHeight()) : i == 0 ? one : two;
+          RectF inside = new RectF(to);
+          if (across < room - 1) inside.inset(to.width() * (1 - across / room) / 2, 0);
+          Bitmap picture = better ? now.fine : now.both;
+          int times = how == EVEN ? Math.min(8, Math.round(inside.height() / from.height())) : 1;
+          if (times > 1) { // first a whole number of times, with no blending: then only the borders of the pixels blend
+            int w = from.width() * times, h = from.height() * times;
+            if (larger[i] == null || larger[i].getWidth() != w || larger[i].getHeight() != h) larger[i] = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
+            Rect all = new Rect(0, 0, w, h);
+            new Canvas(larger[i]).drawBitmap(picture, from, all, copy);
+            picture = larger[i];
+            from = all;
           }
+          c.drawBitmap(picture, from, inside, p);
         }
       } finally {
         holder.unlockCanvasAndPost(c);

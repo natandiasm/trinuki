@@ -99,9 +99,19 @@ void main() {
 
 const char* const kCopyFragment = R"(
 uniform sampler2D picture;
+uniform vec2 rows;     // the first and the last of this screen: the other one does not leak in
+uniform float larger;  // how many of the window's pixels one of the picture's takes; 0: no borders to look for
 in vec2 uv;
 out vec4 color;
-void main() { color = vec4(texture(picture, uv).rgb, 1); }
+void main() {
+  vec2 size = vec2(textureSize(picture, 0)), at = uv * size;
+  if (larger > 0.0) {
+    vec2 border = floor(at + 0.5);
+    at = border + clamp((at - border) * larger, -0.5, 0.5);
+  }
+  at.y = clamp(at.y, rows.x, rows.y);
+  color = vec4(texture(picture, at / size).rgb, 1);
+}
 )";
 
 const char* const kComposeFragment = R"(
@@ -418,7 +428,7 @@ void Gpu::compose(const GpuPicture& p) {
   glActiveTexture(GL_TEXTURE0);
 }
 
-bool Gpu::draw(const GpuPicture& p, const float* places, bool crisp, int wide, int tall, bool show) {
+bool Gpu::draw(const GpuPicture& p, const float* places, int filter, int wide, int tall, bool show) {
   if (!context_ || !p.layers) return false;
   const Layers& l = *p.layers;
   ++turn_;
@@ -459,11 +469,13 @@ bool Gpu::draw(const GpuPicture& p, const float* places, bool crisp, int wide, i
       left += off, right -= off;
     }
     glBindTexture(GL_TEXTURE_2D, finer ? target_.out : layer_[4]);
-    const GLint filter = crisp ? GL_NEAREST : GL_LINEAR;
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filter), glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filter);
+    const GLint near = filter == Raw ? GL_NEAREST : GL_LINEAR;
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, near), glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, near);
     glUniform4f(place(copy_, "to"), left * 2 / float(wide) - 1, 1 - top * 2 / float(tall), right * 2 / float(wide) - 1, 1 - bottom * 2 / float(tall));
-    const float half = crisp ? 0 : .5f / 384;  // the other screen does not leak in
-    glUniform4f(place(copy_, "from"), cut, finer ? 0 : i ? .5f + half : 0, 1 - cut, finer || i ? 1 : .5f - half);
+    const float rows = finer ? 192.f * p.scale : 192, first = finer || !i ? 0 : rows;
+    glUniform2f(place(copy_, "rows"), first + .5f, first + rows - .5f);
+    glUniform1f(place(copy_, "larger"), filter == Even ? std::max(1.f, (bottom - top) / rows) : 0);
+    glUniform4f(place(copy_, "from"), cut, finer || !i ? 0 : .5f, 1 - cut, finer || i ? 1 : .5f);
     glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
   }
   if (const GLenum wrong = glGetError(); wrong != GL_NO_ERROR) {

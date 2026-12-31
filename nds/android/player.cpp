@@ -175,14 +175,14 @@ JNIEXPORT jboolean JNICALL Java_trinuki_menu_DsActivity_openGpu(JNIEnv* env, jcl
 #endif
 }
 
-JNIEXPORT jboolean JNICALL Java_trinuki_menu_DsActivity_paintGpu(JNIEnv* env, jclass, jlong taken, jfloatArray places, jboolean crisp) {
+JNIEXPORT jboolean JNICALL Java_trinuki_menu_DsActivity_paintGpu(JNIEnv* env, jclass, jlong taken, jfloatArray places, jint filter) {
   float at[8] = {};
   env->GetFloatArrayRegion(places, 0, 8, at);
   int wide = 256, tall = 384;
 #ifdef __ANDROID__
   wide = ANativeWindow_getWidth(window), tall = ANativeWindow_getHeight(window);
 #endif
-  return gpu.draw(**reinterpret_cast<std::shared_ptr<const ds::GpuPicture>*>(taken), at, crisp, wide, tall);
+  return gpu.draw(**reinterpret_cast<std::shared_ptr<const ds::GpuPicture>*>(taken), at, filter, wide, tall);
 }
 
 JNIEXPORT void JNICALL Java_trinuki_menu_DsActivity_closeGpu(JNIEnv*, jclass) {

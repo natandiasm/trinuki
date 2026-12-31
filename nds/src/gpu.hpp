@@ -70,11 +70,14 @@ extern std::array<std::shared_ptr<GpuPicture>, 4> gpu_pictures;  // `solid_views
 // All of it from one thread
 class Gpu {
  public:
+  // how a picture is enlarged to its place: blended; its pixels as they are; or those, with only their borders blended,
+  // so that all look of the same size at any size of the place
+  enum Filter { Smooth, Raw, Even };
   ~Gpu() { close(); }
   bool open(void* window);  // an ANativeWindow; null: no window, for a test
   void close();
   // where the two screens go: left, top, right, bottom of the upper, then of the lower; nothing: 0, 0, 0, 0
-  bool draw(const GpuPicture& p, const float* places, bool crisp, int wide, int tall, bool show = true);
+  bool draw(const GpuPicture& p, const float* places, int filter, int wide, int tall, bool show = true);
 
  private:
   struct Target { unsigned frame = 0, bare = 0, color = 0, marks = 0, depth = 0, out_frame = 0, out = 0; int wide = 0, tall = 0, out_wide = 0, out_tall = 0; };
