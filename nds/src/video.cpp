@@ -73,14 +73,16 @@ struct Engine {
     const uint16_t c = r[4 + n];
     const uint16_t* m = r + 0x10 + (n - 2) * 8;
     const uint32_t size = c >> 14;
-    const uint32_t wide = kind < 2 ? 128u << size : size == 0 ? 128 : size == 1 ? 256 : 512, tall = kind < 2 ? wide : size == 0 ? 128 : size == 3 ? 512 : 256;
+    const uint32_t wide = kind == 4 ? 512u << (size & 1) : kind < 2 ? 128u << size : size == 0 ? 128 : size == 1 ? 256 : 512, tall = kind == 4 ? 1024u >> (size & 1) : kind < 2 ? wide : size == 0 ? 128 : size == 3 ? 512 : 256;
     const uint32_t chars = tiles(c), map = kind < 2 ? screens(c) : (c >> 8 & 31) * 0x4000;
     int32_t px = reference[e][n - 2][0], py = reference[e][n - 2][1];
     for (uint32_t x = 0; x < 256; ++x, px += int16_t(m[0]), py += int16_t(m[2])) {
       uint32_t ux = uint32_t(px >> 8), uy = uint32_t(py >> 8);
       if (c & 0x2000) ux &= wide - 1, uy &= tall - 1;
       else if (ux >= wide || uy >= tall) continue;
-      if (kind == 3) {
+      if (kind == 4) {  // the whole of the four large banks
+        if (const uint8_t i = fetch<uint8_t>(kVram + uy * wide + ux)) out[x] = color(i);
+      } else if (kind == 3) {
         const uint16_t v = background<uint16_t>(map + (uy * wide + ux) * 2);
         if (v & kSolid) out[x] = v;
       } else if (kind == 2) {
@@ -181,9 +183,9 @@ struct Engine {
   void layers(int y, Line& out) const {
     if (control & 0x80) return out.fill(0xFFFF);
     // the kind of the third and the fourth background, by mode: 1 text, 2 turned, 3 extended
-    static constexpr uint8_t kThird[8] = {1, 1, 2, 1, 2, 3, 0, 0}, kFourth[8] = {1, 2, 2, 3, 3, 3, 0, 0};
+    static constexpr uint8_t kThird[8] = {1, 1, 2, 1, 2, 3, 4, 0}, kFourth[8] = {1, 2, 2, 3, 3, 3, 0, 0};
     const uint32_t mode = control & 7;
-    if (mode >= 6) say_once("the background mode %u is not drawn yet", mode);
+    if (mode == 7) say_once("the background mode %u is not drawn yet", mode);
     Line drawn[4], figures{};
     std::array<uint8_t, 256> order{}, sheer{}, opacity{}, allowed;
     std::array<bool, 256> cut{};
@@ -200,9 +202,10 @@ struct Engine {
         }
         continue;
       }
-      const uint8_t kind = n < 2 ? 1 : n == 2 ? kThird[mode] : kFourth[mode];
+      const uint8_t kind = n < 2 ? (mode == 6 ? 0 : 1) : n == 2 ? kThird[mode] : kFourth[mode];
       if (kind == 1) text(n, y, drawn[n]);
       if (kind == 2) turned(n, 0, drawn[n]);
+      if (kind == 4) turned(n, 4, drawn[n]);
       if (kind == 3) turned(n, !(r[4 + n] & 0x80) ? 1 : r[4 + n] & 4 ? 3 : 2, drawn[n]);
     }
     if (control & 0x1000) sprites(y, figures, order, sheer, cut);

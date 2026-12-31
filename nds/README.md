@@ -18,7 +18,7 @@ ninja -C build-nds
 
 Both processors, memory, timers, DMA, the cartridge, the 2D screens, the 3D part, buttons, touch and clock.
 
-Missing: sound, saves written to disk, saves of a size other than 8 KB, the wireless, the microphone, mosaic, the large bitmap background, a picture
+Missing: sound, saves written to disk, saves of a size other than 8 KB, the wireless, the microphone, mosaic, a picture
 behind the 3D, smoothed edges, and joining the app.
 
 ## Where it comes from
