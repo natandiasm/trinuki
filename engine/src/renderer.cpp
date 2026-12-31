@@ -3117,6 +3117,7 @@ void Renderer::submit(const std::vector<Surface*>& back) {
   {
     Timed t{stats_.submit_buffers};
     make_room(arena_, 16);
+    if (made_bytes_) vertices_.finish(); // they read the arena, which may move now
     arena_.resize(align_up(static_cast<uint32_t>(arena_.size()), 16), 0); // the whole buffer written: Dawn clears it first otherwise
     arena = empty_buffer(gpu_, arena_.size(), wgpu::BufferUsage::Storage | wgpu::BufferUsage::Index);
     if (!luts_buffer_) {
