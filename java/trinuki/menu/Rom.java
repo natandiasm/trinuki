@@ -19,6 +19,10 @@ final class Rom {
   boolean ds; // a Nintendo DS cartridge (.nds), for the engine of nds/
   Bitmap icon; // 48x48 drawn four times as large, pixel by pixel; null when the ROM has none
 
+  /** The console it is for: as on its tag, and in full. */
+  String console() { return ds ? "DS" : "3DS"; }
+  String consoleName() { return ds ? "Nintendo DS" : "Nintendo 3DS"; }
+
   static Rom read(FileChannel f) throws IOException {
     ByteBuffer h = chunk(f, 0, 0x200);
     if (h != null && !magic(h, 0x100, "NCSD") && Import.isDs(h)) return readDs(f, h);

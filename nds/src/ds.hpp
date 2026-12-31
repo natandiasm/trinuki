@@ -29,6 +29,7 @@ struct Rom {
 };
 std::optional<Rom> load_rom(const std::filesystem::path& path, std::string& why);
 std::string sha256(std::span<const uint8_t> bytes);
+std::vector<uint8_t> read_file(const std::filesystem::path&);  // empty when it cannot be read
 
 // ---- instructions one after another (code.cpp)
 struct Code {

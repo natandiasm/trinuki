@@ -80,7 +80,7 @@ final class HomePage extends Page {
       if (i < games.size()) {
         Game j = games.get(i);
         boolean ready = j.ready();
-        it = new Item(r, j.rom.title, () -> openGame(j), (c, q, f, a) -> tile(c, q, j, ready, a));
+        it = new Item(r, j.rom.title + ", " + j.rom.consoleName(), () -> openGame(j), (c, q, f, a) -> tile(c, q, j, ready, a));
         it.twoTaps = true;
       } else if (i == games.size()) {
         it = new Item(r, "Add game", t.owner::chooseRom, (c, q, f, a) -> {
@@ -138,6 +138,8 @@ final class HomePage extends Page {
     d.keycap(c, q, k, pressed);
     RectF m = new RectF(q.left + k, q.top + k - 2, q.right - k, q.bottom - k - 2);
     d.icon(c, j, m);
+    float tag = Math.max(24, q.width() * .15f);
+    d.console(c, j, m.left - tag * .3f, m.top + tag * .2f, tag);
     Work ta = Work.current();
     if (ta != null && !ta.ended && j.name.equals(ta.game)) d.bar(c, new RectF(m.left - 6, m.bottom - 12, m.right + 6, m.bottom + 12), ta.part(), ta.part() < 0 ? t.stripe() : 0);
     else if (!ready) { // still to be prepared
@@ -166,9 +168,9 @@ final class HomePage extends Page {
     Item it = item();
     String name = j != null ? j.rom.title : it.name, under;
     Work ta = Work.current();
-    if (j == null) under = it.name.equals("Add game") ? "A .3ds, .cia, .3dsx and others" : "";
+    if (j == null) under = it.name.equals("Add game") ? "DS and 3DS games: .nds, .3ds, .cia, .3dsx and others" : "";
     else if (ta != null && !ta.ended && j.name.equals(ta.game)) under = Texts.status(ta);
-    else under = (j.ready() ? "Ready to play" : "Needs preparing") + (j.rom.publisher.isEmpty() ? "" : "  ·  " + j.rom.publisher);
+    else under = j.rom.console() + "  ·  " + (j.ready() ? "Ready to play" : "Needs preparing") + (j.rom.publisher.isEmpty() ? "" : "  ·  " + j.rom.publisher);
     float wide = Math.min(620, x1 - x0 - 760);
     RectF b = new RectF(x0 + 40, 630, x0 + 40 + wide, 710);
     d.box(c, new RectF(b.left, b.top + 3, b.right, b.bottom + 3), 24, 0x30000020);

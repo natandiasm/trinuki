@@ -23,12 +23,13 @@ std::string sha256(std::span<const uint8_t> bytes) {
       w[i] = w[i - 16] + w[i - 7] + (std::rotr(w[i - 15], 7) ^ std::rotr(w[i - 15], 18) ^ (w[i - 15] >> 3)) +
              (std::rotr(w[i - 2], 17) ^ std::rotr(w[i - 2], 19) ^ (w[i - 2] >> 10));
     std::copy(h, h + 8, s);
+    // the eight take turns: none of them is moved
     for (int i = 0; i < 64; ++i) {
-      const uint32_t a = s[7] + (std::rotr(s[4], 6) ^ std::rotr(s[4], 11) ^ std::rotr(s[4], 25)) + ((s[4] & s[5]) ^ (~s[4] & s[6])) + k[i] + w[i];
-      const uint32_t b = (std::rotr(s[0], 2) ^ std::rotr(s[0], 13) ^ std::rotr(s[0], 22)) + ((s[0] & s[1]) ^ (s[0] & s[2]) ^ (s[1] & s[2]));
-      std::copy_backward(s, s + 7, s + 8);
-      s[4] += a;
-      s[0] = a + b;
+      const auto v = [&](int n) -> uint32_t& { return s[(n - i) & 7]; };
+      const uint32_t e = v(4), x = v(0);
+      v(7) += (std::rotr(e, 6) ^ std::rotr(e, 11) ^ std::rotr(e, 25)) + ((e & v(5)) ^ (~e & v(6))) + k[i] + w[i];
+      v(3) += v(7);
+      v(7) += (std::rotr(x, 2) ^ std::rotr(x, 13) ^ std::rotr(x, 22)) + ((x & v(1)) ^ (x & v(2)) ^ (v(1) & v(2)));
     }
     for (int i = 0; i < 8; ++i) h[i] += s[i];
   };
@@ -47,14 +48,23 @@ std::string sha256(std::span<const uint8_t> bytes) {
   return text;
 }
 
+std::vector<uint8_t> read_file(const std::filesystem::path& path) {
+  std::ifstream in(path, std::ios::binary | std::ios::ate);
+  if (!in) return {};
+  std::vector<uint8_t> all(size_t(std::max<std::streamoff>(0, in.tellg())));
+  in.seekg(0);
+  in.read(reinterpret_cast<char*>(all.data()), std::streamsize(all.size()));
+  all.resize(size_t(in.gcount()));
+  return all;
+}
+
 std::optional<Rom> load_rom(const std::filesystem::path& path, std::string& why) {
-  std::ifstream in(path, std::ios::binary);
-  if (!in) {
+  if (!std::ifstream(path)) {
     why = "the file cannot be opened";
     return {};
   }
   Rom rom;
-  rom.file.assign(std::istreambuf_iterator<char>(in), {});
+  rom.file = read_file(path);
   const auto word = [&](size_t at) {
     uint32_t v;
     std::memcpy(&v, rom.file.data() + at, 4);

@@ -260,6 +260,17 @@ final class Art {
     c.restore();
   }
 
+  /** The console a game is for, on a tag whose left middle is there: DS blue, 3DS red. */
+  void console(Canvas c, Game j, float x, float y, float tall) {
+    String s = j.rom.console();
+    float wide = measure(s, tall * .66f, true) + tall * .8f;
+    RectF q = new RectF(x, y - tall / 2, x + wide, y + tall / 2);
+    box(c, q, tall * .36f, 0xFFFFFFFF);
+    q.inset(tall * .08f, tall * .08f);
+    box(c, q, tall * .3f, j.rom.ds ? 0xFF2468B4 : 0xFFC93A3A);
+    text(c, s, q.centerX(), y + tall * .235f, tall * .66f, 0xFFFFFFFF, true, CENTERED, 0);
+  }
+
   /** A bar that fills; share under 0: a stripe going by (momento). */
   void bar(Canvas c, RectF q, float part, float moment) {
     float radius = q.height() / 2;

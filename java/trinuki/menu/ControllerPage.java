@@ -100,8 +100,8 @@ final class ControllerPage extends Page {
     paintItems(c, false);
     RectF b = new RectF(x0 + 40, 560, x1 - 40, 634);
     d.gradient(c, b, 22, 0xF5FFFFFF, 0xF0F1F1F5);
-    d.paragraph(c, learning >= 0 ? "Press the button of your gamepad that should be the 3DS's " + Pads.NAMES[learning] + "."
-        : "The 3DS's buttons and the gamepad's that do them, for every game. The sticks and the D-pad stay as they are.",
+    d.paragraph(c, learning >= 0 ? "Press the button of your gamepad that should be the console's " + Pads.NAMES[learning] + "."
+        : "The console's buttons and the gamepad's that do them, for every game. The sticks and the D-pad stay as they are.",
         b.left + 26, b.top + 20, b.width() - 52, 23, Art.INK, false, 0, 1);
   }
 }

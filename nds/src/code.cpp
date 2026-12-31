@@ -1,6 +1,5 @@
 // What of memory is code: from where it is entered, along every way it can take.
 #include <algorithm>
-#include <map>
 #include <set>
 
 #include "arm_decode.h"
@@ -18,7 +17,11 @@ bool is_exception_load(const Instr& i) { return i.op == IrOp::LDM && i.block.s_b
 Code find_code(const Reader& memory, uint32_t start, bool thumb) {
   constexpr uint32_t kLongest = 0x4000, kFar = 0x800;  // bytes; how far beyond the rest a branch still stays inside
   const uint32_t step = thumb ? 2 : 4;
-  std::map<uint32_t, Instr> found;
+  // by how far from the start: the place in `read` of what was read there, plus one
+  static thread_local std::vector<uint16_t> places;
+  static thread_local std::vector<Instr> read;
+  places.assign(kLongest, 0), read.clear();
+  const auto found = [&](uint32_t pc) -> const Instr* { return pc - start < kLongest && places[pc - start] ? &read[places[pc - start] - 1u] : nullptr; };
   std::set<uint32_t> ahead{start}, entries{start}, calls, literals;
   uint32_t top = start;
   bool whole = true;
@@ -30,7 +33,7 @@ Code find_code(const Reader& memory, uint32_t start, bool thumb) {
       calls.insert(pc | (thumb ? 1 : 0));
       continue;
     }
-    while (!found.count(pc)) {
+    while (!found(pc)) {
       const uint8_t* p = pc - start < kLongest ? memory(pc) : nullptr;
       if (!p) {
         whole = false;
@@ -40,8 +43,8 @@ Code find_code(const Reader& memory, uint32_t start, bool thumb) {
       const Instr i = thumb ? armv4t::ThumbDecoder::decode(uint16_t(raw), pc) : armv4t::ArmDecoder::decode(raw, pc);
       if (i.is_undefined || i.op == IrOp::Undefined) whole = false;
       // the first one is kept whatever it is, so that there is something to run
-      if (!whole && (i.is_undefined || i.op == IrOp::Undefined) && !found.empty()) break;
-      found.emplace(pc, i);
+      if (!whole && (i.is_undefined || i.op == IrOp::Undefined) && !read.empty()) break;
+      read.push_back(i), places[pc - start] = uint16_t(read.size());
       const uint32_t next = pc + step;
       top = std::max(top, next);
       const bool always = i.cond == Cond::AL;
@@ -60,8 +63,8 @@ Code find_code(const Reader& memory, uint32_t start, bool thumb) {
           calls.insert(i.branch_target | 1), entries.insert(next);
           break;
         case IrOp::BL_suffix:
-          if (const auto before = found.find(pc - 2); before != found.end() && before->second.op == IrOp::BL_prefix) {
-            const uint32_t target = before->second.branch_target + i.swi_imm;
+          if (const Instr* before = found(pc - 2); before && before->op == IrOp::BL_prefix) {
+            const uint32_t target = before->branch_target + i.swi_imm;
             calls.insert(i.branch_exchange ? target & ~3u : target | 1);
           }
           entries.insert(next);
@@ -93,9 +96,11 @@ Code find_code(const Reader& memory, uint32_t start, bool thumb) {
 
   Code code;
   code.start = start, code.end = start, code.thumb = thumb, code.whole = whole;
-  for (auto& [pc, i] : found) code.instructions.push_back(i), code.end = std::max(code.end, pc + step);
+  code.instructions.reserve(read.size());
+  for (uint32_t pc = start; pc < top; pc += step)
+    if (const Instr* i = found(pc)) code.instructions.push_back(*i), code.end = pc + step;
   for (uint32_t e : entries)
-    if (found.count(e)) code.entries.push_back(e);
+    if (found(e)) code.entries.push_back(e);
   code.calls.assign(calls.begin(), calls.end());
   code.literals.assign(literals.begin(), literals.end());
   return code;

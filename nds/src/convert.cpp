@@ -144,6 +144,12 @@ void lean(std::string& out, const std::string& text, const Instr& i, bool plain)
   for (const auto& line : kept) out += line, out += '\n';
 }
 
+// they are in order
+bool has(const Code& code, uint32_t pc) {
+  const auto at = std::lower_bound(code.instructions.begin(), code.instructions.end(), pc, [](const Instr& i, uint32_t v) { return i.pc < v; });
+  return at != code.instructions.end() && at->pc == pc;
+}
+
 std::string hex(uint32_t v) {
   char text[16];
   std::snprintf(text, sizeof text, "0x%08Xu", v);
@@ -244,8 +250,7 @@ Converted write_code(const std::string& rom_sha256, const std::vector<Seen>& see
       for (size_t i : it->second)
         if (pieces[i].code.end >= code.end && same(pieces[i], code.start, bytes)) {
           for (uint32_t e : entries)
-            if (std::any_of(pieces[i].code.instructions.begin(), pieces[i].code.instructions.end(), [e](const Instr& x) { return x.pc == e; }))
-              pieces[i].entries.insert(e);
+            if (has(pieces[i].code, e)) pieces[i].entries.insert(e);
           return false;
         }
     Piece p{core, std::move(code), std::move(bytes), {entries.begin(), entries.end()}};
@@ -255,9 +260,9 @@ Converted write_code(const std::string& rom_sha256, const std::vector<Seen>& see
   };
 
   std::vector<std::tuple<int, uint32_t, bool>> ahead;  // core, address with bit 0, whether it is only a guess
-  const auto follow = [&](int core, const Code& code, bool guess) {
-    for (uint32_t c : code.calls) ahead.emplace_back(core, c, guess);
-    for (uint32_t w : code.literals)
+  const auto follow = [&](int core, const std::vector<uint32_t>& calls, const std::vector<uint32_t>& literals, bool guess) {
+    for (uint32_t c : calls) ahead.emplace_back(core, c, guess);
+    for (uint32_t w : literals)
       if (w & 1 || !(w & 3)) ahead.emplace_back(core, w, true);
   };
 
@@ -271,9 +276,9 @@ Converted write_code(const std::string& rom_sha256, const std::vector<Seen>& see
     code.end = s->start + uint32_t(s->bytes.size());
     std::vector<uint32_t> entries = code.entries;
     for (uint32_t e : s->entries)
-      if (std::any_of(code.instructions.begin(), code.instructions.end(), [e](const Instr& x) { return x.pc == e; })) entries.push_back(e);
-    const Code copy = code;
-    if (add(s->core, std::move(code), s->bytes, entries)) follow(s->core, copy, false);
+      if (has(code, e)) entries.push_back(e);
+    const auto calls = code.calls, literals = code.literals;
+    if (add(s->core, std::move(code), s->bytes, entries)) follow(s->core, calls, literals, false);
   }
 
   // main memory is both processors': a word there may be of either, and what it points to is of who runs the code around it
@@ -312,13 +317,14 @@ Converted write_code(const std::string& rom_sha256, const std::vector<Seen>& see
     Code code = find_code([core = core](uint32_t a) { return code_at(core, a); }, at & ~1u, at & 1);
     if (code.instructions.empty() || code.instructions[0].is_undefined) continue;
     std::vector<uint8_t> bytes;
+    bytes.reserve(code.end - code.start);
     for (uint32_t a = code.start; a < code.end; ++a) {
       const uint8_t* p = code_at(core, a);
       bytes.push_back(p ? *p : 0);
     }
     if (!credible(code, bytes) || (guess && !plausible(code))) continue;
-    const Code copy = code;
-    if (add(core, std::move(code), std::move(bytes), copy.entries)) follow(core, copy, guess);
+    const auto calls = code.calls, literals = code.literals, entries = code.entries;
+    if (add(core, std::move(code), std::move(bytes), entries)) follow(core, calls, literals, guess);
   }
 
   std::filesystem::create_directories(folder);

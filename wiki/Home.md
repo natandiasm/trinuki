@@ -1,6 +1,6 @@
 # Trinuki
 
-Trinuki turns 3DS games you own into native Android apps, on the phone itself. It is not an emulator, and you don't need
+Trinuki turns 3DS and DS games you own into native Android apps, on the phone itself. It is not an emulator, and you don't need
 a PC.
 
 - [[Games]]: which games were tried, on which version, and how fast they ran

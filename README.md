@@ -4,15 +4,16 @@
 
 <h1 align="center">Trinuki</h1>
 
-<p align="center"><b>Play your 3DS games on Android as native apps.</b></p>
+<p align="center"><b>Play your 3DS and DS games on Android as native apps.</b></p>
 
 Trinuki is an unofficial Android port of [ctrnative](https://github.com/zeranemesis/ctrnative), by zeranemesis. Add a
 game you own, and your phone converts it into native code and runs it. It is not an emulator, and you don't need a PC.
 
 ctrnative does the hard part: it is the project that turns 3DS games into native programs. Trinuki brings the whole
-process to the phone, with a menu, touch controls and controller support.
+process to the phone, with a menu, touch controls and controller support. Nintendo DS games have [a converter and an
+engine of their own](nds/README.md), made for Trinuki.
 
-> **Experimental.** Expect bugs, and not every game works.
+> **Experimental.** Expect bugs, and not every game works. DS games are the newest part, and the least tested.
 > The [wiki](https://github.com/natandiasm/trinuki/wiki) lists the games tried and how they ran. You can
 > [add your test](https://github.com/natandiasm/trinuki/wiki/Contributing) too.
 
@@ -37,9 +38,9 @@ process to the phone, with a menu, touch controls and controller support.
 ## Features
 
 - **Everything on the phone.** Add a ROM, wait while it is converted, play. Each game is converted only once.
-- **A menu like the 3DS's.** Each game has its own page to start it, manage its saves (export, import, delete) and change
+- **A menu like the 3DS's.** Each game has a tag with its console (DS or 3DS), and has its own page to start it, manage its saves (export, import, delete) and change
   its settings. You can also put a game on the phone's home screen.
-- **Touch controls**, hidden while a controller is connected. Move them anywhere on the screen, change their size and visibility, or hide them with one tap. The 3DS's bottom screen is touched directly.
+- **Touch controls**, hidden while a controller is connected. Move them anywhere on the screen, change their size and visibility, or hide them with one tap. The bottom screen is touched directly.
 - **A menu over the game**, with Android's Back button: resolution, frame rate, screen layout, filters and touch controls change while you play.
 - **Controllers** over Bluetooth or USB, detected and mapped on their own. Any button can be changed in Settings.
 - **Smoother motion.** Aims for 60 FPS, or more if the phone and its display can. The game's own speed never changes, and
@@ -47,7 +48,7 @@ process to the phone, with a menu, touch controls and controller support.
 - **Screen layouts:** like a 3DS, side by side, large top screen, top screen only, or your own.
 - **Ponpoko, its own graphics engine.** Draws the 3DS's graphics on the phone's GPU, keeping what it learns about each game so
   that it runs smoother the next time. It is based on picanative.
-- **Nintendo DS games (experimental).** `.nds` files are converted too, by [an engine of their own](nds/README.md), with both screens, sound and saves.
+- **Nintendo DS games (experimental).** Both screens, 3D, sound, touch and saves. No wireless or microphone, and the graphics settings are for 3DS games only.
 - **Graphics settings:** internal resolution, anti-aliasing, FPS counter and more, for all games or for just one.
 
 ## Requirements
@@ -67,7 +68,9 @@ More memory makes converting a game faster. A phone short of it compiles one fil
 Add cartridge dumps, installable games and homebrew just as they are, also when compressed by Azahar or inside a `.zip`;
 `.7z` and `.rar` have to be extracted first. Trinuki comes with no keys: if your game is encrypted, the app asks for the
 keys file of your own console (`aes_keys.txt`, and `seeddb.bin` for some games) and keeps it on your phone only. Updates,
-DLC and DS or DSi games are not supported.
+DLC and games for the DSi alone are not supported.
+
+DS games are `.nds` files, also inside a `.zip`.
 
 ## Installing
 
@@ -77,11 +80,12 @@ DLC and DS or DSi games are not supported.
 
 ## How it works
 
-1. **Translate.** The game's code, made for the 3DS's processor, is turned into C.
+1. **Translate.** The game's code, made for the console's processor, is turned into C.
 2. **Compile.** A compiler running on the phone turns that C into a native ARM64 library.
-3. **Shaders.** The game's graphics programs are translated ahead of time when possible, otherwise while playing.
+3. **Shaders** (3DS only). The game's graphics programs are translated ahead of time when possible, otherwise while playing.
 4. **Run.** The engine loads the library and the game runs as native code.
-5. **Learn.** If a game reaches code that was not translated yet, only what changed is rebuilt.
+5. **Learn.** If a game reaches code that was not translated yet, only what changed is rebuilt. A DS game keeps running
+   meanwhile, slower there, and is rebuilt when you prepare it again.
 
 ## Technical details
 
@@ -91,6 +95,7 @@ DLC and DS or DSi games are not supported.
 | `libmain.so` | the host, built from ctrnative's source plus `patches/` (a crash at startup, frame rate, known pipelines, controllers, fast cores) |
 | `libSDL3.so` | SDL, the official APK's |
 | `lib3dsrecomp.so` | [3dsrecomp](https://github.com/zeranemesis/3dsrecomp), branch `multi-jeux` plus `patches/`, built for ARM64 |
+| `libdsrecomp.so`, `libtrinuki_ds.so` | the Nintendo DS converter and engine, built from `nds/` |
 | `libclang.so`, `liblld.so`, `libzig.so` | clang and lld 21, as bundled in Zig 0.16, called through `native/launcher.c` |
 | `libpython.so` | CPython 3.14 for Android (Chaquopy) |
 | `libpn_shaders.so` | shader translator that calls the one already inside the engine |

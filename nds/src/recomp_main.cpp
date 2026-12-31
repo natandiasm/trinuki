@@ -4,7 +4,6 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
-#include <iterator>
 #include <mutex>
 #include <set>
 #include <thread>
@@ -29,10 +28,9 @@ unsigned at_once() {
 }
 
 std::string hash_of(const fs::path& file, const std::string& how) {
-  std::ifstream in(file, std::ios::binary);
-  std::string all{std::istreambuf_iterator<char>(in), {}};
-  all += how;
-  return ds::sha256({reinterpret_cast<const uint8_t*>(all.data()), all.size()}).substr(0, 32);
+  std::vector<uint8_t> all = ds::read_file(file);
+  all.insert(all.end(), how.begin(), how.end());
+  return ds::sha256(all).substr(0, 32);
 }
 
 }  // namespace
@@ -114,7 +112,12 @@ int main(int argc, char** argv) {
           failed = true;
           break;
         }
-        fs::rename(part, object);
+        std::error_code wrong;
+        fs::rename(part, object, wrong);
+        if (wrong) {
+          failed = true;
+          break;
+        }
         std::printf("compiled %s\n", missing[i].source.filename().c_str());
       }
     });

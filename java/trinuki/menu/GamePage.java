@@ -91,7 +91,8 @@ final class GamePage extends Page {
     float k = side * .14f;
     d.keycap(c, q, side * .15f, false);
     d.icon(c, j, new RectF(q.left + k, q.top + k - 3, q.right - k, q.bottom - k - 3));
+    d.console(c, j, q.left + k - 14, q.top + k + 2, 40);
     float tall = d.paragraph(c, j.rom.title, middle - wide / 2, y + side + 28, wide, 38, Art.INK, true, Art.CENTERED, 2);
-    d.text(c, j.rom.publisher, middle, y + side + 28 + tall + 30, 25, Art.GREY, false, Art.CENTERED, wide);
+    d.text(c, j.rom.consoleName() + (j.rom.publisher.isEmpty() ? "" : "  ·  " + j.rom.publisher), middle, y + side + 28 + tall + 30, 25, Art.GREY, false, Art.CENTERED, wide);
   }
 }

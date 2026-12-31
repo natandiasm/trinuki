@@ -8,8 +8,6 @@
 #include <cstdio>
 #include <cstring>
 #include <ctime>
-#include <fstream>
-#include <iterator>
 #include <set>
 
 #include "ds.hpp"
@@ -68,8 +66,7 @@ JNIEXPORT jstring JNICALL Java_trinuki_menu_DsActivity_open(JNIEnv* env, jclass,
   static std::optional<ds::Rom> game;  // the engine reads it as it goes
   game = ds::load_rom(text(env, rom), why);
   if (!game) return no(why);
-  std::ifstream in(save_path, std::ios::binary);
-  if (in) ds::save.assign(std::istreambuf_iterator<char>(in), {});
+  ds::save = ds::read_file(save_path);
   ds::reset(*game);
   ds::set_clock(clock);
   void* library = dlopen(text(env, module).c_str(), RTLD_NOW);
