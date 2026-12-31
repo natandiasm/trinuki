@@ -21,9 +21,9 @@ ninja -C build-nds
 
 ## What works
 
-Both processors, memory, timers, DMA, the cartridge, the 2D screens, the 3D part, sound, saves of any size, buttons, touch and clock.
+Both processors, memory, timers, DMA, the cartridge, the 2D screens, the 3D part, sound, saves of any size, buttons, touch, microphone and clock.
 
-Missing: the wireless, the microphone, and sharper or smoother 3D when a game shows it on both screens by turns. Games for the DSi alone do not run.
+Missing: the wireless, and sharper or smoother 3D when a game shows it on both screens by turns. Games for the DSi alone do not run.
 
 ## Where it comes from
 

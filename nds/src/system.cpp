@@ -52,7 +52,9 @@ struct Dma {
 bool dma_busy;
 int64_t frames;
 
+}  // namespace
 int64_t clock_now() { return running < 0 ? now : running == Arm9 ? core_time(Arm9) / 2 : core_time(Arm7); }
+namespace {
 
 void look_for_interrupts(int core) {
   if (interrupts[core].pending()) cut_slice(running);

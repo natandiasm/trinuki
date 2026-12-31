@@ -61,6 +61,36 @@ uint8_t answer, save_answer;
 bool save_unlocked;
 uint16_t touch_value;
 
+// ---- the microphone, read through the touch screen's chip; how loud is a matter of the power's
+constexpr int64_t kSecond = 33513982;
+std::vector<int16_t> heard;
+int64_t heard_since;          // when the first of them is
+bool heard_enough;            // there is some to go on with: it comes in lumps
+int64_t asked_since, asked_last;
+int asked;                    // how often, in this second
+bool listening;
+Wire power_wire;
+uint8_t power_registers[8];
+
+uint16_t microphone() {
+  const int64_t now = clock_now();
+  if (now - asked_since >= kSecond) listening = asked >= 200, asked_since = now, asked = 0;
+  ++asked, asked_last = now;
+  if (asked >= 200) listening = true;  // (once in a while is not listening)
+  const size_t at = size_t(std::max<int64_t>(0, now - heard_since) * kHeardRate / kSecond);
+  if (!heard_enough || at >= heard.size()) return 0x800;
+  const int loud = heard[at] * (1 << (power_registers[3] & 3)) / 32;
+  return uint16_t(std::clamp(0x800 + loud, 0, 0xFFF));
+}
+
+uint8_t power_byte(uint8_t in) {
+  if (power_wire.at++ == 0) return power_wire.command = in, uint8_t(0);
+  uint8_t& its = power_registers[power_wire.command & 7];
+  if (power_wire.command & 0x80) return (power_wire.command & 7) == 1 ? 0 : its;  // 1: the battery is full
+  its = in;
+  return 0;
+}
+
 uint8_t flash_byte(uint8_t in) {
   Wire& w = flash;
   const int n = w.at++;
@@ -87,6 +117,7 @@ uint8_t touch_byte(uint8_t in) {
       case 5: touch_value = pressed ? uint16_t(touch_x * 16) : 0; break;
       case 3: touch_value = pressed ? 0x200 : 0; break;
       case 4: touch_value = pressed ? 0x400 : 0xFFF; break;
+      case 6: touch_value = microphone(); break;
       default: touch_value = 0xFFF;
     }
     touch.at = 0;
@@ -207,6 +238,8 @@ void devices_reset(const Rom& rom) {
   flash = touch = saver = {};
   touch_x = touch_y = -1, touch_value = 0xFFF, save_unlocked = false;
   watch = {};
+  heard.clear(), heard_since = asked_since = asked_last = asked = 0, heard_enough = listening = false;
+  power_wire = {}, std::memset(power_registers, 0, sizeof power_registers);
   save_address = save.empty() ? 0 : save.size() <= 0x200 ? 1 : save.size() <= 0x10000 ? 2 : 3;
   make_firmware();
 }
@@ -224,6 +257,20 @@ void devices_boot(uint8_t* main) {
 }
 
 void set_touch(int x, int y) { touch_x = x, touch_y = y; }
+bool listens() { return listening && clock_now() - asked_last < 2 * kSecond; }
+void hear(std::span<const int16_t> sound) {
+  const int64_t now = clock_now();
+  // those whose time went by
+  const size_t past = size_t(std::max<int64_t>(0, now - heard_since) * kHeardRate / kSecond);
+  if (!heard_enough || past >= heard.size()) {
+    if (heard_enough) heard.clear();
+    heard_enough = false, heard_since = now;
+  } else heard.erase(heard.begin(), heard.begin() + long(past)), heard_since += int64_t(past) * kSecond / kHeardRate;
+  heard.insert(heard.end(), sound.begin(), sound.end());
+  constexpr size_t kLate = kHeardRate / 8, kEnough = kHeardRate / 30;
+  if (heard.size() > kLate) heard.erase(heard.begin(), heard.end() - long(kEnough));  // what is old is of no use
+  if (!heard_enough && heard.size() >= kEnough) heard_enough = true;
+}
 bool touched() { return touch_x >= 0; }
 void set_clock(int64_t seconds_since_2000) { seconds = seconds_since_2000; }
 
@@ -265,8 +312,8 @@ uint8_t save_read() { return save_answer; }
 void wire_write(uint16_t control, uint8_t value) {
   if (!(control & 0x8000)) return;
   const int device = control >> 8 & 3;
-  answer = device == 1 ? flash_byte(value) : device == 2 ? touch_byte(value) : 0;
-  if (!(control & 0x800)) flash.at = 0;
+  answer = device == 1 ? flash_byte(value) : device == 2 ? touch_byte(value) : device == 0 ? power_byte(value) : 0;
+  if (!(control & 0x800)) flash.at = power_wire.at = 0;
 }
 uint8_t wire_read() { return answer; }
 

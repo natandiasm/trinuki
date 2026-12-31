@@ -144,6 +144,10 @@ void devices_reset(const Rom& rom);
 void devices_boot(uint8_t* main);
 void set_touch(int x, int y);  // on the lower screen; -1: not touched
 bool touched();
+constexpr int kHeardRate = 16000;
+void hear(std::span<const int16_t> sound);  // what the microphone takes, one channel; it is used as the game's time goes by
+bool listens();                             // the game has been asking for it
+int64_t clock_now();                        // cycles at 33.5 MHz
 void set_clock(int64_t seconds_since_2000);
 uint32_t card_status();
 void card_command_byte(uint32_t at, uint8_t value);

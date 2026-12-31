@@ -1,9 +1,11 @@
 package trinuki.menu;
 
+import android.Manifest;
 import android.annotation.TargetApi;
 import android.app.Activity;
 import android.content.Intent;
 import android.content.pm.ActivityInfo;
+import android.content.pm.PackageManager;
 import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.Color;
@@ -13,7 +15,9 @@ import android.graphics.RectF;
 import android.graphics.Typeface;
 import android.media.AudioAttributes;
 import android.media.AudioFormat;
+import android.media.AudioRecord;
 import android.media.AudioTrack;
+import android.media.MediaRecorder;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
@@ -46,7 +50,7 @@ import java.util.TimeZone;
 // A DS game on the screen: the engine of nds/ gives a picture and its sound at a time; here they are shown and played, and
 // the buttons and the touch screen told. One thread runs the game, at the pace its sound is played; another draws.
 public final class DsActivity extends Activity implements GameMenu.Over, SurfaceHolder.Callback {
-  private static final int WIDE = 256, TALL = 192, RATE = 32768;
+  private static final int WIDE = 256, TALL = 192, RATE = 32768, HEARD = 16000;
   private static final double PICTURES = 33513982.0 / 560190; // a second: the console's own
 
   static { System.loadLibrary("trinuki_ds"); }
@@ -61,6 +65,8 @@ public final class DsActivity extends Activity implements GameMenu.Over, Surface
   private static native boolean paintGpu(long picture, float[] places, int filter);
   private static native void closeGpu();
   private static native int finer(ByteBuffer pixels, int which);  // the screen with 3D, finer, of each picture to show: 4 * its scale + 1 for the upper, 2 for the lower; 0: none
+  private static native boolean listens();                   // the game asks for the microphone
+  private static native void hear(short[] sound, int n);
   private static native boolean keep();
 
   private static final Object ENGINE = new Object(); // held by whoever calls it
@@ -97,6 +103,9 @@ public final class DsActivity extends Activity implements GameMenu.Over, Surface
   private volatile RectF upper = new RectF(), lower = new RectF();
   private static final int SMOOTH = 0, RAW = 1, EVEN = 2; // (Gpu::Filter)
   private volatile int filter;
+  private volatile boolean microphone;                   // it may be used, says the setting
+  private volatile boolean listening;                    // and it is
+  private boolean askedForIt;                            // the player, once each time the game is started
   private Thread painter;
 
   @Override protected void onCreate(Bundle saved) {
@@ -136,6 +145,7 @@ public final class DsActivity extends Activity implements GameMenu.Over, Surface
   private void over() {
     fps.setVisibility(settings.value("show_fps").equals("on") ? View.VISIBLE : View.GONE);
     pad = Pads.read(settings.raw("pad"));
+    microphone = settings.value("ds_mic").equals("on");
     String pixels = settings.value("ds_pixels");
     filter = pixels.equals("smooth") ? SMOOTH : pixels.equals("raw") ? RAW : EVEN;
     look = (settings.value("ds_scale").equals("auto") ? 0 : Integer.parseInt(settings.value("ds_scale")))
@@ -320,10 +330,17 @@ public final class DsActivity extends Activity implements GameMenu.Over, Surface
       if (now - since >= 1_000_000_000L) {
         String rate = Math.round((painted - count) * 1e9 / (now - since)) + " FPS";
         main.post(() -> fps.setText(rate));
+        boolean listen;
+        synchronized (ENGINE) {
+          listen = microphone && listens();
+        }
+        if (listen && !listening) main.post(this::listen);
+        else if (!listen) listening = false;
         since = now;
         count = painted;
       }
     }
+    listening = false;
     if (sound != null) {
       sound.pause();
       sound.flush();
@@ -370,6 +387,31 @@ public final class DsActivity extends Activity implements GameMenu.Over, Surface
       android.util.Log.w("Trinuki", "no sound", e);
       return null;
     }
+  }
+
+  /** The microphone on, for as long as `listening` says. The first time, Android asks the player. */
+  private void listen() {
+    if (listening || !playing) return;
+    if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+      if (!askedForIt) requestPermissions(new String[] {Manifest.permission.RECORD_AUDIO}, 0); // the game holds still meanwhile
+      askedForIt = true;
+      return;
+    }
+    listening = true;
+    new Thread(() -> {
+      AudioRecord from = null;
+      try {
+        int least = AudioRecord.getMinBufferSize(HEARD, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT);
+        from = new AudioRecord(MediaRecorder.AudioSource.MIC, HEARD, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, Math.max(least, HEARD * 2 / 10));
+        from.startRecording();
+        short[] some = new short[HEARD / 100];
+        for (int n; listening && (n = from.read(some, 0, some.length)) > 0;) hear(some, n);
+      } catch (RuntimeException e) { // another app has it, or there is none: the game hears silence
+        android.util.Log.w("Trinuki", "no microphone", e);
+      } finally {
+        if (from != null) from.release();
+      }
+    }, "ds microphone").start();
   }
 
   // how long each picture takes, told to Android: it raises the processor's speed as needed, no more. Less than

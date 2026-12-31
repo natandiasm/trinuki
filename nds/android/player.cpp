@@ -37,6 +37,10 @@ struct Painted {     // since the last line of the log, by the graphics chip
   double drawing = 0, waiting = 0, chip = 0;
 } painted;
 int slow_chip_seconds;
+struct {            // from the microphone's thread
+  std::mutex its;
+  std::vector<int16_t> sound;
+} taken_in;
 #ifdef __ANDROID__
 ANativeWindow* window;
 #endif
@@ -122,6 +126,10 @@ JNIEXPORT jint JNICALL Java_trinuki_menu_DsActivity_picture(JNIEnv* env, jclass,
   };
   const auto before = Clock::now();
   const double worked_before = worked();
+  {
+    const std::lock_guard<std::mutex> hold(taken_in.its);
+    if (!taken_in.sound.empty()) ds::hear(taken_in.sound), taken_in.sound.clear();
+  }
   ds::run_frame(picture);
   const auto now = Clock::now();
   std::memcpy(env->GetDirectBufferAddress(pixels), &picture, sizeof picture);
@@ -185,6 +193,16 @@ JNIEXPORT void JNICALL Java_trinuki_menu_DsActivity_look(JNIEnv*, jclass, jint s
   std::fprintf(stderr, "ds: 3D at %dx%s by the %s, textures %s, edges %s, %s, %d pictures a second%s\n", gpu ? ds::gpu_scale : shown, by_itself ? " (automatic)" : "", gpu ? "graphics chip" : "processor", smooth ? "smooth" : "as they are",
                edges ? "smooth" : "as they are", wide ? "16:9" : "4:3", 60 * std::max(1, ds::pictures_each),
                ds::pictures_each ? ", with pictures in between" : "");
+}
+
+// Whether the game asks for the microphone; what it takes, from a thread of its own
+JNIEXPORT jboolean JNICALL Java_trinuki_menu_DsActivity_listens(JNIEnv*, jclass) { return ds::listens(); }
+JNIEXPORT void JNICALL Java_trinuki_menu_DsActivity_hear(JNIEnv* env, jclass, jshortArray sound, jint n) {
+  const std::lock_guard<std::mutex> hold(taken_in.its);
+  if (taken_in.sound.size() > size_t(ds::kHeardRate)) taken_in.sound.clear();  // the game holds still
+  const size_t before = taken_in.sound.size();
+  taken_in.sound.resize(before + size_t(n));
+  env->GetShortArrayRegion(sound, 0, n, taken_in.sound.data() + before);
 }
 
 // The last picture with its 3D as it is shown; `which`: of the ones in between, the last being the game's own. 0: none
