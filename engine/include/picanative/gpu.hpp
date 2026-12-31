@@ -63,7 +63,20 @@ public:
       return later([to = *to, layout = *layout, extent = *extent, held = copy(data, size)](const wgpu::Queue& queue) { queue.WriteTexture(&to, held.data(), held.size(), &layout, &extent); });
     settle(), queue_.WriteTexture(to, data, size, layout, extent);
   }
-  template <typename Mode, typename F> wgpu::Future OnSubmittedWorkDone(Mode mode, F&& done) { return settle(), queue_.OnSubmittedWorkDone(mode, std::forward<F>(done)); }
+  template <typename Mode, typename F> wgpu::Future OnSubmittedWorkDone(Mode mode, F&& done) {
+    settle();
+    return alone([&] { return queue_.OnSubmittedWorkDone(mode, std::forward<F>(done)); });
+  }
+  // what makes or looks at one of Dawn's events of the queue (a buffer's MapAsync, a wait), done while the thread does
+  // nothing with the device: such an event, its work come to an end on the thread as another asked after it, was let go
+  // twice (the crashes of v0.1.122 and v0.1.141)
+  template <typename F> auto alone(F&& ask) {
+    if (!threads_) return ask();
+    const std::lock_guard held(running_);
+    return ask();
+  }
+  // a future waited for so, between the thread's works: `most` nanoseconds at most
+  bool wait(const wgpu::Instance& instance, const wgpu::Future& future, uint64_t most);
   // `ask` (true or false) while the thread does nothing with the device; false at once if it is at work. Dawn's events of the
   // queue, asked after on one thread while the other's work came to them, were let go twice (a crash, v0.1.122)
   template <typename F> bool between(F&& ask) {

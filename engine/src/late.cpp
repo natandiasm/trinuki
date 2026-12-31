@@ -233,7 +233,7 @@ bool Renderer::cut(uint32_t address, uint32_t size) {
     };
     if (d.address < address) keep(d.address, address);
     if (address + size < end) keep(address + size, end);
-    if (d.buffer) gpu_.instance.WaitAny(d.mapped, 0);
+    if (d.buffer) gpu_.queue.alone([&] { return gpu_.instance.WaitAny(d.mapped, 0); });
     if (on_pending) {
       for (size_t k = told; k < left.size(); ++k) on_pending(left[k].address, left[k].size, true); // first: never without
       on_pending(d.address, d.size, false);

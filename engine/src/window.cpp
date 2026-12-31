@@ -1211,8 +1211,8 @@ int pn_window_shot(pn_window* w, const pn_screen screens[2], const char* path) {
   const wgpu::CommandBuffer commands = encoder.Finish();
   g.queue.Submit(1, &commands), g.queue.settle();
   bool mapped = false;
-  gpu::wait(g, back.MapAsync(wgpu::MapMode::Read, 0, bd.size, wgpu::CallbackMode::WaitAnyOnly,
-                             [&](wgpu::MapAsyncStatus status, wgpu::StringView) { mapped = status == wgpu::MapAsyncStatus::Success; }));
+  gpu::wait(g, g.queue.alone([&] { return back.MapAsync(wgpu::MapMode::Read, 0, bd.size, wgpu::CallbackMode::WaitAnyOnly,
+                             [&](wgpu::MapAsyncStatus status, wgpu::StringView) { mapped = status == wgpu::MapAsyncStatus::Success; }); }));
   if (!mapped) return 0;
   const auto* bytes = static_cast<const uint8_t*>(back.GetConstMappedRange(0, bd.size));
   // the target's order: a window's surface is often BGRA

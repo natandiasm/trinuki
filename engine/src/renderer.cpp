@@ -1916,7 +1916,7 @@ size_t Renderer::warm_some(size_t count) {
       const wgpu::CommandEncoder encoder = gpu_.device.CreateCommandEncoder();
       const wgpu::CommandBuffer nothing = encoder.Finish();
       gpu_.queue.Submit(1, &nothing);
-      gpu_.device.Tick();
+      gpu_.queue.alone([&] { gpu_.device.Tick(); });
     }
   }
   ahead_ = false;
@@ -2783,7 +2783,7 @@ void Renderer::start_clock(size_t draws) {
   if (clock_ && clock_->recording) return; // submits one after the other, for a tenth of a second
   const auto now = std::chrono::steady_clock::now();
   if (clock_ && clock_->mapped.id) { // the last one told first
-    if (gpu_.instance.WaitAny(clock_->mapped, 0) != wgpu::WaitStatus::Success) return;
+    if (!gpu_.queue.alone([&] { return gpu_.instance.WaitAny(clock_->mapped, 0) == wgpu::WaitStatus::Success; })) return;
     Clock& c = *clock_;
     c.mapped = {};
     if (const auto* t = static_cast<const uint64_t*>(c.read.GetConstMappedRange(0, Clock::kPasses * 16))) {
@@ -3200,10 +3200,10 @@ void Renderer::submit(const std::vector<Surface*>& back) {
   if (!readbacks.empty()) gpu_.queue.settle();
   for (Readback& rb : readbacks) {
     bool mapped = false;
-    gpu::wait(gpu_, rb.buffer.MapAsync(wgpu::MapMode::Read, 0, rb.size, wgpu::CallbackMode::WaitAnyOnly,
+    gpu::wait(gpu_, gpu_.queue.alone([&] { return rb.buffer.MapAsync(wgpu::MapMode::Read, 0, rb.size, wgpu::CallbackMode::WaitAnyOnly,
                                       [&](wgpu::MapAsyncStatus status, wgpu::StringView) {
                                         mapped = status == wgpu::MapAsyncStatus::Success;
-                                      }));
+                                      }); }));
     if (!mapped) continue;
     const auto* bytes = static_cast<const uint8_t*>(rb.buffer.GetConstMappedRange(0, rb.size));
     store(*rb.surface, std::vector<uint8_t>(bytes, bytes + rb.size));
@@ -3330,7 +3330,7 @@ void Renderer::state_replaced() {
   submit({}); // the draws recorded, into surfaces nothing reads any more
   for (Delivery& d : deliveries_) {
     if (d.buffer) {
-      gpu_.instance.WaitAny(d.mapped, UINT64_MAX);
+      gpu_.queue.wait(gpu_.instance, d.mapped, UINT64_MAX);
       d.buffer.Unmap();
     }
     if (on_pending) on_pending(d.address, d.size, false);
@@ -3883,8 +3883,8 @@ wgpu::Buffer Renderer::read_back_buffer(const wgpu::CommandEncoder& encoder, con
 
 wgpu::Future Renderer::start_reading(const wgpu::Buffer& buffer, uint64_t size) {
   gpu_.queue.settle(); // mapped when what is with the driver is done, which has to be all that writes it
-  return buffer.MapAsync(wgpu::MapMode::Read, 0, size, wgpu::CallbackMode::WaitAnyOnly,
-                         [](wgpu::MapAsyncStatus, wgpu::StringView) {});
+  return gpu_.queue.alone([&] { return buffer.MapAsync(wgpu::MapMode::Read, 0, size, wgpu::CallbackMode::WaitAnyOnly,
+                                                     [](wgpu::MapAsyncStatus, wgpu::StringView) {}); });
 }
 
 bool Renderer::drop(uint32_t address, uint32_t size) {
@@ -3922,7 +3922,7 @@ void Renderer::deliver(uint32_t address, uint32_t size) {
       gpu_.queue.Submit(1, &commands);
       d.mapped = start_reading(d.buffer, whole);
     }
-    gpu_.instance.WaitAny(d.mapped, UINT64_MAX);
+    gpu_.queue.wait(gpu_.instance, d.mapped, UINT64_MAX);
     waited.reset();
     waited_for(d.address, stats_.wait - before);
     if (const auto* bytes = static_cast<const uint8_t*>(d.buffer.GetConstMappedRange(0, (d.size + 3) & ~3u))) {

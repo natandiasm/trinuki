@@ -77,9 +77,7 @@ void store_cached(const void* key, size_t key_size, const void* value, size_t va
 
 } // namespace
 
-bool wait(Context& context, wgpu::Future future) {
-  return context.instance.WaitAny(future, UINT64_MAX) == wgpu::WaitStatus::Success;
-}
+bool wait(Context& context, wgpu::Future future) { return context.queue.wait(context.instance, future, UINT64_MAX); }
 
 bool create(Context& context, std::string& error, wgpu::BackendType backend) {
   const std::array features{wgpu::InstanceFeatureName::TimedWaitAny};
@@ -280,6 +278,17 @@ void Queue::run() {
   }
 }
 
+bool Queue::wait(const wgpu::Instance& instance, const wgpu::Future& future, uint64_t most) {
+  if (!threads_) return instance.WaitAny(future, most) == wgpu::WaitStatus::Success;
+  const auto from = std::chrono::steady_clock::now();
+  for (int turn = 0;; ++turn) {
+    if (alone([&] { return instance.WaitAny(future, 0) == wgpu::WaitStatus::Success; })) return true;
+    if (most != UINT64_MAX && std::chrono::steady_clock::now() - from >= std::chrono::nanoseconds(most)) return false;
+    if (turn < 20) std::this_thread::yield();
+    else std::this_thread::sleep_for(std::chrono::microseconds(100));
+  }
+}
+
 std::vector<uint8_t> read_back(Context& context, const wgpu::Buffer& buffer, uint64_t size) {
   wgpu::BufferDescriptor descriptor{};
   descriptor.size = (size + 3) & ~uint64_t{3};
@@ -291,10 +300,10 @@ std::vector<uint8_t> read_back(Context& context, const wgpu::Buffer& buffer, uin
   context.queue.Submit(1, &commands), context.queue.settle();
   std::vector<uint8_t> out(size);
   bool mapped = false;
-  wait(context, staging.MapAsync(wgpu::MapMode::Read, 0, descriptor.size, wgpu::CallbackMode::WaitAnyOnly,
-                                 [&](wgpu::MapAsyncStatus status, wgpu::StringView) {
-                                   mapped = status == wgpu::MapAsyncStatus::Success;
-                                 }));
+  wait(context, context.queue.alone([&] {
+         return staging.MapAsync(wgpu::MapMode::Read, 0, descriptor.size, wgpu::CallbackMode::WaitAnyOnly,
+                                 [&](wgpu::MapAsyncStatus status, wgpu::StringView) { mapped = status == wgpu::MapAsyncStatus::Success; });
+       }));
   if (mapped) {
     std::memcpy(out.data(), staging.GetConstMappedRange(0, descriptor.size), size);
     staging.Unmap();
