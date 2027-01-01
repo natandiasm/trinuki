@@ -60,6 +60,11 @@ jobs:
             out/Trinuki-arm64.apk
             out/version.txt
           if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: symbols
+          path: out/symbols/
+          retention-days: 7
 
   release:
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'

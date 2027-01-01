@@ -164,4 +164,5 @@ fi
   --out "$OUT/Trinuki-arm64.apk" "$A/aligned.apk"
 "$BT/apksigner" verify --print-certs "$OUT/Trinuki-arm64.apk" | head -2
 echo "$VERSION" > "$OUT/version.txt"
+mkdir -p "$OUT/symbols"; cp "$H/build/libmain.so" "$OUT/symbols/"; [ -f "$STAGE/engine/build/libpicanative_engine.so" ] && cp "$STAGE/engine/build/libpicanative_engine.so" "$OUT/symbols/" # test builds: their places named
 ls -lh "$OUT"

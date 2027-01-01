@@ -18,7 +18,10 @@ pn_engine* pn_create(pn_map_fn map, void* user, char* error, uint32_t error_size
   return pn_create_ex(map, user, 0, error, error_size);
 }
 
+extern "C++" { namespace picanative { void start_sampler(); } } // sampler.cpp (PN_SAMPLE)
+
 pn_engine* pn_create_ex(pn_map_fn map, void* user, uint32_t flags, char* error, uint32_t error_size) {
+  picanative::start_sampler();
   auto engine = std::make_unique<pn_engine>(map, user);
   std::string message;
   if (!gpu::create(engine->gpu, message)) {
