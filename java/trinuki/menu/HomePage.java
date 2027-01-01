@@ -54,13 +54,16 @@ final class HomePage extends Page {
     toolStep(new RectF(x0 + 14, 62, x0 + 176, 146), "Shared settings", () -> t.open(new SettingsPage(t, null)),
         (c, r, f, a) -> d.drawGlyph(c, Art.Glyph.HOUSE, r.centerX() + 2, r.centerY(), 74, Art.ICON));
     float middle = (x0 + x1) / 2;
-    badge(middle - 150, "Add game", Art.Glyph.PLUS, Art.GREEN, t.owner::chooseRom);
-    badge(middle, "Saves of the selected game", Art.Glyph.CARD, Art.ORANGE, () -> {
+    Cloud cloud = Cloud.of(t.owner);
+    float at = middle - (cloud.available() ? 225 : 150);
+    badge(at, "Add game", Art.Glyph.PLUS, Art.GREEN, t.owner::chooseRom);
+    badge(at + 150, "Saves of the selected game", Art.Glyph.CARD, Art.ORANGE, () -> {
       Game j = fromMenu();
       if (j == null) Dialog.notice(t, "No games yet", "Add a game to see its saves.");
       else t.open(new SavesPage(t, j));
     });
-    badge(middle + 150, "Help", Art.Glyph.HELP, Art.BLUE, () -> t.open(new HelpPage(t)));
+    if (cloud.available()) cloudBadge(cloud, at + 300);
+    badge(at + (cloud.available() ? 450 : 300), "Help", Art.Glyph.HELP, cloud.available() ? Art.SLATE : Art.BLUE, () -> t.open(new HelpPage(t)));
     int n = lines();
     toolStep(new RectF(x1 - 190, 62, x1 - 104, 146), "Larger tiles", () -> zoom(-1),
         (c, r, f, a) -> d.drawGlyph(c, Art.Glyph.FEWER_TILES, r.centerX(), r.centerY(), 56, n > 1 ? Art.ICON : 0xFFC3CBDA));
@@ -133,6 +136,16 @@ final class HomePage extends Page {
     items.add(new Item(new RectF(x - 46, 60, x + 46, 148), name, does, (c, q, focused, a) -> d.badge(c, f, q.centerX(), q.centerY(), a ? 62 : 68, color)));
   }
 
+  private void cloudBadge(Cloud cloud, float x) {
+    items.add(new Item(new RectF(x - 46, 60, x + 46, 148), CLOUD, () -> t.open(new CloudPage(t)), (c, q, focused, a) -> {
+      float side = a ? 62 : 68;
+      if (cloud.connected()) d.badge(c, Art.Glyph.CLOUD, q.centerX(), q.centerY(), side, Art.BLUE);
+      else d.badgeCalling(c, Art.Glyph.CLOUD, q.centerX(), q.centerY(), side, Art.BLUE, t.owner.remember(CloudPage.SEEN, "").isEmpty() ? t.pulse() : 0);
+    }));
+  }
+
+  private static final String CLOUD = "Cloud save";
+
   private void tile(Canvas c, RectF q, Game j, boolean ready, boolean pressed) {
     float k = q.width() * .17f;
     d.keycap(c, q, k, pressed);
@@ -160,13 +173,20 @@ final class HomePage extends Page {
     paintItems(c, true);
     c.restore();
     paintItems(c, false);
+    for (Item i : items) // over the cursor's corners
+      if (i.name.equals(CLOUD) && !Cloud.of(t.owner).connected()) {
+        RectF s = new RectF(i.r.centerX() + 13, 54, i.r.centerX() + 93, 84);
+        d.box(c, new RectF(s.left - 3, s.top - 3, s.right + 3, s.bottom + 3), 18, 0xFFFFFFFF);
+        d.box(c, s, 15, Art.BLUE);
+        d.text(c, "Set up", s.centerX(), 76, 20, 0xFFFFFFFF, true, Art.CENTERED, 0);
+      }
 
     // the name of what is chosen, in a bubble
     Game j = current();
     Item it = item();
     String name = j != null ? j.rom.title : it.name, under;
     Work ta = Work.current();
-    if (j == null) under = it.name.equals("Add game") ? "A .3ds, .cia, .3dsx and others" : "";
+    if (j == null) under = it.name.equals("Add game") ? "A .3ds, .cia, .3dsx and others" : !it.name.equals(CLOUD) ? "" : Cloud.of(t.owner).connected() ? "Connected" : "Your saves are only on this phone";
     else if (ta != null && !ta.ended && j.name.equals(ta.game)) under = Texts.status(ta);
     else under = (j.ready() ? "Ready to play" : "Needs preparing") + (j.rom.publisher.isEmpty() ? "" : "  ·  " + j.rom.publisher);
     float wide = Math.min(620, x1 - x0 - 760);

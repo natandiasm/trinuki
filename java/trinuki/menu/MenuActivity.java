@@ -44,6 +44,7 @@ import java.util.regex.Pattern;
 // The engine, at the game's end, starts the app again: this menu, on that game's page.
 public final class MenuActivity extends Activity {
   static final String GAME = "trinuki.menu.GAME"; // extra: the page of that game
+  static final String CLOUD = "trinuki.menu.CLOUD"; // extra: the Cloud save page, after a sign-in
   private static final int OPEN_ROM = 1, WRITE_ZIP = 2, OPEN_ZIP = 3, WRITE_REPORT = 4, OPEN_KEYS = 5;
   private static final int LEARN_IN_A_ROW = 12; // stops learnt in a row before the player is asked
   private static final long THANKS_AFTER = 60 * 60 * 3; // frames: about three minutes played before the thanks
@@ -89,6 +90,11 @@ public final class MenuActivity extends Activity {
 
   // a shortcut's game: only the name of a game that is there
   private void openRequested(Intent i) {
+    if (i != null && i.hasExtra(CLOUD)) {
+      i.removeExtra(CLOUD);
+      view.replace(new CloudPage(view));
+      return;
+    }
     String name = i == null ? null : i.getStringExtra(GAME);
     if (name == null) return;
     i.removeExtra(GAME);
@@ -106,15 +112,18 @@ public final class MenuActivity extends Activity {
     visible = true;
     view.requestFocus();
     Work.listen(this::moved);
+    Cloud.of(this).listen(this::cloudMoved);
     clock();
     backFromGame();
     moved();
+    cloudMoved();
   }
 
   @Override protected void onPause() {
     super.onPause();
     visible = false;
     Work.listen(null);
+    Cloud.of(this).listen(null);
     handler.removeCallbacksAndMessages(null);
   }
 
@@ -152,6 +161,32 @@ public final class MenuActivity extends Activity {
     } catch (android.content.ActivityNotFoundException e) {
       Dialog.notice(view, "No browser", "This device has no app to open links. The address is " + url);
     }
+  }
+
+  // ---- cloud save ----
+
+  void signIn() {
+    Intent i = Cloud.of(this).signIn();
+    // a browser itself, not an app that takes this site's links; where there is none of the kind, whatever opens it
+    Intent browser = new Intent(i);
+    browser.setSelector(new Intent(Intent.ACTION_VIEW, Uri.fromParts("https", "", null)).addCategory(Intent.CATEGORY_BROWSABLE));
+    for (Intent one : new Intent[] {browser, i}) {
+      try {
+        startActivity(one);
+        return;
+      } catch (ActivityNotFoundException e) {
+        // the next one
+      }
+    }
+    Dialog.notice(view, "No browser", "Dropbox's sign-in page opens in a browser, and this device has none.");
+  }
+
+  private void cloudMoved() {
+    if (!visible) return;
+    if (view.page() instanceof CloudPage) view.page().moved();
+    String problem = Cloud.of(this).problem();
+    if (problem != null) Dialog.notice(view, "Cloud save", problem);
+    view.invalidate();
   }
 
   private SharedPreferences notes() { return getSharedPreferences("menu", MODE_PRIVATE); }

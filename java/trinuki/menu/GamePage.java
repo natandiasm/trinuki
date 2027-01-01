@@ -49,7 +49,7 @@ final class GamePage extends Page {
     else if (ready) button(x, 0, l, "Start", "Play the game", Art.Glyph.PLAY, Art.GREEN, () -> t.owner.startGame(j));
     else button(x, 0, l, "Prepare", "Only the first time. Takes a few minutes", Art.Glyph.WRENCH, Art.ORANGE, () -> t.owner.prepare(j));
     button(x, 1, l, "Saves", saves, Art.Glyph.CARD, Art.BLUE, () -> t.open(new SavesPage(t, j)));
-    button(x, 2, l, "Settings", settings, Art.Glyph.GEAR, 0xFF7C8494, () -> t.open(new SettingsPage(t, j)));
+    button(x, 2, l, "Settings", settings, Art.Glyph.GEAR, Art.SLATE, () -> t.open(new SettingsPage(t, j)));
     hints.add(new Hint('A', "Select", () -> item().does.run()));
     hints.add(new Hint('B', "Back", this::back));
     hints.add(new Hint('X', "Add shortcut", () -> t.owner.createShortcut(j)));

@@ -59,7 +59,7 @@ final class DropboxTest {
     server.start();
     String host = "http://127.0.0.1:" + server.getAddress().getPort();
     try {
-      for (Test t : new Test[] {DropboxTest::signInPieces, DropboxTest::codeBecomesTokens, DropboxTest::metadata, DropboxTest::upload, DropboxTest::uploadRefused,
+      for (Test t : new Test[] {DropboxTest::signInPieces, DropboxTest::backFromTheBrowser, DropboxTest::codeBecomesTokens, DropboxTest::metadata, DropboxTest::upload, DropboxTest::uploadRefused,
           DropboxTest::uploadTooLarge, DropboxTest::download, DropboxTest::downloadCutShort, DropboxTest::tokenAboutToExpire, DropboxTest::tokenRefused,
           DropboxTest::accessRevoked, DropboxTest::busy, DropboxTest::list, DropboxTest::account, DropboxTest::revoke, DropboxTest::strangeAnswers}) {
         asked.clear();
@@ -85,6 +85,26 @@ final class DropboxTest {
     String header = Dropbox.headerJson(new JSONObject().put("path", "/é日\u007f"));
     assert header.contains("\\u00e9\\u65e5\\u007f") && header.chars().allMatch(c -> c < 0x7f) : header;
     assert new JSONObject(header).getString("path").equals("/é日\u007f");
+  }
+
+  private static void backFromTheBrowser() {
+    String back = "db-appkey://2/token?";
+    Dropbox.Return r = Dropbox.returned(back + "code=a%2Bb&state=st", "st", 1000, 2000);
+    assert r.code.equals("a+b") && r.problem == null;
+    // the player said no, and took too long
+    r = Dropbox.returned(back + "error=access_denied&error_description=The+user+chose+not+to&state=st", "st", 1000, 2000);
+    assert r.code == null && r.problem.isEmpty() : "no is no failure";
+    r = Dropbox.returned(back + "error=server_error&state=st", "st", 1000, 2000);
+    assert r.code == null && !r.problem.isEmpty();
+    r = Dropbox.returned(back + "code=x&state=st", "st", 1000, 1001 + 15 * 60_000);
+    assert r.code == null && !r.problem.isEmpty();
+    r = Dropbox.returned(back + "state=st", "st", 1000, 2000);
+    assert r.code == null && !r.problem.isEmpty();
+    // not an answer to what this app asked: as if it never came
+    for (String uri : new String[] {null, "", "db-appkey://2/token", back + "code=x", back + "code=x&state=", back + "code=x&state=other", back + "code=x&state=%", back + "error=access_denied"})
+      assert Dropbox.returned(uri, "st", 1000, 2000) == null : uri;
+    assert Dropbox.returned(back + "code=x&state=null", null, 0, 2000) == null : "nothing was asked";
+    assert Dropbox.returned(back + "code=x&state=", "", 0, 2000) == null;
   }
 
   private static void codeBecomesTokens() throws IOException {

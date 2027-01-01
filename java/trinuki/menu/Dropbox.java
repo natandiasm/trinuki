@@ -15,6 +15,7 @@ import java.io.OutputStream;
 import java.net.HttpRetryException;
 import java.net.HttpURLConnection;
 import java.net.URL;
+import java.net.URLDecoder;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
@@ -32,6 +33,7 @@ import java.util.Locale;
 final class Dropbox {
   static final long LARGEST = 150L << 20; // what one upload takes
   private static final int CONNECT = 10_000, READ = 30_000, LONGEST_WAIT = 30_000;
+  private static final long LONGEST_SIGN_IN = 15 * 60_000;
   private static final long EARLY = 5 * 60_000; // a token is renewed this long before it ends
 
   /** A file in the app's folder. */
@@ -78,6 +80,12 @@ final class Dropbox {
     void keep(String access, long expires);
   }
 
+  /** What the browser brought back of a sign-in. */
+  static final class Return {
+    String code;    // for exchange; null: no access
+    String problem; // then, what to say; empty: the player said no
+  }
+
   private final String key, api, content;
   private final Tokens tokens;
 
@@ -89,6 +97,9 @@ final class Dropbox {
     this.api = api;
     this.content = content;
   }
+
+  /** The same Dropbox, with another account. */
+  Dropbox with(Tokens others) { return new Dropbox(key, others, api, content); }
 
   // ---- signing in
 
@@ -111,6 +122,34 @@ final class Dropbox {
   static String authorizeUrl(String key, String challenge, String state, String redirect) {
     return "https://www.dropbox.com/oauth2/authorize?" + form("client_id", key, "response_type", "code", "code_challenge", challenge,
         "code_challenge_method", "S256", "token_access_type", "offline", "state", state, "redirect_uri", redirect);
+  }
+
+  /** The address that page sent the browser to, for the sign-in begun with that state at that time. Any app may send one: null, not ours. */
+  static Return returned(String uri, String state, long since, long now) {
+    if (uri == null || state == null || state.isEmpty()) return null;
+    String code = null, error = null, its = null;
+    try {
+      for (String field : uri.substring(uri.indexOf('?') + 1).split("&")) {
+        int at = field.indexOf('=');
+        if (at < 0) continue;
+        String value = URLDecoder.decode(field.substring(at + 1), "UTF-8");
+        switch (field.substring(0, at)) {
+          case "code": code = value; break;
+          case "error": error = value; break;
+          case "state": its = value; break;
+          default: break;
+        }
+      }
+    } catch (IllegalArgumentException | java.io.UnsupportedEncodingException e) {
+      return null;
+    }
+    if (!state.equals(its)) return null;
+    Return r = new Return();
+    if ("access_denied".equals(error)) r.problem = "";
+    else if (now - since > LONGEST_SIGN_IN) r.problem = "The sign-in took too long. Try again.";
+    else if (error != null || code == null || code.isEmpty()) r.problem = "Dropbox did not finish the sign-in. Try again.";
+    else r.code = code;
+    return r;
   }
 
   /** The code that page gave, for tokens: the lasting one is returned, the other one kept. */
