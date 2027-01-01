@@ -13,6 +13,7 @@ import java.io.OutputStream;
 import java.io.RandomAccessFile;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.StandardCopyOption;
 import java.security.DigestInputStream;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
@@ -123,7 +124,7 @@ final class SaveFiles {
 
   private static String inside(File folder, File f) { return f.getPath().substring(folder.getPath().length() + 1); }
 
-  private static List<File> cloudFiles(File saves) {
+  static List<File> cloudFiles(File saves) {
     List<File> files = new ArrayList<>();
     for (String folder : CLOUD_FOLDERS) files.addAll(walk(new File(saves, folder)));
     return files;
@@ -203,12 +204,32 @@ final class SaveFiles {
     List<File> files = walk(saves);
     if (files.isEmpty()) return null;
     if (!folder.isDirectory() && !folder.mkdirs()) throw new IOException("could not create the backups folder");
-    File zip = new File(folder, new SimpleDateFormat("yyyy-MM-dd-HHmmss-SSS", Locale.ROOT).format(new Date()) + ".zip"), part = new File(zip.getPath() + ".part");
+    File zip = newBackup(folder), part = new File(zip.getPath() + ".part");
     exportZip(saves, name, title, files, false, new FileOutputStream(part));
     if (!part.renameTo(zip)) throw new IOException("could not write the backup");
+    fewBackups(game);
+    return zip;
+  }
+
+  /** A zip of this game's saves, already looked through, moved among its backups. */
+  static void keepBackup(File game, File zip) throws IOException {
+    File folder = new File(game, "backups");
+    if (!folder.isDirectory() && !folder.mkdirs()) throw new IOException("could not create the backups folder");
+    File kept = newBackup(folder), part = new File(kept.getPath() + ".part");
+    try {
+      Files.copy(zip.toPath(), part.toPath(), StandardCopyOption.REPLACE_EXISTING); // (the cache may be on another disk)
+      if (!part.renameTo(kept)) throw new IOException("could not write the backup");
+    } finally {
+      part.delete();
+    }
+    fewBackups(game);
+  }
+
+  private static File newBackup(File folder) { return new File(folder, new SimpleDateFormat("yyyy-MM-dd-HHmmss-SSS", Locale.ROOT).format(new Date()) + ".zip"); }
+
+  private static void fewBackups(File game) {
     List<File> all = backups(game);
     for (int i = BACKUPS; i < all.size(); ++i) all.get(i).delete();
-    return zip;
   }
 
   /**

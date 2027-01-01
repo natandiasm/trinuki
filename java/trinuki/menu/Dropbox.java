@@ -30,7 +30,7 @@ import java.util.Locale;
 
 // The player's own Dropbox, over HTTPS: the app's folder there, and nothing else. Signed in with a code and PKCE, so the
 // app holds no secret. No error says a token, a header or what a sign-in answered.
-final class Dropbox {
+final class Dropbox implements CloudSync.Box {
   static final long LARGEST = 150L << 20; // what one upload takes
   private static final int CONNECT = 10_000, READ = 30_000, LONGEST_WAIT = 30_000;
   private static final long LONGEST_SIGN_IN = 15 * 60_000;
@@ -41,11 +41,15 @@ final class Dropbox {
     final String name, rev;
     final long modified, size;
 
+    Remote(String name, String rev, long modified, long size) {
+      this.name = name;
+      this.rev = rev;
+      this.modified = modified;
+      this.size = size;
+    }
+
     private Remote(JSONObject o) throws JSONException {
-      name = o.getString("name");
-      rev = o.getString("rev");
-      modified = Instant.parse(o.getString("server_modified")).toEpochMilli();
-      size = o.getLong("size");
+      this(o.getString("name"), o.getString("rev"), Instant.parse(o.getString("server_modified")).toEpochMilli(), o.getLong("size"));
     }
   }
 
@@ -56,7 +60,7 @@ final class Dropbox {
 
   /** The file there is not the one that was to be replaced. */
   static final class Conflict extends IOException {
-    private Conflict() { super("The saves in the cloud changed meanwhile."); }
+    Conflict() { super("The saves in the cloud changed meanwhile."); }
   }
 
   /** The player has to connect again. */
@@ -198,7 +202,7 @@ final class Dropbox {
   }
 
   /** Every file of the app's folder. */
-  List<Remote> list() throws IOException {
+  @Override public List<Remote> list() throws IOException {
     List<Remote> all = new ArrayList<>();
     try {
       Answer a = ask("/2/files/list_folder", object("path", ""), READ);
@@ -216,7 +220,7 @@ final class Dropbox {
   }
 
   /** rev: of the file this one replaces; another one there by now, and it is a Conflict. null: there must be none. */
-  Remote upload(String path, File zip, String rev) throws IOException {
+  @Override public Remote upload(String path, File zip, String rev) throws IOException {
     if (zip.length() > LARGEST) throw new TooLarge();
     JSONObject arg = object("path", path, "mode", rev == null ? "add" : object(".tag", "update", "update", rev), "autorename", false,
         "strict_conflict", true, "mute", true);
@@ -229,7 +233,7 @@ final class Dropbox {
   }
 
   /** The file, whole or not at all. null: no such file. */
-  Remote download(String path, File to) throws IOException {
+  @Override public Remote download(String path, File to) throws IOException {
     File part = new File(to.getPath() + ".part");
     Call c = new Call(content + "/2/files/download", null);
     c.arg = headerJson(object("path", path));

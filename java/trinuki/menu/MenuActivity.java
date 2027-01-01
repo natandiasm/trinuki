@@ -4,6 +4,7 @@ import android.Manifest;
 import android.app.Activity;
 import android.app.ActivityManager;
 import android.content.ActivityNotFoundException;
+import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
@@ -183,9 +184,10 @@ public final class MenuActivity extends Activity {
 
   private void cloudMoved() {
     if (!visible) return;
-    if (view.page() instanceof CloudPage) view.page().moved();
-    String problem = Cloud.of(this).problem();
-    if (problem != null) Dialog.notice(view, "Cloud save", problem);
+    if (view.page() instanceof CloudPage || view.page() instanceof GamePage) view.page().moved();
+    Cloud.Word w = Cloud.of(this).word();
+    if (w != null && w.restore) view.ask(new Dialog(view, w.title, w.text).button("Not now", Art.GREY, null).button("Restore all", 0xFF0B7F59, Cloud.of(this)::restoreAll));
+    else if (w != null) Dialog.notice(view, w.title, w.text);
     view.invalidate();
   }
 
@@ -259,7 +261,7 @@ public final class MenuActivity extends Activity {
           SaveFiles.exportZip(j, out);
         }
         return "The saves were exported.";
-      });
+      }, false);
     else if (requestCode == WRITE_REPORT)
       new Thread(() -> {
         String title = "Report saved", text = "Attach that zip when you report the problem. It has logs and details of this phone, not your ROM or saves.";
@@ -510,8 +512,10 @@ public final class MenuActivity extends Activity {
     // The last game's process still on its way out would take this one, and end with it half started
     if (waiting != null) handler.removeCallbacks(waiting); // (the button pressed again)
     waiting = null;
-    if (gameProcess(this) && ending < 40) {
-      ++ending;
+    Cloud.of(this).starts(j, !shaders);
+    boolean moved = CloudSync.SAVES.isLocked(); // its saves may be on their way in or out: a moment
+    if (moved || gameProcess(this) && ending < 40) {
+      if (!moved) ++ending;
       waiting = () -> run(j, variables, shaders);
       handler.postDelayed(waiting, 200);
       return;
@@ -526,6 +530,7 @@ public final class MenuActivity extends Activity {
       SaveFiles.write(new File(base, "menu.txt"), j.name + "\n" + String.join("\n", variables) + "\n");
       SaveFiles.write(new File(getFilesDir(), RUNNING), j.name + (shaders ? "\n" + SHADERS + "\n" : "\n"));
     } catch (IOException e) {
+      Cloud.of(this).back();
       Dialog.notice(view, "The game did not start", "Could not write to storage: " + e.getMessage());
       return;
     }
@@ -539,13 +544,13 @@ public final class MenuActivity extends Activity {
   }
 
   /** The game on now, from its marker, while its process lives; null: none. */
-  static String runningNow(Activity a) {
+  static String runningNow(Context a) {
     String note = SaveFiles.text(new File(a.getFilesDir(), RUNNING));
     if (note == null) return null;
     return gameProcess(a) ? note.split("\n")[0] : null;
   }
 
-  private static boolean gameProcess(Activity a) {
+  private static boolean gameProcess(Context a) {
     List<ActivityManager.RunningAppProcessInfo> live = a.getSystemService(ActivityManager.class).getRunningAppProcesses();
     if (live != null) for (ActivityManager.RunningAppProcessInfo p : live) if (p.processName.endsWith(":game")) return true;
     return false;
@@ -563,13 +568,17 @@ public final class MenuActivity extends Activity {
 
   private void backFromGame() {
     File note = new File(getFilesDir(), RUNNING), lesson = new File(Game.base(this), "apprendre.txt");
-    if (!note.isFile() && !lesson.isFile()) return;
+    if (!note.isFile() && !lesson.isFile()) {
+      Cloud.of(this).back();
+      return;
+    }
     if (runningNow(this) != null) { // its process is on its way out
       handler.postDelayed(this::backFromGame, 300);
       return;
     }
     String[] said = String.valueOf(SaveFiles.text(note)).split("\n");
     note.delete();
+    Cloud.of(this).back(); // (a game started again just below holds its own saves back)
     File again = new File(Game.base(this), GameActivity.AGAIN);
     if (again.isFile()) {
       Game j = game(String.valueOf(SaveFiles.text(again)).trim());
@@ -686,7 +695,7 @@ public final class MenuActivity extends Activity {
       if (SaveFiles.backUp(j) == null) return "There were no saves.";
       SaveFiles.erase(j.saves());
       return "The saves were deleted. The backup is in the list.";
-    });
+    }, true);
   }
 
   private interface Source { InputStream open() throws IOException; }
@@ -698,24 +707,29 @@ public final class MenuActivity extends Activity {
         int n = SaveFiles.importZip(j, in);
         return n == 1 ? "1 save file is now in the game." : n + " save files are now in the game.";
       }
-    });
+    }, true);
   }
 
   private interface Done { String act() throws IOException; }
 
   private boolean moving;
 
-  private void withSaves(Game j, Done f) { // away from the screen's thread, one at a time, the page brought up to date
+  private void withSaves(Game j, Done f, boolean changes) { // away from the screen's thread, one at a time, the page brought up to date
     if (moving) return;
     moving = true;
     new Thread(() -> {
       String said, title = "Done";
+      CloudSync.SAVES.lock(); // (the cloud's own work with them)
       try {
         said = f.act();
+        if (changes) Cloud.of(this).touched(j);
       } catch (IOException | RuntimeException e) {
         title = "It did not work";
         said = e.getMessage() == null ? e.toString() : e.getMessage();
+      } finally {
+        CloudSync.SAVES.unlock();
       }
+      if (changes) Cloud.of(this).back();
       String a = title, b = said;
       runOnUiThread(() -> {
         moving = false;

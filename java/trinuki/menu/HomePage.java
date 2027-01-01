@@ -174,7 +174,13 @@ final class HomePage extends Page {
     c.restore();
     paintItems(c, false);
     for (Item i : items) // over the cursor's corners
-      if (i.name.equals(CLOUD) && !Cloud.of(t.owner).connected()) {
+      if (i.name.equals(CLOUD)) {
+        Cloud cloud = Cloud.of(t.owner);
+        if (cloud.connected()) {
+          boolean works = cloud.working(), waits = cloud.attention();
+          d.seal(c, works ? Art.Glyph.CLOCK : waits ? null : Art.Glyph.CHECK, i.r.centerX() + 35, 69, 34, works ? Art.BLUE : waits ? Art.ORANGE : Art.GREEN);
+          continue;
+        }
         RectF s = new RectF(i.r.centerX() + 13, 54, i.r.centerX() + 93, 84);
         d.box(c, new RectF(s.left - 3, s.top - 3, s.right + 3, s.bottom + 3), 18, 0xFFFFFFFF);
         d.box(c, s, 15, Art.BLUE);
@@ -186,7 +192,7 @@ final class HomePage extends Page {
     Item it = item();
     String name = j != null ? j.rom.title : it.name, under;
     Work ta = Work.current();
-    if (j == null) under = it.name.equals("Add game") ? "A .3ds, .cia, .3dsx and others" : !it.name.equals(CLOUD) ? "" : Cloud.of(t.owner).connected() ? "Connected" : "Your saves are only on this phone";
+    if (j == null) under = it.name.equals("Add game") ? "A .3ds, .cia, .3dsx and others" : !it.name.equals(CLOUD) ? "" : Cloud.of(t.owner).summary();
     else if (ta != null && !ta.ended && j.name.equals(ta.game)) under = Texts.status(ta);
     else under = (j.ready() ? "Ready to play" : "Needs preparing") + (j.rom.publisher.isEmpty() ? "" : "  ·  " + j.rom.publisher);
     float wide = Math.min(620, x1 - x0 - 760);

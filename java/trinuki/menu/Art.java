@@ -534,6 +534,17 @@ final class Art {
     stamp(c, f, new RectF(r), color);
   }
 
+  /** A small round mark over something else; no glyph: an exclamation mark. */
+  void seal(Canvas c, Glyph f, float cx, float cy, float side, int color) {
+    r.set(cx - side / 2, cy - side / 2, cx + side / 2, cy + side / 2);
+    r.inset(-side * .09f, -side * .09f);
+    box(c, r, side, 0xFFFFFFFF);
+    r.inset(side * .09f, side * .09f);
+    box(c, r, side / 2, color);
+    if (f != null) drawGlyph(c, f, cx, cy, side * .64f, 0xFFFFFFFF);
+    else text(c, "!", cx, cy + side * .28f, side * .8f, 0xFFFFFFFF, true, CENTERED, 0);
+  }
+
   /** A square of colour with a white glyph: the big buttons' icons. */
   void stamp(Canvas c, Glyph f, RectF q, int color) {
     float[] hsv = new float[3];
