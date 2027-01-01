@@ -999,10 +999,21 @@ void Config::position(int (&to)[4]) const {
   for (int k = 0; k < 4; ++k) to[k] = s.slots[k].reg < 0 ? -1 : s.slots[k].reg * 4 + s.slots[k].component;
 }
 
+bool Config::depth_first() const {
+  return lighting && light_count >= 4 && depth_write && (depth_test == 6 || depth_test == 8) && !stencil && alpha_test == 0 &&
+         logic_mode == kCopy && !shadow_map && color_mask != 0;
+}
+
+// the mark of those drawn twice, whose two vertex stages must place a vertex the same
+const char* kDepthFirst = "// depth first\n";
+
 std::string vertex_wgsl(const Config& c, const std::string& program, uint32_t inputs) {
   std::ostringstream w;
+  if (c.depth_first()) w << kDepthFirst;
   if (c.worked) {
-    w << vout_struct(c) << "@vertex fn vs(@location(0) position: vec4f, @location(1) color: vec4f, @location(2) uv01: vec4f,\n"
+    std::string out = vout_struct(c);
+    if (c.depth_first()) out.insert(out.find("@builtin(position)"), "@invariant ");
+    w << out << "@vertex fn vs(@location(0) position: vec4f, @location(1) color: vec4f, @location(2) uv01: vec4f,\n"
          "              @location(3) quaternion: vec4f, @location(4) view: vec4f, @location(5) uv2: vec4f) -> VOut {\n"
          "  var vout: VOut;\n  vout.position = position;\n  vout.color = color;\n  vout.uv01 = uv01;\n  vout.uv2 = uv2.xy;\n"
          "  vout.quaternion = quaternion;\n  vout.view = view.xyz;\n  vout.uv0w = view.w;\n"
@@ -1016,7 +1027,7 @@ std::string vertex_wgsl(const Config& c, const std::string& program, uint32_t in
   w << (c.straight ? kStraight : program.c_str());
   std::string out = vout_struct(c);
   // the same place for the same vertex in every pipeline: a scene drawn twice, the second time where the depth is equal
-  if (c.straight) out.insert(out.find("@builtin(position)"), "@invariant ");
+  if (c.straight || c.depth_first()) out.insert(out.find("@builtin(position)"), "@invariant ");
   w << out;
   // the four bytes from any address
   w << "fn word(a: u32) -> u32 {\n  let s = (a & 3u) * 8u;\n  let low = arena[a >> 2u];\n"

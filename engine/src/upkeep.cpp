@@ -190,9 +190,9 @@ void Renderer::tell_memory() {
   const auto ms = [&](double Stats::*of) { return (stats_.*of - told_stats_.*of) * 1000; };
   const auto more = [&](uint64_t Stats::*of) { return static_cast<unsigned long long>(stats_.*of - told_stats_.*of); };
   std::fprintf(stderr, "[picanative] %llu lists in %.0f ms: draws %.0f ms (textures %.0f, new shaders %.0f), sending %.0f ms; %llu draws (%llu set up as an earlier one), "
-               "%llu with the general shader, %llu with their own fragment stage alone, %.0f ms waiting for the GPU's pixels, %llu passes, %llu textures made (%llu compressed)\n",
+               "%llu with the general shader, %llu with their own fragment stage alone, %.0f ms waiting for the GPU's pixels, %llu passes (%llu draws depth first), %llu textures made (%llu compressed)\n",
                more(&Stats::lists_run), ms(&Stats::lists), ms(&Stats::record), ms(&Stats::textures), ms(&Stats::pipelines_time),
-               ms(&Stats::encode), more(&Stats::draws), more(&Stats::draws_alike), more(&Stats::general), more(&Stats::worked), ms(&Stats::wait), more(&Stats::passes), more(&Stats::textures_decoded),
+               ms(&Stats::encode), more(&Stats::draws), more(&Stats::draws_alike), more(&Stats::general), more(&Stats::worked), ms(&Stats::wait), more(&Stats::passes), more(&Stats::depth_first), more(&Stats::textures_decoded),
                more(&Stats::textures_compressed));
   std::fprintf(stderr, "[picanative] of the draws: fitting here %.0f ms, waiting for the other cores' fitting %.0f ms, finding their arrays %.0f ms, their pipelines %.0f ms, "
                "texture chains made again %llu in %.0f ms, vertices on the processor %.0f ms\n", ms(&Stats::fit_here), ms(&Stats::fit_wait), ms(&Stats::shape_time),
@@ -333,12 +333,13 @@ void Renderer::forget_old_pipelines() {
   settled_ = false;
   // the draws met earlier hold theirs as well: with these there, nothing above would be freed
   for (auto& [shape, k] : kept_)
-    if (k.tick + kKeptTicks <= tick_) k.pipeline = k.stand_in = nullptr;
+    if (k.tick + kKeptTicks <= tick_) k.pipeline = k.depth = k.stand_in = nullptr;
 }
 
 const wgpu::RenderPipeline& Renderer::use(const std::string& id, Made& made) {
   made.used = tick_;
   if (!made.drawn && made.pipeline) made.drawn = true, needed(id);
+  used_ = made.pipeline, used_depth_ = made.depth;
   return made.pipeline;
 }
 

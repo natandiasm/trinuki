@@ -79,6 +79,7 @@ struct Renderer::Texture {
 
 struct Renderer::PendingDraw {
   wgpu::RenderPipeline pipeline;
+  wgpu::RenderPipeline depth_first; // drawn with first, its depth alone (draw::Config::depth_first)
   const vertex_batch::Program* program = nullptr; // what makes its vertices before the pass, if the pipeline does not
   uint32_t vertices = 0;        // how many
   uint32_t made_at = 0;         // where they are (made_vertices_), in bytes

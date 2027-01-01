@@ -160,6 +160,7 @@ public:
   struct Stats {
     double lists = 0; // seconds in command_list(), all in
     uint64_t lists_run = 0;
+    uint64_t depth_first = 0; // draws drawn twice, their depth alone first
     uint64_t draws = 0, skipped = 0, passes = 0, pipelines = 0, textures_decoded = 0, textures_compressed = 0, flushes = 0;
     uint64_t shader_errors = 0, waiting = 0, gpu_transfers = 0, pictures_fetched = 0, textures_dropped = 0, general = 0; // general: draws done with the general pipeline // waiting: draws skipped while their pipeline compiles
     uint64_t unready = 0; // of the skipped, those with no shader yet, nor one to stand in for it: objects missing
@@ -581,9 +582,15 @@ private:
     wgpu::RenderPipeline pipeline; // null: it failed, or is refused
     uint64_t used = 0;             // tick_ of its last draw
     bool drawn = false;            // in this run
+    wgpu::RenderPipeline depth;    // its depth alone, for a draw drawn twice (draw::Config::depth_first)
   };
   std::unordered_map<std::string, Made> pipelines_;
   const wgpu::RenderPipeline& use(const std::string& id, Made& made);
+  wgpu::RenderPipeline used_, used_depth_; // the last that use() handed out, and its depth alone
+  // the depth alone of those that are drawn twice, made once they are, and in the same way
+  std::vector<std::pair<std::string, Recipe>> depth_wanted_;
+  void depth_alone(const std::string& id, const Recipe& recipe, bool now);
+  wgpu::ShaderModule depth_fragment_;
   void needed(const std::string& id);
   // by their text, while pipelines are made of them: Dawn keeps what it parsed of each as long as we hold it
   struct Module {
@@ -675,7 +682,7 @@ private:
     // the pipeline of its own it had, for a tick
     uint64_t tick = 0;
     uint32_t aligned = 0;
-    wgpu::RenderPipeline pipeline;
+    wgpu::RenderPipeline pipeline, depth; // (Made::depth)
     // the general one that stands in for it while it compiles, as long as pipelines_made_ is that; where its draws count
     wgpu::RenderPipeline stand_in;
     const vertex_batch::Program* program = nullptr;

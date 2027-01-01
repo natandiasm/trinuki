@@ -1851,11 +1851,32 @@ void Renderer::start_pipeline(const Recipe& recipe, bool quiet) {
     Described d;
     return gpu_.device.CreateRenderPipelineAsync(
         describe(recipe, d), wgpu::CallbackMode::WaitAnyOnly,
-        [this, id, finished](wgpu::CreatePipelineAsyncStatus status, wgpu::RenderPipeline ready, wgpu::StringView message) {
-          finished(status == wgpu::CreatePipelineAsyncStatus::Success, message);
+        [this, id, finished, recipe](wgpu::CreatePipelineAsyncStatus status, wgpu::RenderPipeline ready, wgpu::StringView message) {
+          const bool made = status == wgpu::CreatePipelineAsyncStatus::Success;
+          finished(made, message);
           pipelines_[id] = {std::move(ready), tick_};
+          if (made) depth_alone(id, recipe, false);
         });
   });
+}
+
+// The pipeline of a draw's depth alone (draw::Config::depth_first): its own vertex stage, a fragment stage of nothing, no
+// color written. Only for one that writes no more than its color and depth: the second time, the nearest of its
+// fragments is left, and the picture is as if drawn once
+void Renderer::depth_alone(const std::string& id, const Recipe& recipe, bool now) {
+  const auto& s = recipe.state;
+  if (recipe.vertex.rfind("// depth first\n", 0) != 0 || s.size() < 19 || (s[0] >> 8 & kShadowMap) || s[3] || !s[10] || s[12]) return;
+  const auto compare = static_cast<wgpu::CompareFunction>(s[11]);
+  if (compare != wgpu::CompareFunction::LessEqual && compare != wgpu::CompareFunction::GreaterEqual) return;
+  if (recipe.fragment.find("discard") != std::string::npos || recipe.fragment.find("frag_depth") != std::string::npos) return;
+  Recipe alone{id + " depth", recipe.vertex, "@fragment fn fs() -> @location(0) vec4f { return vec4f(0.0); }\n", s};
+  alone.state[2] = static_cast<uint32_t>(wgpu::ColorWriteMask::None);
+  if (!now) {
+    depth_wanted_.emplace_back(id, std::move(alone));
+    return;
+  }
+  Described d;
+  pipelines_[id].depth = gpu_.device.CreateRenderPipeline(describe(alone, d));
 }
 
 void Renderer::lighten() {
@@ -1902,6 +1923,21 @@ void Renderer::pump_pipelines() {
   for (auto it = warming_.begin(); it != warming_.end();)
     if (it->second.id && gpu_.instance.WaitAny(it->second, 0) == wgpu::WaitStatus::Success) it = warming_.erase(it);
     else ++it;
+  for (auto& [id, recipe] : std::exchange(depth_wanted_, {})) {
+    const std::string name = id + " depth";
+    ask(name, [this, id, name, recipe] {
+      Described d;
+      return gpu_.device.CreateRenderPipelineAsync(
+          describe(recipe, d), wgpu::CallbackMode::WaitAnyOnly,
+          [this, id](wgpu::CreatePipelineAsyncStatus status, wgpu::RenderPipeline ready, wgpu::StringView) {
+            const auto at = pipelines_.find(id);
+            if (status != wgpu::CreatePipelineAsyncStatus::Success || at == pipelines_.end() || !at->second.pipeline) return;
+            at->second.depth = ready;
+            for (auto& [shape, k] : kept_)
+              if (k.pipeline.Get() == at->second.pipeline.Get()) k.depth = ready;
+          });
+    });
+  }
   // those that nothing can stand in for first: a general one is many objects on the screen. The suspects last, each with
   // no other beside it; a slow one holds the others back for a time only
   const auto now = std::chrono::steady_clock::now();
@@ -1959,7 +1995,7 @@ void Renderer::tell_left() {
   static const bool log = std::getenv("PN_LOG_SLOW") != nullptr;
   if (!log || ahead_) return;
   const auto waited = [&](const auto& these) { // but for the one nobody waits for: made again from the disk, or leaner (the same one, at times)
-    return static_cast<size_t>(std::count_if(these.begin(), these.end(), [&](const auto& t) { return t.first != lightening_ && t.first != leaning_; }));
+    return static_cast<size_t>(std::count_if(these.begin(), these.end(), [&](const auto& t) { return t.first != lightening_ && t.first != leaning_ && !t.first.ends_with(" depth"); }));
   };
   const size_t left = std::max(waited(compiling_), waited(warming_)) + later_.size();
   const auto now = std::chrono::steady_clock::now();
@@ -2362,7 +2398,9 @@ wgpu::RenderPipeline Renderer::pipeline(const draw::Config& c, const pica::Shade
     if (errors.size() < 3) errors.push_back(error + "\n--- WGSL ---\n" + source);
     result = nullptr;
   }
-  return use(id, pipelines_[id] = {result});
+  pipelines_[id] = {result};
+  if (result) depth_alone(id, recipe, true);
+  return use(id, pipelines_[id]);
 }
 
 
@@ -2838,7 +2876,7 @@ void Renderer::record(const pica::State& state, bool indexed, const std::vector<
   d.depth_if_dark = shadow_map && !d.only_depth && config.only_depth(du.tev_constant, true);
   const uint64_t with_general = stats_.general;
   if (kept && kept->pipeline && kept->tick + kKeptTicks > tick_ && kept->aligned == fits) {
-    d.pipeline = kept->pipeline;
+    d.pipeline = kept->pipeline, d.depth_first = kept->depth;
   } else if (kept && kept->stand_in && kept->made == pipelines_made_ && kept->tick + kKeptTicks > tick_ && kept->aligned == fits) {
     // nothing has finished since: its own still compiles, and asking for it again costs more than the draw
     d.pipeline = kept->stand_in, d.program = kept->program;
@@ -2847,10 +2885,12 @@ void Renderer::record(const pica::State& state, bool indexed, const std::vector<
     draw::fill_general(config, du);
   } else {
     const uint64_t general = stats_.general, worked = stats_.worked;
+    used_ = used_depth_ = nullptr;
     { static uint32_t pipe_turn = 0; Sampled pipe_timed{stats_.pipeline_time, pipe_turn}; d.pipeline = pipeline_for(config, vs, du, d.program); }
+    if (d.pipeline && used_.Get() == d.pipeline.Get()) d.depth_first = used_depth_;
     if (kept) { // (the general one goes with settings of the draw's, and until its own is there only)
       const bool own = general == stats_.general && worked == stats_.worked;
-      kept->pipeline = own ? d.pipeline : nullptr, kept->tick = tick_, kept->aligned = fits;
+      kept->pipeline = own ? d.pipeline : nullptr, kept->depth = own ? d.depth_first : nullptr, kept->tick = tick_, kept->aligned = fits;
       kept->stand_in = nullptr;
       if (const auto under_way = own || !d.pipeline ? compiling_.end() : compiling_.find(id_of(config)); under_way != compiling_.end())
         kept->stand_in = d.pipeline, kept->program = d.program, kept->stand_in_general = general != stats_.general, kept->made = pipelines_made_, kept->asked = &under_way->second;
@@ -3338,15 +3378,19 @@ void Renderer::encode_draws(const wgpu::CommandEncoder& encoder, const std::vect
       const wgpu::Color constant{d.blend_constant[0], d.blend_constant[1], d.blend_constant[2], d.blend_constant[3]};
       pass.SetBlendConstant(&constant);
     }
-    if (d.first_index == UINT32_MAX) {
-      pass.Draw(d.vertex_count);
-    } else {
-      if (index_format != (d.wide ? 2 : 1)) {
-        index_format = d.wide ? 2 : 1;
-        pass.SetIndexBuffer(with.arena, d.wide ? wgpu::IndexFormat::Uint32 : wgpu::IndexFormat::Uint16);
-      }
-      pass.DrawIndexed(d.vertex_count, 1, d.first_index * (d.wide ? 1 : 2));
+    if (d.first_index != UINT32_MAX && index_format != (d.wide ? 2 : 1)) {
+      index_format = d.wide ? 2 : 1;
+      pass.SetIndexBuffer(with.arena, d.wide ? wgpu::IndexFormat::Uint32 : wgpu::IndexFormat::Uint16);
     }
+    // its depth alone first (draw::Config::depth_first): what hides behind it then never reaches its fragment stage
+    static const bool no_depth_first = std::getenv("PN_NO_DEPTH_FIRST") != nullptr;
+    for (int turn = d.depth_first && !no_depth_first ? 0 : 1; turn < 2; ++turn) {
+      if (turn == 0) pass.SetPipeline(d.depth_first);
+      else if (d.depth_first && !no_depth_first) pass.SetPipeline(d.pipeline);
+      if (d.first_index == UINT32_MAX) pass.Draw(d.vertex_count);
+      else pass.DrawIndexed(d.vertex_count, 1, d.first_index * (d.wide ? 1 : 2));
+    }
+    if (d.depth_first && !no_depth_first) ++stats_.depth_first;
     last = &d;
     static const bool draw_clock = std::getenv("PN_DRAW_CLOCK") != nullptr;
     if (draw_clock && clocked) end_pass(); // a pass each, for a tenth of a second every three

@@ -90,6 +90,10 @@ struct Config {
   bool layered() const { return texture0_type == 1 || texture0_type == 4; } // unit 0's texture has the cube's six faces
   bool reads_shadows() const { return texture0_type == 2 || texture0_type == 4; }
   bool can_be_general() const { return proctex == 0; }
+  // Drawn twice where it is heavy: its depth alone first, then as it is, where only the nearest of its fragments is left
+  // to pass (Renderer::encode_draws). Of many lights, opaque, with no stencil nor alpha test, and a depth test that keeps
+  // the equal ones: the same picture, with the lighting of each pixel worked out once
+  bool depth_first() const;
   // a shadow map's draw that can only put its depth there, whatever its textures hold: the constants of its stages say so,
   // or they and (dark) vertices without green
   bool only_depth(const float (*constants)[4], bool dark) const;
