@@ -3104,7 +3104,7 @@ void Renderer::encode_draws(const wgpu::CommandEncoder& encoder, const std::vect
       end_pass();
       for (const PendingDraw::Copy& c : *d.copies) {
         wgpu::TexelCopyTextureInfo source{}, to{};
-        source.texture = c.from, to.texture = c.to, to.mipLevel = c.level;
+        source.texture = c.from, source.origin = c.origin, to.texture = c.to, to.mipLevel = c.level;
         encoder.CopyTextureToTexture(&source, &to, &c.extent);
       }
       continue;
@@ -4091,6 +4091,23 @@ bool Renderer::gpu_texture_copy(uint32_t input, uint32_t output, uint32_t size, 
     const uint32_t width = run / (8 * bpp), height = rows * 8, left = from % line / (8 * bpp);
     Surface& in = *s;
     write_back(output, size, true, true);
+    if (!between_) {
+      // in order with the draws, as one of them: the draws into it before, those that read the copy after (a submit of
+      // its own first was a third of the drawing worker's time in Luigi's Mansion 2, a copy for each command list)
+      Surface& out = surface(output, width, height, false, static_cast<uint32_t>(in.format));
+      in.used = tick_;
+      if (!in.view) in.view = in.texture.CreateView();
+      PendingDraw op{};
+      op.views[0] = in.view;
+      op.copies = std::make_shared<const std::vector<PendingDraw::Copy>>(std::vector<PendingDraw::Copy>{
+          {in.texture, out.texture, 0, {width * scale_, height * scale_, 1}, {left * scale_, first * 8 * scale_, 0}}});
+      pending_.push_back(std::move(op));
+      ++stats_.gpu_texture_copies;
+      ++out.version;
+      if (!out.drawn) remember(out);
+      out.loaded = out.drawn = true;
+      return true;
+    }
     submit({}); // the draws into it first
     Surface& out = surface(output, width, height, false, static_cast<uint32_t>(in.format));
     in.used = tick_;

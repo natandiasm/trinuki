@@ -101,11 +101,12 @@ struct Renderer::PendingDraw {
   bool depth_used = true;     // its depth or stencil tested or written
   const Reads* reads = nullptr; // while frames are kept: the vectors its vertex program reads (between.cpp)
   uint32_t upload_offset = 0; // depth upload: where its D24 words start in the arena
-  // not a draw: levels of a texture chain copied from the buffers drawn into (views: theirs, as read)
+  // not a draw: levels of a texture chain copied from the buffers drawn into, or a part of a buffer into another (views: those read)
   struct Copy {
     wgpu::Texture from, to;
     uint32_t level;
     wgpu::Extent3D extent;
+    wgpu::Origin3D origin{}; // in the one copied from
   };
   std::shared_ptr<const std::vector<Copy>> copies;
 };

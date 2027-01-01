@@ -238,6 +238,7 @@ final class Settings {
     // for a while: what each of the game's threads waits for, a share of each 10 s, in host.log (where a game that is
     // slow while the processor and the GPU are both half idle loses its time)
     l.add("CTRN_WAIT_STATS=10");
+    l.add("PN_ONE_THREAD=1"); // test: the engine hands its work to the GPU itself, no thread of its own (Dawn's lock shared by the two)
     l.add("CTRN_GPU_THREAD_LOG=1"); // the worker's share of the time at work, and a list's way from asked to its interrupt
     return l;
   }
