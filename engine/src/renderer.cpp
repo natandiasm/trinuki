@@ -420,6 +420,17 @@ Renderer::~Renderer() {
 // decoded textures kept: a part of the machine's memory, 48 MiB at least and 384 at most
 uint64_t Renderer::texture_budget() { return std::clamp<uint64_t>(device_memory() / 32, 48u << 20, 384u << 20); }
 
+// A uniform buffer holding these bytes, the same one each time they are asked for: the operations outside of draws ask
+// for the same few every frame, and making a buffer waits for Dawn's device (the thread sending work to the GPU has it
+// at the time, often)
+wgpu::Buffer Renderer::constants(const void* data, size_t size) {
+  std::string key(static_cast<const char*>(data), size);
+  auto found = constants_.find(key);
+  if (found != constants_.end()) return found->second;
+  if (constants_.size() >= 1024) constants_.clear();
+  return constants_[std::move(key)] = make_buffer(gpu_, data, size, wgpu::BufferUsage::Uniform);
+}
+
 void Renderer::command_list(uint32_t address, uint32_t size) {
   Timed timed{stats_.lists};
   ++stats_.lists_run;
@@ -2544,6 +2555,14 @@ void Renderer::record(const pica::State& state, bool indexed, const std::vector<
   }
 
   PendingDraw d{};
+  static const bool draw_clock = std::getenv("PN_DRAW_CLOCK") != nullptr;
+  if (draw_clock) {
+    uint32_t units = 0;
+    for (int u = 0; u < 3; ++u) units += (state.regs[0x080] >> u & 1);
+    d.look = (config.lighting ? config.light_count : 0) | (config.blend ? 0x10 : 0) | (config.alpha_test ? 0x20 : 0) | (config.fog ? 0x40 : 0) |
+             (config.depth_write ? 0x80 : 0) | (config.depth_test ? 0x100 : 0) | units << 12;
+    d.shader = static_cast<uint32_t>(std::hash<std::string>{}(id_of(config)));
+  }
   const auto within = [&](int from, int to, int low, int high) {
     d.scissor[0] = from * scale_;
     d.scissor[1] = (config.upside_down ? low : height - high) * scale_;
@@ -3007,7 +3026,39 @@ void Renderer::start_clock(size_t draws) {
           all_of_them += text;
           end = std::max(end, t[2 * i + 1]);
         }
-        std::fprintf(stderr, "[picanative] the GPU's passes in order:%s\n", all_of_them.c_str());
+        static const bool draw_clock = std::getenv("PN_DRAW_CLOCK") != nullptr;
+        if (!draw_clock) std::fprintf(stderr, "[picanative] the GPU's passes in order:%s\n", all_of_them.c_str());
+        if (draw_clock) { // a pass for each draw: the longest, and by fragment stage (each time also loads and stores the buffers)
+          std::vector<std::pair<double, size_t>> each;
+          std::map<uint32_t, std::array<double, 3>> by_shader; // ms, draws, vertices
+          for (size_t i = 0; i < c.passes.size(); ++i) {
+            if (!c.passes[i].width || c.passes[i].draws != 1) continue;
+            const double ms = t[2 * i + 1] > t[2 * i] ? static_cast<double>(t[2 * i + 1] - t[2 * i]) / 1e6 : 0.0;
+            each.push_back({ms, i});
+            auto& b = by_shader[c.passes[i].shader];
+            b[0] += ms, b[1] += 1, b[2] += c.passes[i].vertices;
+          }
+          std::sort(each.rbegin(), each.rend());
+          std::string said;
+          for (size_t k = 0; k < each.size() && k < 16; ++k) {
+            const Clock::Pass& p = c.passes[each[k].second];
+            char text[128];
+            std::snprintf(text, sizeof text, " %.2f ms %ux%u v%u look %05x shader %08x;", each[k].first, p.width, p.height, p.vertices, p.look, p.shader);
+            said += text;
+          }
+          std::fprintf(stderr, "[picanative] draws, each on its own (%zu):%s\n", each.size(), said.c_str());
+          std::vector<std::pair<double, uint32_t>> shaders;
+          for (auto& [h, b] : by_shader) shaders.push_back({b[0], h});
+          std::sort(shaders.rbegin(), shaders.rend());
+          said.clear();
+          for (size_t k = 0; k < shaders.size() && k < 12; ++k) {
+            const auto& b = by_shader[shaders[k].second];
+            char text[96];
+            std::snprintf(text, sizeof text, " %08x %.2f ms (%d draws, %d vertices);", shaders[k].second, b[0], static_cast<int>(b[1]), static_cast<int>(b[2]));
+            said += text;
+          }
+          std::fprintf(stderr, "[picanative] draws by fragment stage:%s\n", said.c_str());
+        }
       }
       std::fprintf(stderr, "[picanative] the GPU took %.1f ms for %zu passes:%s; from the first to the last %.1f ms; the processor so far %.1f ms for %llu thousand vertices\n", static_cast<double>(all) / 1e6, c.passes.size(),
                    said.c_str(), to > from ? static_cast<double>(to - from) / 1e6 : 0.0, stats_.vertices_time * 1e3, static_cast<unsigned long long>(stats_.vertices_worked / 1000));
@@ -3169,7 +3220,7 @@ void Renderer::encode_draws(const wgpu::CommandEncoder& encoder, const std::vect
 
   const auto count = [&](const PendingDraw& d) {
     Clock::Pass& p = clock_->passes.back();
-    ++p.draws, p.vertices += d.vertex_count, p.halves += d.program != nullptr, p.longest = std::max(p.longest, d.vertex_count);
+    ++p.draws, p.vertices += d.vertex_count, p.halves += d.program != nullptr, p.longest = std::max(p.longest, d.vertex_count), p.look = d.look, p.shader = d.shader;
   };
   const auto puts_depth = [&](const PendingDraw& d) { // only that, into a shadow map
     if (d.only_depth || !d.depth_if_dark || !d.program) return d.only_depth;
@@ -3212,7 +3263,7 @@ void Renderer::encode_draws(const wgpu::CommandEncoder& encoder, const std::vect
     if (d.depth_upload) {
       begin_pass(nullptr, d.depth);
       const uint32_t size[4] = {d.depth->width * scale_, d.depth->height * scale_, 0, 0};
-      const wgpu::Buffer size_buffer = make_buffer(gpu_, size, sizeof size, wgpu::BufferUsage::Uniform);
+      const wgpu::Buffer size_buffer = constants(size, sizeof size);
       wgpu::BindGroupEntry e[2] = {};
       e[0].binding = 0, e[0].buffer = with.arena, e[0].offset = d.upload_offset,
       e[0].size = size_t{d.depth->width * scale_} * d.depth->height * scale_ * 4;
@@ -3297,6 +3348,8 @@ void Renderer::encode_draws(const wgpu::CommandEncoder& encoder, const std::vect
       pass.DrawIndexed(d.vertex_count, 1, d.first_index * (d.wide ? 1 : 2));
     }
     last = &d;
+    static const bool draw_clock = std::getenv("PN_DRAW_CLOCK") != nullptr;
+    if (draw_clock && clocked) end_pass(); // a pass each, for a tenth of a second every three
   }
   if (shadow) end_pass(), close_shadow(encoder, *shadow);
   for (Surface* s : clearing)
@@ -3921,7 +3974,7 @@ struct P { w: u32, h: u32, sx: u32, sy: u32 };
   }
   // the output's pixels at the scale: each the average of sx by sy of the input's at the scale
   const uint32_t parameters[4] = {copy_width * scale_, copy_height * scale_, sx, sy};
-  const wgpu::Buffer uniform = make_buffer(gpu_, parameters, sizeof parameters, wgpu::BufferUsage::Uniform);
+  const wgpu::Buffer uniform = constants(parameters, sizeof parameters);
   if (!in->view) in->view = in->texture.CreateView();
   if (!out.view) out.view = out.texture.CreateView();
   wgpu::BindGroupEntry e[3] = {};
@@ -3965,7 +4018,7 @@ wgpu::Buffer Renderer::transferred(const wgpu::CommandEncoder& encoder, const wg
 
 void Renderer::transferred_into(const wgpu::CommandEncoder& encoder, const wgpu::Texture& from, const Shown& p, const wgpu::Buffer& out) {
   const uint64_t out_size = uint64_t{p.words} * 4;
-  const wgpu::Buffer uniform = make_buffer(gpu_, &p, sizeof p, wgpu::BufferUsage::Uniform);
+  const wgpu::Buffer uniform = constants(&p, sizeof p);
   const wgpu::TextureView view = from.CreateView();
   wgpu::BindGroupEntry e[3] = {};
   e[0].binding = 0, e[0].textureView = view;

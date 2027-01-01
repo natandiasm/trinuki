@@ -300,6 +300,7 @@ private:
   };
   wgpu::Buffer transferred(const wgpu::CommandEncoder& encoder, const wgpu::Texture& from, const Shown& shown);
   wgpu::ComputePassEncoder compute_pass(const wgpu::CommandEncoder& encoder, uint32_t kind);
+  wgpu::Buffer constants(const void* data, size_t size);
   wgpu::Buffer transferred_buffer(const Shown& shown); // the buffer it makes, and into one made before
   void transferred_into(const wgpu::CommandEncoder& encoder, const wgpu::Texture& from, const Shown& shown, const wgpu::Buffer& out);
   wgpu::TextureView transferred_scaled(const wgpu::Texture& from, const Shown& shown);
@@ -500,6 +501,7 @@ private:
   wgpu::BindGroupLayout depth_upload_layout_;
   wgpu::TextureView empty_texture_;
   wgpu::ComputePipeline transfer_pipeline_, transfer_pixels_pipeline_;
+  std::unordered_map<std::string, wgpu::Buffer> constants_; // Renderer::constants
   // GPU transfers whose bytes memory does not have yet: read back when something reaches their range. A picture only
   // shown never leaves the GPU; one the CPU read last time (pictures_read_) is on its way at once, not waited for
   struct Delivery {

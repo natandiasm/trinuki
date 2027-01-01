@@ -455,7 +455,7 @@ void Renderer::move_bytes(const wgpu::CommandEncoder& encoder, int what, const w
   wgpu::BindGroupEntry e[3] = {};
   e[0].binding = 0, e[0].buffer = from;
   e[1].binding = 1, e[1].buffer = to;
-  e[2].binding = 2, e[2].buffer = make_buffer(gpu_, parameters, sizeof parameters, wgpu::BufferUsage::Uniform), e[2].size = sizeof parameters;
+  e[2].binding = 2, e[2].buffer = constants(parameters, sizeof parameters), e[2].size = sizeof parameters;
   wgpu::BindGroupDescriptor group{};
   group.layout = bytes_pipelines_[what].GetBindGroupLayout(0);
   group.entryCount = 3, group.entries = e;
@@ -485,7 +485,7 @@ wgpu::Buffer Renderer::depth_bytes(const wgpu::CommandEncoder& encoder, Surface&
   e[0].binding = 0, e[0].textureView = s.texture.CreateView(&depth);
   e[1].binding = 1, e[1].textureView = s.texture.CreateView(&stencil);
   e[2].binding = 2, e[2].buffer = out;
-  e[3].binding = 3, e[3].buffer = make_buffer(gpu_, p, sizeof p, wgpu::BufferUsage::Uniform), e[3].size = sizeof p;
+  e[3].binding = 3, e[3].buffer = constants(p, sizeof p), e[3].size = sizeof p;
   wgpu::BindGroupDescriptor group{};
   group.layout = pipeline.GetBindGroupLayout(0);
   group.entryCount = 4, group.entries = e;
@@ -525,7 +525,7 @@ void Renderer::depth_from(Surface& s, const wgpu::Buffer& from, uint32_t at) {
   const uint32_t size[4] = {w, h, 0, 0};
   wgpu::BindGroupEntry e[2] = {};
   e[0].binding = 0, e[0].buffer = words;
-  e[1].binding = 1, e[1].buffer = make_buffer(gpu_, size, sizeof size, wgpu::BufferUsage::Uniform), e[1].size = sizeof size;
+  e[1].binding = 1, e[1].buffer = constants(size, sizeof size), e[1].size = sizeof size;
   wgpu::BindGroupDescriptor group{};
   group.layout = depth_upload_layout_, group.entryCount = 2, group.entries = e;
   wgpu::RenderPassDepthStencilAttachment da{};

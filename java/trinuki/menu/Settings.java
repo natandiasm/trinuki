@@ -240,6 +240,7 @@ final class Settings {
     l.add("CTRN_WAIT_STATS=10");
     l.add("PN_SAMPLE=1"); // test: where the worker, the thread handing work to the GPU and the game's thread spend their time
     l.add("CTRN_GPU_THREAD_LOG=1"); // the worker's share of the time at work, and a list's way from asked to its interrupt
+    l.add("PN_DRAW_CLOCK=1"); // test: each draw timed on its own for a tenth of a second every three
     return l;
   }
 

@@ -17,12 +17,12 @@ constexpr uint32_t align_up(uint32_t value, uint32_t to) { return (value + to - 
 void put_string(std::ofstream& out, const std::string& s); // the recipes' file
 // what the GPU took for the passes of one submit (PN_LOG_SLOW, every few seconds)
 struct Renderer::Clock {
-  static constexpr uint32_t kPasses = 60;
+  static constexpr uint32_t kPasses = 512;
   wgpu::QuerySet times;
   wgpu::Buffer resolved, read;
   wgpu::Future mapped{};
   wgpu::PassTimestampWrites writes{};
-  struct Pass { uint32_t width, height, draws, vertices, halves, longest; };
+  struct Pass { uint32_t width, height, draws, vertices, halves, longest, look = 0, shader = 0; };
   std::vector<Pass> passes; // the first is the vertices' compute pass, if any
   bool recording = false;
 };
@@ -112,6 +112,7 @@ struct Renderer::PendingDraw {
   };
   std::shared_ptr<const std::vector<Copy>> copies;
   std::shared_ptr<const std::function<void(const wgpu::CommandEncoder&)>> op; // not a draw: along's commands
+  uint32_t look = 0, shader = 0; // PN_DRAW_CLOCK: what it is (lights, blending...), its fragment stage's name, hashed
 };
 
 // between.cpp's
