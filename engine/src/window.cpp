@@ -306,6 +306,7 @@ struct pn_window {
   double handing = 0;
   wgpu::Future sent{};                        // the GPU's work up to the last picture shown
   wgpu::Future older{};                       // and up to the one before it
+  wgpu::Future presented{};                   // the queue's thread's own: the GPU's work up to the last picture it handed over
   int extra = 0, rests = 0, late = 0, good = 0; // times it stopped; turns missed or before that work was done, less the others; in time since
   // where showing the pictures spends its time, in seconds
   struct Spent {
@@ -789,10 +790,21 @@ void hand_over(pn_window* w, double asked, double acquired, double drawn, wgpu::
   // after its draws, by the thread that hands those over: waited for here, the engine, and the game with it, would wait too
   w->engine->gpu.queue.later([w, surface = w->surface, texture = std::move(texture)](const wgpu::Queue& queue) mutable {
     const double from = seconds_now();
+    // Android's window waits in Present for the GPU to be done with the picture before (two on their way, not three),
+    // and Dawn holds the device all that time: every other thread's call to it waited as long (the drawing worker 40 % of
+    // its time in Luigi's Mansion 2 on an Adreno 619, to make a buffer). Waited for here first, the device free.
+    // PN_PRESENT_WAIT=0: not
+    static const bool first = !std::getenv("PN_PRESENT_WAIT") || std::atoi(std::getenv("PN_PRESENT_WAIT")) != 0;
+    if (first && w->presented.id) {
+      const wgpu::Instance& instance = w->engine->gpu.instance;
+      while (instance.WaitAny(w->presented, 0) != wgpu::WaitStatus::Success && seconds_now() - from < 0.25)
+        std::this_thread::sleep_for(std::chrono::microseconds(200));
+    }
     surface.Present();
     texture = nullptr;
     w->handing = seconds_now() - from; // a driver may wait for the GPU here as well
     w->handed = queue.OnSubmittedWorkDone(wgpu::CallbackMode::WaitAnyOnly, [](wgpu::QueueWorkDoneStatus, wgpu::StringView) {});
+    w->presented = w->handed;
   });
 }
 
