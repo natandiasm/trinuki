@@ -332,9 +332,12 @@ std::string lighting_function(const Config& c) {
       w << "    let spot = " << (spotlight ? value(spot, u(kSpotlight + number)) : "1.0") << ";\n";
       if (!with_half) halves();
       w << "    var specular0 = " << L << "[0].xyz;\n    var specular1 = " << L << "[1].xyz;\n";
-      if (d0.on) w << "    if (any(specular0 != vec3f(0.0))) { specular0 = specular0 * " << value(d0, u(kDistribution0)) << "; }\n";
+      // Without checks for unlit highlights: a check splits what follows from what came before, and a GPU then waits for
+      // each table read in turn instead of asking for them all at once (a fourth fewer instructions, half the waits,
+      // Luigi's Mansion 2; a highlight of no color is 0 either way)
+      if (d0.on) w << "    specular0 = specular0 * " << value(d0, u(kDistribution0)) << ";\n";
       if (d1.on || reflect[0].on || reflect[1].on || reflect[2].on) {
-        w << "    if (any(specular1 != vec3f(0.0))) {\n";
+        w << "    {\n";
         w << "      let red = " << (reflect[0].on ? value(reflect[0], u(kReflectRed)) : "1.0") << ";\n";
         w << "      let refl = vec3f(red, " << (reflect[1].on ? value(reflect[1], u(kReflectGreen)) : "red") << ", "
           << (reflect[2].on ? value(reflect[2], u(kReflectBlue)) : "red") << ");\n";

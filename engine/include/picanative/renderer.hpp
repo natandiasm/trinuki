@@ -299,6 +299,7 @@ private:
     uint32_t width, height, how, words;
   };
   wgpu::Buffer transferred(const wgpu::CommandEncoder& encoder, const wgpu::Texture& from, const Shown& shown);
+  wgpu::ComputePassEncoder compute_pass(const wgpu::CommandEncoder& encoder);
   wgpu::Buffer transferred_buffer(const Shown& shown); // the buffer it makes, and into one made before
   void transferred_into(const wgpu::CommandEncoder& encoder, const wgpu::Texture& from, const Shown& shown, const wgpu::Buffer& out);
   wgpu::TextureView transferred_scaled(const wgpu::Texture& from, const Shown& shown);

@@ -2891,6 +2891,13 @@ const wgpu::PassTimestampWrites* Renderer::clock_pass(uint32_t width, uint32_t h
   return &c.writes;
 }
 
+// a compute pass, timed with the others (PN_LOG_SLOW): a transfer, a copy, a buffer stored on the GPU
+wgpu::ComputePassEncoder Renderer::compute_pass(const wgpu::CommandEncoder& encoder) {
+  wgpu::ComputePassDescriptor cd{};
+  cd.timestampWrites = clock_pass(0, 1);
+  return encoder.BeginComputePass(&cd);
+}
+
 // a submit in some seconds, one with something in it: how long each pass took the GPU, the longest told
 void Renderer::start_clock(size_t draws) {
   static const bool log = std::getenv("PN_LOG_SLOW") != nullptr;
@@ -2905,16 +2912,22 @@ void Renderer::start_clock(size_t draws) {
       std::vector<std::pair<uint64_t, size_t>> took;
       uint64_t all = 0, from = UINT64_MAX, to = 0;
       for (size_t i = 0; i < c.passes.size(); ++i) from = std::min(from, t[2 * i]), to = std::max(to, t[2 * i + 1]);
-      for (size_t i = 0; i < c.passes.size(); ++i) took.push_back({t[2 * i + 1] > t[2 * i] ? t[2 * i + 1] - t[2 * i] : 0, i}), all += took.back().first;
+      uint64_t computed = 0;
+      size_t computes = 0;
+      for (size_t i = 0; i < c.passes.size(); ++i) {
+        took.push_back({t[2 * i + 1] > t[2 * i] ? t[2 * i + 1] - t[2 * i] : 0, i}), all += took.back().first;
+        if (!c.passes[i].width && c.passes[i].height == 1) computed += took.back().first, ++computes;
+      }
       std::sort(took.rbegin(), took.rend());
       std::string said;
       for (size_t k = 0; k < took.size() && k < 4; ++k) {
         const Clock::Pass& p = c.passes[took[k].second];
         char text[160];
         std::snprintf(text, sizeof text, "%s %.1f ms %s %ux%u, %u draws (%u in halves), %u vertices (most %u)", k ? ";" : "", static_cast<double>(took[k].first) / 1e6,
-                      p.width ? "drawing" : "vertices", p.width, p.height, p.draws, p.halves, p.vertices, p.longest);
+                      p.width ? "drawing" : p.height == 1 ? "computing" : "vertices", p.width, p.height, p.draws, p.halves, p.vertices, p.longest);
         said += text;
       }
+      std::fprintf(stderr, "[picanative] of the GPU's time below, %.1f ms in %zu compute passes (transfers, copies, stores)\n", static_cast<double>(computed) / 1e6, computes);
       std::fprintf(stderr, "[picanative] the GPU took %.1f ms for %zu passes:%s; from the first to the last %.1f ms; the processor so far %.1f ms for %llu thousand vertices\n", static_cast<double>(all) / 1e6, c.passes.size(),
                    said.c_str(), to > from ? static_cast<double>(to - from) / 1e6 : 0.0, stats_.vertices_time * 1e3, static_cast<unsigned long long>(stats_.vertices_worked / 1000));
     }
@@ -3703,7 +3716,7 @@ fn e5(v: u32) -> u32 { return ((v >> 3u) << 3u) | (v >> 5u); }
   group.layout = pipeline.GetBindGroupLayout(0);
   group.entryCount = 2, group.entries = e;
   const wgpu::CommandEncoder encoder = gpu_.device.CreateCommandEncoder();
-  const wgpu::ComputePassEncoder pass = encoder.BeginComputePass();
+  const wgpu::ComputePassEncoder pass = compute_pass(encoder);
   pass.SetPipeline(pipeline);
   pass.SetBindGroup(0, gpu_.device.CreateBindGroup(&group));
   pass.DispatchWorkgroups((s.width * scale_ + 7) / 8, (s.height * scale_ + 7) / 8);
@@ -3758,7 +3771,7 @@ wgpu::TextureView Renderer::depth_as_color(Surface& s) {
   group.entryCount = 3;
   group.entries = e;
   const wgpu::CommandEncoder encoder = gpu_.device.CreateCommandEncoder();
-  const wgpu::ComputePassEncoder pass = encoder.BeginComputePass();
+  const wgpu::ComputePassEncoder pass = compute_pass(encoder);
   pass.SetPipeline(depth_color_pipeline_);
   pass.SetBindGroup(0, gpu_.device.CreateBindGroup(&group));
   pass.DispatchWorkgroups((s.width * scale_ + 7) / 8, (s.height * scale_ + 7) / 8);
@@ -3839,7 +3852,7 @@ struct P { w: u32, h: u32, sx: u32, sy: u32 };
   group.entryCount = 3;
   group.entries = e;
   const wgpu::CommandEncoder encoder = gpu_.device.CreateCommandEncoder();
-  const wgpu::ComputePassEncoder pass = encoder.BeginComputePass();
+  const wgpu::ComputePassEncoder pass = compute_pass(encoder);
   pass.SetPipeline(tiled_pipeline_);
   pass.SetBindGroup(0, gpu_.device.CreateBindGroup(&group));
   pass.DispatchWorkgroups((copy_width * scale_ + 7) / 8, (copy_height * scale_ + 7) / 8);
@@ -3881,7 +3894,7 @@ void Renderer::transferred_into(const wgpu::CommandEncoder& encoder, const wgpu:
   group.layout = transfer_pipeline_.GetBindGroupLayout(0);
   group.entryCount = 3;
   group.entries = e;
-  const wgpu::ComputePassEncoder pass = encoder.BeginComputePass();
+  const wgpu::ComputePassEncoder pass = compute_pass(encoder);
   pass.SetPipeline(transfer_pipeline_);
   pass.SetBindGroup(0, gpu_.device.CreateBindGroup(&group));
   const uint32_t groups = (p.words + 63) / 64;
