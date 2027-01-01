@@ -134,16 +134,20 @@ constexpr const char* kDepthWgsl = R"(
   let i = id.y * 65535u * 64u + id.x;
   if (i >= p.y) { return; }
   var word = 0u;
+  var last = 0xFFFFFFFFu; // each pixel looked at once
+  var value = 0u;
   for (var k = 0u; k < 4u; k++) {
     let at = i * 4u + k;
     let n = at / p.z;
+    if (n != last) {
+    last = n;
     let tile = n >> 6u;
     let place = vec2u((tile % (p.x >> 3u)) * 8u + ((n & 1u) | ((n >> 1u) & 2u) | ((n >> 2u) & 4u)),
                       (tile / (p.x >> 3u)) * 8u + (((n >> 1u) & 1u) | ((n >> 2u) & 2u) | ((n >> 3u) & 4u))) * p.w;
     let d = clamp(textureLoad(depth, place, 0), 0.0, 1.0);
-    var value = 0u;
     if (p.z == 2u) { value = u32(round(d * 65535.0)); }
     else { value = u32(d * 16777215.0) | ((textureLoad(stencil, place, 0).r & 0xFFu) << 24u); }
+    }
     word |= ((value >> ((at % p.z) * 8u)) & 0xFFu) << (k * 8u);
   }
   dst[i] = word;

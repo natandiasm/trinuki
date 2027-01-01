@@ -222,10 +222,14 @@ fn encoded(c: vec4u, format: u32) -> u32 {
   let sy = ((p.z >> 13u) & 1u) + 1u;
   let bpp = select(2u, select(3u, 4u, format == 0u), format <= 1u);
   var word = 0u;
+  var last = 0xFFFFFFFFu; // a pixel's bytes from one look at it: a word holds one of four bytes, or of two or three
+  var value = 0u;
   for (var b = 0u; b < 4u; b++) {
     let at = i * 4u + b;
     let pixel = at / bpp;
     if (pixel >= p.x * p.y) { break; }
+    if (pixel != last) {
+    last = pixel;
     var line = pixel / p.x;
     var x = pixel % p.x;
     if (((p.z >> 14u) & 1u) != 0u) { // in tiles, as a color buffer lies in memory
@@ -242,7 +246,9 @@ fn encoded(c: vec4u, format: u32) -> u32 {
     }
     let count = sx * sy;
     let c = (sum + vec4u(count / 2u)) / vec4u(count);
-    word |= ((encoded(c, format) >> ((at % bpp) * 8u)) & 0xFFu) << (b * 8u);
+    value = encoded(c, format);
+    }
+    word |= ((value >> ((at % bpp) * 8u)) & 0xFFu) << (b * 8u);
   }
   output[i] = word;
 }
@@ -2931,6 +2937,23 @@ void Renderer::start_clock(size_t draws) {
       std::fprintf(stderr, "[picanative] of the GPU's time below, %.1f ms in %zu compute passes: colors as in memory %.1f (%zu), depth as color %.1f (%zu) %.1f (%zu), transfers %.1f (%zu), bytes moved %.1f (%zu), depth bytes %.1f (%zu)\n",
                    static_cast<double>(computed) / 1e6, computes, kinds[1] / 1e6, kind_count[1], kinds[2] / 1e6, kind_count[2], kinds[3] / 1e6, kind_count[3],
                    kinds[4] / 1e6, kind_count[4], kinds[5] / 1e6, kind_count[5], kinds[6] / 1e6, kind_count[6]);
+      { // every pass in order: d drawing (size, draws), c compute (kind), v vertices; the gap before it when there is one
+        std::string all_of_them;
+        uint64_t end = 0;
+        for (size_t i = 0; i < c.passes.size(); ++i) {
+          const Clock::Pass& p = c.passes[i];
+          char text[96];
+          const double gap = end && t[2 * i] > end ? static_cast<double>(t[2 * i] - end) / 1e6 : 0.0;
+          const double ms = t[2 * i + 1] > t[2 * i] ? static_cast<double>(t[2 * i + 1] - t[2 * i]) / 1e6 : 0.0;
+          char gap_text[24] = "";
+          if (gap >= 0.05) std::snprintf(gap_text, sizeof gap_text, " +%.2f", gap);
+          if (p.width) std::snprintf(text, sizeof text, "%s d%ux%u/%u %.2f", gap_text, p.width, p.height, p.draws, ms);
+          else std::snprintf(text, sizeof text, "%s %c%u %.2f", gap_text, p.height ? 'c' : 'v', p.height, ms);
+          all_of_them += text;
+          end = std::max(end, t[2 * i + 1]);
+        }
+        std::fprintf(stderr, "[picanative] the GPU's passes in order:%s\n", all_of_them.c_str());
+      }
       std::fprintf(stderr, "[picanative] the GPU took %.1f ms for %zu passes:%s; from the first to the last %.1f ms; the processor so far %.1f ms for %llu thousand vertices\n", static_cast<double>(all) / 1e6, c.passes.size(),
                    said.c_str(), to > from ? static_cast<double>(to - from) / 1e6 : 0.0, stats_.vertices_time * 1e3, static_cast<unsigned long long>(stats_.vertices_worked / 1000));
     }
