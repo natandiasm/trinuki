@@ -10,7 +10,9 @@ JSON=$ROOT/work/dl/org.json.jar; mkdir -p "$ROOT/work/dl"
 echo "3cf6cd6892e32e2b4c1c39e0f52f5248a2f5b37646fdfbb79a66b46b618414ed  $JSON" | sha256sum -c --quiet
 export LC_ALL=C.UTF-8 # file names as on Android
 T=$(mktemp -d); trap 'rm -rf "${T:?}"' EXIT
-javac -nowarn -Xlint:-options -encoding UTF-8 --release 11 -cp "$JSON:$JAR" -d "$T/classes" "$ROOT"/stubs/fr/portnatif/sm3dl/*.java \
-  "$ROOT"/java/fr/portnatif/ctrnative/*.java "$ROOT"/java/trinuki/menu/*.java "$ROOT"/tests/trinuki/menu/*.java
+# the app against Android's classes alone, as build.sh does; the tests against the real org.json
+javac -nowarn -Xlint:-options -encoding UTF-8 --release 11 -cp "$JAR" -d "$T/classes" "$ROOT"/stubs/fr/portnatif/sm3dl/*.java \
+  "$ROOT"/java/fr/portnatif/ctrnative/*.java "$ROOT"/java/trinuki/menu/*.java
+javac -nowarn -Xlint:-options -encoding UTF-8 --release 11 -cp "$T/classes:$JSON:$JAR" -d "$T/classes" "$ROOT"/tests/trinuki/menu/*.java
 [ $# -gt 0 ] || set -- $(cd "$ROOT/tests/trinuki/menu" && ls *Test.java | sed 's/\.java$//')
 for t; do java -ea -cp "$T/classes:$JSON:$JAR" "trinuki.menu.$t"; echo "$t ok"; done
