@@ -499,7 +499,7 @@ private:
   wgpu::RenderPipeline depth_upload_;
   wgpu::BindGroupLayout depth_upload_layout_;
   wgpu::TextureView empty_texture_;
-  wgpu::ComputePipeline transfer_pipeline_;
+  wgpu::ComputePipeline transfer_pipeline_, transfer_pixels_pipeline_;
   // GPU transfers whose bytes memory does not have yet: read back when something reaches their range. A picture only
   // shown never leaves the GPU; one the CPU read last time (pictures_read_) is on its way at once, not waited for
   struct Delivery {
@@ -534,7 +534,7 @@ private:
   void depth_from(Surface& s, const wgpu::Buffer& from, uint32_t at);
   void color_from(const wgpu::CommandEncoder& encoder, Surface& s, const wgpu::Buffer& from, uint32_t at);
   wgpu::Buffer depth_bytes(const wgpu::CommandEncoder& encoder, Surface& s);
-  wgpu::ComputePipeline depth_pipeline_;
+  wgpu::ComputePipeline depth_pixels_pipeline_, depth_pipeline_;
   wgpu::Buffer gathered(uint32_t address, uint32_t size, uint32_t& at, bool own);
   bool transfer_late(uint32_t input, uint32_t output, uint32_t input_dimensions, uint32_t output_dimensions, uint32_t flags,
                      uint32_t input_bytes, uint32_t output_bytes);
@@ -542,7 +542,7 @@ private:
   void move_bytes(const wgpu::CommandEncoder& encoder, int what, const wgpu::Buffer& from, const wgpu::Buffer& to,
                   const uint32_t (&parameters)[12], uint32_t across, uint32_t down);
   wgpu::ShaderModule bytes_module_;
-  wgpu::ComputePipeline bytes_pipelines_[4];
+  wgpu::ComputePipeline bytes_pipelines_[5];
   std::set<uint32_t> pictures_read_;
   struct Picture {
     uint32_t address, size;

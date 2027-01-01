@@ -113,6 +113,55 @@ fn of_tiles(i: u32, width: u32) -> vec2u {
   }
   dst[i] = word;
 }
+// move_picture by whole pixels, with shifts for divisions: a thread for each group of output pixels whose bytes fill words
+// (Renderer::transfer_late: the output's sides a multiple of the group's)
+fn moved(x: u32, y: u32) -> u32 {
+  let origin = size_of(p.a.z);
+  let line = select(y, p.b.y - 1u - y, p.c.z != 0u);
+  var sum = vec4u(0u);
+  for (var dy = 0u; dy < p.c.y; dy++) {
+    for (var dx = 0u; dx < p.c.x; dx++) {
+      let sx = x * p.c.x + dx;
+      let sy = line * p.c.y + dy;
+      var n = sy * p.a.y + sx;
+      if (p.a.w != 0u) { n = in_tiles(sx, sy, p.a.y); }
+      sum += decoded(p.a.z, p.a.x + n * origin);
+    }
+  }
+  let shift = (p.c.x >> 1u) + (p.c.y >> 1u);
+  return encoded((sum + vec4u((1u << shift) >> 1u)) >> vec4u(shift), p.b.z);
+}
+fn out_place(x: u32, y: u32) -> u32 {
+  if (p.b.w == 0u) { return y * p.b.x + x; }
+  return in_tiles(x, y, p.b.x);
+}
+@compute @workgroup_size(8, 8) fn move_pixels(@builtin(global_invocation_id) id: vec3u) {
+  let format = p.b.z;
+  let tiles = p.b.w != 0u;
+  if (format == 0u) {
+    if (id.x >= p.b.x || id.y >= p.b.y) { return; }
+    dst[out_place(id.x, id.y)] = moved(id.x, id.y);
+  } else if (format == 1u) {
+    let x = id.x * select(4u, 2u, tiles);
+    let y = id.y * select(1u, 2u, tiles);
+    if (x >= p.b.x || y >= p.b.y) { return; }
+    let x2 = select(x + 2u, x, tiles);
+    let y2 = select(y, y + 1u, tiles);
+    let x3 = select(x + 3u, x + 1u, tiles);
+    let v0 = moved(x, y);
+    let v1 = moved(x + 1u, y);
+    let v2 = moved(x2, y2);
+    let v3 = moved(x3, y2);
+    let at = out_place(x, y) / 4u * 3u;
+    dst[at] = v0 | (v1 << 24u);
+    dst[at + 1u] = (v1 >> 8u) | (v2 << 16u);
+    dst[at + 2u] = (v2 >> 16u) | (v3 << 8u);
+  } else {
+    let x = id.x * 2u;
+    if (x >= p.b.x || id.y >= p.b.y) { return; }
+    dst[out_place(x, id.y) >> 1u] = (moved(x, id.y) & 0xFFFFu) | (moved(x + 1u, id.y) << 16u);
+  }
+}
 // a texture copy. a: where the input starts, its line, what it skips after each, words; b: the output's line and skip
 @compute @workgroup_size(64) fn move_lines(@builtin(global_invocation_id) id: vec3u) {
   let i = id.y * 65535u * 64u + id.x;
@@ -151,6 +200,42 @@ constexpr const char* kDepthWgsl = R"(
     word |= ((value >> ((at % p.z) * 8u)) & 0xFFu) << (k * 8u);
   }
   dst[i] = word;
+}
+// the same by whole pixels, with shifts for divisions: a word of D24S8, two pixels of D16, four of D24 (a square of two
+// by two, as tiles lie) in three words
+fn value_at(x: u32, y: u32) -> u32 {
+  let place = vec2u(x, y) * p.w;
+  let d = clamp(textureLoad(depth, place, 0), 0.0, 1.0);
+  if (p.z == 2u) { return u32(round(d * 65535.0)); }
+  if (p.z == 3u) { return u32(d * 16777215.0); }
+  return u32(d * 16777215.0) | ((textureLoad(stencil, place, 0).r & 0xFFu) << 24u);
+}
+fn tiled(x: u32, y: u32) -> u32 {
+  let m = (x & 1u) | ((y & 1u) << 1u) | ((x & 2u) << 1u) | ((y & 2u) << 2u) | ((x & 4u) << 2u) | ((y & 4u) << 3u);
+  return ((y >> 3u) * (p.x >> 3u) + (x >> 3u)) * 64u + m;
+}
+@compute @workgroup_size(8, 8) fn by_pixels(@builtin(global_invocation_id) id: vec3u) {
+  let height = p.y * 4u / (p.x * p.z);
+  if (p.z == 4u) {
+    if (id.x >= p.x || id.y >= height) { return; }
+    dst[tiled(id.x, id.y)] = value_at(id.x, id.y);
+  } else if (p.z == 2u) {
+    let x = id.x * 2u;
+    if (x >= p.x || id.y >= height) { return; }
+    dst[tiled(x, id.y) >> 1u] = value_at(x, id.y) | (value_at(x + 1u, id.y) << 16u);
+  } else {
+    let x = id.x * 2u;
+    let y = id.y * 2u;
+    if (x >= p.x || y >= height) { return; }
+    let v0 = value_at(x, y);
+    let v1 = value_at(x + 1u, y);
+    let v2 = value_at(x, y + 1u);
+    let v3 = value_at(x + 1u, y + 1u);
+    let at = tiled(x, y) / 4u * 3u;
+    dst[at] = v0 | (v1 << 24u);
+    dst[at + 1u] = (v1 >> 8u) | (v2 << 16u);
+    dst[at + 2u] = (v2 >> 16u) | (v3 << 8u);
+  }
 }
 )";
 
@@ -360,7 +445,7 @@ wgpu::Buffer Renderer::gathered(uint32_t address, uint32_t size, uint32_t& at, b
 }
 
 void Renderer::move_bytes(const wgpu::CommandEncoder& encoder, int what, const wgpu::Buffer& from, const wgpu::Buffer& to, const uint32_t (&parameters)[12], uint32_t across, uint32_t down) {
-  static constexpr const char* kEntries[4] = {"load", "move_picture", "move_lines", "load_depth"};
+  static constexpr const char* kEntries[5] = {"load", "move_picture", "move_lines", "load_depth", "move_pixels"};
   if (!bytes_pipelines_[what]) {
     if (!bytes_module_) bytes_module_ = shader_module(gpu_, kBytesWgsl);
     wgpu::ComputePipelineDescriptor cd{};
@@ -386,7 +471,12 @@ wgpu::Buffer Renderer::depth_bytes(const wgpu::CommandEncoder& encoder, Surface&
     wgpu::ComputePipelineDescriptor cd{};
     cd.compute.module = shader_module(gpu_, kDepthWgsl), cd.compute.entryPoint = "main";
     depth_pipeline_ = gpu_.device.CreateComputePipeline(&cd);
+    cd.compute.entryPoint = "by_pixels";
+    depth_pixels_pipeline_ = gpu_.device.CreateComputePipeline(&cd);
   }
+  static const bool bytes = std::getenv("PN_TRANSFER_BYTES") != nullptr;
+  const bool by_pixels = !bytes && s.width % 8 == 0 && s.height % 8 == 0 && s.bytes() == s.width * s.height * s.pixel_bytes();
+  const wgpu::ComputePipeline& pipeline = by_pixels ? depth_pixels_pipeline_ : depth_pipeline_;
   const uint32_t words = s.bytes() / 4, groups = (words + 63) / 64, p[4] = {s.width, words, s.pixel_bytes(), scale_};
   const wgpu::Buffer out = room(gpu_, s.bytes());
   wgpu::TextureViewDescriptor depth{}, stencil{};
@@ -397,12 +487,13 @@ wgpu::Buffer Renderer::depth_bytes(const wgpu::CommandEncoder& encoder, Surface&
   e[2].binding = 2, e[2].buffer = out;
   e[3].binding = 3, e[3].buffer = make_buffer(gpu_, p, sizeof p, wgpu::BufferUsage::Uniform), e[3].size = sizeof p;
   wgpu::BindGroupDescriptor group{};
-  group.layout = depth_pipeline_.GetBindGroupLayout(0);
+  group.layout = pipeline.GetBindGroupLayout(0);
   group.entryCount = 4, group.entries = e;
   const wgpu::ComputePassEncoder pass = compute_pass(encoder, 6);
-  pass.SetPipeline(depth_pipeline_);
+  pass.SetPipeline(pipeline);
   pass.SetBindGroup(0, gpu_.device.CreateBindGroup(&group));
-  pass.DispatchWorkgroups(std::min(groups, 65535u), (groups + 65534) / 65535);
+  if (by_pixels) pass.DispatchWorkgroups((s.width / (s.pixel_bytes() == 4 ? 1 : 2) + 7) / 8, (s.height / (s.pixel_bytes() == 3 ? 2 : 1) + 7) / 8);
+  else pass.DispatchWorkgroups(std::min(groups, 65535u), (groups + 65534) / 65535);
   pass.End();
   return out;
 }
@@ -506,15 +597,22 @@ bool Renderer::transfer_late(uint32_t input, uint32_t output, uint32_t input_dim
   const wgpu::Buffer out = room(gpu_, output_bytes);
   const uint32_t words = output_bytes / 4, groups = (words + 63) / 64;
   const std::array<uint32_t, 12> parameters{at, in_width, static_cast<uint32_t>(transfer_format(flags >> 8)), in_tiles, width, height, static_cast<uint32_t>(transfer_format(flags >> 12)), out_tiles, sx, sy, flags & 1, words};
-  along([this, from, out, parameters, groups](const wgpu::CommandEncoder& encoder) {
+  // by whole pixels when the output is made of whole groups of them (PN_TRANSFER_BYTES=1: not)
+  static const bool bytes = std::getenv("PN_TRANSFER_BYTES") != nullptr;
+  const uint32_t out_format = parameters[6], gx = out_format == 0 ? 1 : out_format == 1 ? (out_tiles ? 2 : 4) : 2, gy = out_format == 1 && out_tiles ? 2 : 1;
+  const uint32_t out_bpp = out_format == 0 ? 4 : out_format == 1 ? 3 : 2;
+  const bool by_pixels = !bytes && out_format <= 4 && width % gx == 0 && height % gy == 0 && uint64_t{width} * height * out_bpp == output_bytes;
+  const int what = by_pixels ? 4 : 1;
+  const uint32_t across = by_pixels ? (width / gx + 7) / 8 : std::min(groups, 65535u), down = by_pixels ? (height / gy + 7) / 8 : (groups + 65534) / 65535;
+  along([this, from, out, parameters, what, across, down](const wgpu::CommandEncoder& encoder) {
     uint32_t p[12];
     std::copy(parameters.begin(), parameters.end(), p);
-    move_bytes(encoder, 1, from, out, p, std::min(groups, 65535u), (groups + 65534) / 65535);
+    move_bytes(encoder, what, from, out, p, across, down);
   }, nullptr, false);
   if (between_) {
     uint32_t p[12];
     std::copy(parameters.begin(), parameters.end(), p);
-    keep_bytes(1, from, out, p, std::min(groups, 65535u), (groups + 65534) / 65535);
+    keep_bytes(what, from, out, p, across, down);
   }
   deliver_later(output, output_bytes, out);
   if (!out_tiles) pictures_.push_back({output, output_bytes, out, nullptr, false}); // to be shown from there

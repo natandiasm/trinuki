@@ -252,6 +252,59 @@ fn encoded(c: vec4u, format: u32) -> u32 {
   }
   output[i] = word;
 }
+// The same by whole pixels, with shifts for divisions (a GPU's division is many instructions): a thread for each group of
+// pixels whose bytes fill words, as memory lies (a word of RGBA8, two pixels of two bytes, four of RGB8 in three words; in
+// tiles, four are a square of two by two). p.x and p.y a multiple of the group's sides (Renderer::transferred_into)
+fn averaged(x: u32, y: u32) -> vec4u {
+  let first = (p.z >> 16u) & 1023u;
+  let scale = p.z >> 26u;
+  let sx = ((p.z >> 12u) & 1u) + 1u;
+  let sy = ((p.z >> 13u) & 1u) + 1u;
+  let line = select(y, p.y - 1u - y, ((p.z >> 8u) & 1u) != 0u);
+  var sum = vec4u(0u);
+  for (var dy = 0u; dy < sy; dy++) {
+    for (var dx = 0u; dx < sx; dx++) {
+      sum += fetched((x * sx + dx) * scale, (first + line * sy + dy) * scale);
+    }
+  }
+  let shift = (sx >> 1u) + (sy >> 1u); // the count is 1, 2 or 4
+  return (sum + vec4u((1u << shift) >> 1u)) >> vec4u(shift);
+}
+fn place(x: u32, y: u32) -> u32 { // the pixel's place among those in memory
+  if (((p.z >> 14u) & 1u) == 0u) { return y * p.x + x; }
+  let m = (x & 1u) | ((y & 1u) << 1u) | ((x & 2u) << 1u) | ((y & 2u) << 2u) | ((x & 4u) << 2u) | ((y & 4u) << 3u);
+  return ((y >> 3u) * (p.x >> 3u) + (x >> 3u)) * 64u + m;
+}
+@compute @workgroup_size(8, 8) fn by_pixels(@builtin(global_invocation_id) id: vec3u) {
+  let format = p.z & 0xFFu;
+  let tiles = ((p.z >> 14u) & 1u) != 0u;
+  if (format == 0u) { // a word a pixel
+    if (id.x >= p.x || id.y >= p.y) { return; }
+    output[place(id.x, id.y)] = encoded(averaged(id.x, id.y), 0u);
+  } else if (format == 1u) { // four pixels in three words
+    let gx = select(4u, 2u, tiles);
+    let gy = select(1u, 2u, tiles);
+    let x = id.x * gx;
+    let y = id.y * gy;
+    if (x >= p.x || y >= p.y) { return; }
+    let x1 = select(x + 1u, x + 1u, tiles);
+    let x2 = select(x + 2u, x, tiles);
+    let y2 = select(y, y + 1u, tiles);
+    let x3 = select(x + 3u, x + 1u, tiles);
+    let v0 = encoded(averaged(x, y), 1u);
+    let v1 = encoded(averaged(x1, y), 1u);
+    let v2 = encoded(averaged(x2, y2), 1u);
+    let v3 = encoded(averaged(x3, y2), 1u);
+    let at = place(x, y) / 4u * 3u;
+    output[at] = v0 | (v1 << 24u);
+    output[at + 1u] = (v1 >> 8u) | (v2 << 16u);
+    output[at + 2u] = (v2 >> 16u) | (v3 << 8u);
+  } else { // two pixels of two bytes
+    let x = id.x * 2u;
+    if (x >= p.x || id.y >= p.y) { return; }
+    output[place(x, id.y) >> 1u] = encoded(averaged(x, id.y), format) | (encoded(averaged(x + 1u, id.y), format) << 16u);
+  }
+}
 )";
 
 } // namespace
@@ -350,6 +403,8 @@ Renderer::Renderer(gpu::Context& gpu, Memory& memory, bool cache_surfaces, bool 
   cd.compute.module = module(gpu_, kTransferWgsl);
   cd.compute.entryPoint = "main";
   transfer_pipeline_ = gpu_.device.CreateComputePipeline(&cd);
+  cd.compute.entryPoint = "by_pixels";
+  transfer_pixels_pipeline_ = gpu_.device.CreateComputePipeline(&cd);
 }
 
 Renderer::~Renderer() {
@@ -3917,14 +3972,25 @@ void Renderer::transferred_into(const wgpu::CommandEncoder& encoder, const wgpu:
   e[1].binding = 1, e[1].buffer = out, e[1].size = out_size;
   e[2].binding = 2, e[2].buffer = uniform, e[2].size = sizeof p;
   wgpu::BindGroupDescriptor group{};
-  group.layout = transfer_pipeline_.GetBindGroupLayout(0);
+  // by whole pixels when the picture is made of whole groups of them (PN_TRANSFER_BYTES=1: not)
+  static const bool bytes = std::getenv("PN_TRANSFER_BYTES") != nullptr;
+  const uint32_t format = p.how & 0xFF, tiles = p.how >> 14 & 1;
+  const uint32_t gx = format == 0 ? 1 : format == 1 ? (tiles ? 2 : 4) : 2, gy = format == 1 && tiles ? 2 : 1;
+  const bool by_pixels = !bytes && format <= 4 && p.width % gx == 0 && p.height % gy == 0 && (!tiles || (p.width % 8 == 0 && p.height % 8 == 0)) &&
+                         uint64_t{p.width} * p.height * (format == 0 ? 4 : format == 1 ? 3 : 2) == uint64_t{p.words} * 4;
+  const wgpu::ComputePipeline& pipeline = by_pixels ? transfer_pixels_pipeline_ : transfer_pipeline_;
+  group.layout = pipeline.GetBindGroupLayout(0);
   group.entryCount = 3;
   group.entries = e;
   const wgpu::ComputePassEncoder pass = compute_pass(encoder, 4);
-  pass.SetPipeline(transfer_pipeline_);
+  pass.SetPipeline(pipeline);
   pass.SetBindGroup(0, gpu_.device.CreateBindGroup(&group));
-  const uint32_t groups = (p.words + 63) / 64;
-  pass.DispatchWorkgroups(std::min(groups, 65535u), (groups + 65534) / 65535);
+  if (by_pixels) {
+    pass.DispatchWorkgroups((p.width / gx + 7) / 8, (p.height / gy + 7) / 8);
+  } else {
+    const uint32_t groups = (p.words + 63) / 64;
+    pass.DispatchWorkgroups(std::min(groups, 65535u), (groups + 65534) / 65535);
+  }
   pass.End();
 }
 
