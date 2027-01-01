@@ -2,6 +2,8 @@ package trinuki.menu;
 
 import java.io.BufferedInputStream;
 import java.io.BufferedOutputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.DataOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
@@ -11,8 +13,12 @@ import java.io.OutputStream;
 import java.io.RandomAccessFile;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.security.DigestInputStream;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.Date;
 import java.util.List;
@@ -24,7 +30,10 @@ import java.util.zip.ZipOutputStream;
 // Files: small helpers, and a game's saves in and out of a zip.
 final class SaveFiles {
   private static final String LABEL = "Trinuki-saves.txt"; // in the zip: whose saves these are
-  private static final int BACKUPS = 5;
+  private static final String CLOUD = "Trinuki-cloud.txt"; // in a cloud's zip: how many files it holds, of CLOUD_FOLDERS alone
+  private static final int BACKUPS = 5, LONGEST_TITLE = 60;
+  /** What a cloud keeps of the saves: what the game itself wrote. */
+  static final List<String> CLOUD_FOLDERS = Arrays.asList("savedata", "extdata");
 
   static void erase(File f) {
     if (!Files.isSymbolicLink(f.toPath())) {
@@ -83,14 +92,21 @@ final class SaveFiles {
     if (!part.renameTo(f)) throw new IOException("could not write " + f.getName());
   }
 
-  static void exportZip(Game j, OutputStream to) throws IOException {
+  static void exportZip(Game j, OutputStream to) throws IOException { exportZip(j.saves(), j.name, j.rom.title, walk(j.saves()), false, to); }
+
+  /** Only what a cloud keeps, in a zip that importZip puts back without touching the other folders. */
+  static void exportCloud(File saves, String name, String title, OutputStream to) throws IOException {
+    List<File> files = cloudFiles(saves);
+    if (files.isEmpty()) throw new IOException("There are no saves to send.");
+    exportZip(saves, name, title, files, true, to);
+  }
+
+  private static void exportZip(File saves, String name, String title, List<File> files, boolean cloud, OutputStream to) throws IOException {
     try (ZipOutputStream zip = new ZipOutputStream(new BufferedOutputStream(to))) {
-      zip.putNextEntry(new ZipEntry(LABEL));
-      zip.write((j.name + "\n" + j.rom.title + "\n").getBytes(StandardCharsets.UTF_8));
-      zip.closeEntry();
-      String root = j.saves().getPath() + "/";
-      for (File f : walk(j.saves())) {
-        ZipEntry e = new ZipEntry(f.getPath().substring(root.length()));
+      label(zip, LABEL, name + "\n" + title + "\n");
+      if (cloud) label(zip, CLOUD, files.size() + "\n");
+      for (File f : files) {
+        ZipEntry e = new ZipEntry(inside(saves, f));
         e.setTime(f.lastModified());
         zip.putNextEntry(e);
         Files.copy(f.toPath(), zip);
@@ -99,67 +115,173 @@ final class SaveFiles {
     }
   }
 
-  static List<File> backups(Game j) {
+  private static void label(ZipOutputStream zip, String name, String text) throws IOException {
+    zip.putNextEntry(new ZipEntry(name));
+    zip.write(text.getBytes(StandardCharsets.UTF_8));
+    zip.closeEntry();
+  }
+
+  private static String inside(File folder, File f) { return f.getPath().substring(folder.getPath().length() + 1); }
+
+  private static List<File> cloudFiles(File saves) {
+    List<File> files = new ArrayList<>();
+    for (String folder : CLOUD_FOLDERS) files.addAll(walk(new File(saves, folder)));
+    return files;
+  }
+
+  /** What tells two games' saves apart, of what a cloud keeps: names and contents, not dates. No saves: null. */
+  static String fingerprint(File saves) throws IOException {
+    List<File> files = cloudFiles(saves);
+    if (files.isEmpty()) return null;
+    files.sort((a, b) -> a.getPath().compareTo(b.getPath()));
+    MessageDigest sum;
+    try {
+      sum = MessageDigest.getInstance("SHA-256");
+    } catch (NoSuchAlgorithmException e) { // every Android has it
+      throw new IOException(e);
+    }
+    byte[] b = new byte[65536];
+    for (File f : files) {
+      // the sizes go in too: a name's end and a file's start are never taken for each other
+      ByteArrayOutputStream head = new ByteArrayOutputStream();
+      byte[] name = inside(saves, f).getBytes(StandardCharsets.UTF_8);
+      DataOutputStream out = new DataOutputStream(head);
+      out.writeInt(name.length);
+      out.write(name);
+      out.writeLong(f.length());
+      sum.update(head.toByteArray());
+      try (InputStream in = new DigestInputStream(new FileInputStream(f), sum)) {
+        while (in.read(b) > 0) continue;
+      }
+    }
+    StringBuilder hex = new StringBuilder();
+    for (byte x : sum.digest()) hex.append(String.format(Locale.ROOT, "%02x", x));
+    return hex.toString();
+  }
+
+  /** Where a game's saves are in the cloud: a title a person knows, and the game's name, which is what counts. */
+  static String cloudPath(String title, String name) {
+    StringBuilder safe = new StringBuilder();
+    title.codePoints().forEach(c -> {
+      if (Character.isLetterOrDigit(c) || c == '-' || c == '_') safe.appendCodePoint(c);
+      else if (safe.length() > 0 && safe.charAt(safe.length() - 1) != ' ') safe.append(' ');
+    });
+    if (safe.length() > LONGEST_TITLE) safe.setLength(Character.isHighSurrogate(safe.charAt(LONGEST_TITLE - 1)) ? LONGEST_TITLE - 1 : LONGEST_TITLE);
+    String shown = safe.toString().trim();
+    return "/" + (shown.isEmpty() ? "Game" : shown) + " [" + name + "].zip";
+  }
+
+  /** A cloud's zip read whole, as importZip would: the fingerprint of its saves. work: a folder of its own, erased after. */
+  static String inspectCloud(String name, File zip, File work) throws IOException {
+    erase(work);
+    try (InputStream in = new FileInputStream(zip)) {
+      if (!work.mkdirs()) throw new IOException("could not create a folder");
+      if (!unpack(name, in, work).cloud) throw new IOException("This file is not a cloud save of Trinuki.");
+      String print = fingerprint(work);
+      if (print == null) throw new IOException("There are no saves in this zip.");
+      return print;
+    } finally {
+      erase(work);
+    }
+  }
+
+  static List<File> backups(Game j) { return backups(j.folder); }
+
+  private static List<File> backups(File game) {
     List<File> list = new ArrayList<>();
-    File[] f = new File(j.folder, "backups").listFiles((d, n) -> n.endsWith(".zip"));
+    File[] f = new File(game, "backups").listFiles((d, n) -> n.endsWith(".zip"));
     if (f != null) Collections.addAll(list, f);
     list.sort((a, b) -> b.getName().compareTo(a.getName()));
     return list;
   }
 
   /** The saves as they are, kept in the game's backups folder (the last few). Nothing to keep: null. */
-  static File backUp(Game j) throws IOException {
-    if (walk(j.saves()).isEmpty()) return null;
-    File folder = new File(j.folder, "backups");
+  static File backUp(Game j) throws IOException { return backUp(j.folder, j.name, j.rom.title); }
+
+  static File backUp(File game, String name, String title) throws IOException {
+    File saves = new File(game, "user"), folder = new File(game, "backups");
+    List<File> files = walk(saves);
+    if (files.isEmpty()) return null;
     if (!folder.isDirectory() && !folder.mkdirs()) throw new IOException("could not create the backups folder");
     File zip = new File(folder, new SimpleDateFormat("yyyy-MM-dd-HHmmss-SSS", Locale.ROOT).format(new Date()) + ".zip"), part = new File(zip.getPath() + ".part");
-    exportZip(j, new FileOutputStream(part));
+    exportZip(saves, name, title, files, false, new FileOutputStream(part));
     if (!part.renameTo(zip)) throw new IOException("could not write the backup");
-    List<File> all = backups(j);
+    List<File> all = backups(game);
     for (int i = BACKUPS; i < all.size(); ++i) all.get(i).delete();
     return zip;
   }
 
   /**
    * The saves replaced by a zip's: unpacked whole beside them first, the current ones backed up, then the folders
-   * swapped. Anything wrong with the zip leaves the saves untouched.
+   * swapped. Anything wrong with the zip leaves the saves untouched. A cloud's zip replaces only what a cloud keeps.
    */
-  static int importZip(Game j, InputStream from) throws IOException {
-    File fresh = new File(j.folder, "user.new"), previous = new File(j.folder, "user.old");
+  static int importZip(Game j, InputStream from) throws IOException { return importZip(j.folder, j.name, j.rom.title, from); }
+
+  static int importZip(File game, String name, String title, InputStream from) throws IOException {
+    File saves = new File(game, "user"), fresh = new File(game, "user.new"), previous = new File(game, "user.old");
     erase(fresh);
     try {
       if (!fresh.mkdirs()) throw new IOException("could not create a folder");
-      int n = unpack(j, from, fresh);
-      if (n == 0) throw new IOException("There are no saves in this zip.");
-      backUp(j);
+      Unpacked zip = unpack(name, from, fresh);
+      if (zip.cloud) keepOthers(saves, fresh);
+      if (zip.files == 0 || zip.cloud && cloudFiles(fresh).isEmpty()) throw new IOException("There are no saves in this zip.");
+      backUp(game, name, title);
       erase(previous);
-      if (j.saves().exists() && !j.saves().renameTo(previous)) throw new IOException("could not replace the saves");
-      if (!fresh.renameTo(j.saves())) {
-        previous.renameTo(j.saves());
+      if (saves.exists() && !saves.renameTo(previous)) throw new IOException("could not replace the saves");
+      if (!fresh.renameTo(saves)) {
+        previous.renameTo(saves);
         throw new IOException("could not replace the saves");
       }
       erase(previous);
-      return n;
+      return zip.files;
     } finally {
       erase(fresh);
     }
   }
 
-  private static int unpack(Game j, InputStream from, File to) throws IOException {
+  // what a cloud does not keep, copied beside its saves: moved, a stop half way would lose it
+  private static void keepOthers(File saves, File fresh) throws IOException {
+    File[] taken = fresh.listFiles((d, n) -> !CLOUD_FOLDERS.contains(n)), own = saves.listFiles((d, n) -> !CLOUD_FOLDERS.contains(n));
+    if (taken != null) for (File f : taken) erase(f);
+    if (own != null) for (File f : own) copy(f, new File(fresh, f.getName()));
+  }
+
+  private static void copy(File from, File to) throws IOException {
+    if (from.isDirectory()) {
+      File[] inner = from.listFiles();
+      if (inner == null || !to.mkdir()) throw new IOException("could not copy " + from.getName());
+      for (File f : inner) copy(f, new File(to, f.getName()));
+      return;
+    }
+    if (to.getParentFile().getUsableSpace() - from.length() < 64 << 20) throw new IOException("There is not enough free space on this device.");
+    Files.copy(from.toPath(), to.toPath());
+    to.setLastModified(from.lastModified());
+  }
+
+  private static final class Unpacked {
+    int files;
+    boolean cloud; // a cloud's zip, and whole
+  }
+
+  private static Unpacked unpack(String game, InputStream from, File to) throws IOException {
     String root = to.getCanonicalPath() + File.separator;
     int n = 0, known = 0;
+    boolean labelled = false;
+    String count = null;
     try (ZipInputStream zip = new ZipInputStream(new BufferedInputStream(from))) {
       byte[] b = new byte[65536];
       for (ZipEntry e; (e = zip.getNextEntry()) != null;) {
         String name = e.getName().replace('\\', '/');
         if (name.equals(LABEL)) {
-          byte[] label = new byte[256];
-          int readCount = 0;
-          for (int k; readCount < label.length && (k = zip.read(label, readCount, label.length - readCount)) > 0;) readCount += k;
-          String[] lines = new String(label, 0, readCount, StandardCharsets.UTF_8).split("\n");
-          if (!lines[0].equals(j.name))
+          String[] lines = start(zip).split("\n");
+          if (!lines[0].equals(game))
             throw new IOException("These saves belong to another game" + (lines.length > 1 ? ": " + lines[1] : "") + ".");
           ++known;
+          labelled = true;
+          continue;
+        }
+        if (name.equals(CLOUD)) {
+          count = start(zip).trim();
           continue;
         }
         if (name.startsWith("user/")) name = name.substring(5); // the folder itself zipped by hand
@@ -185,6 +307,18 @@ final class SaveFiles {
       throw new IOException("The zip is damaged.");
     }
     if (known == 0) throw new IOException("This file is not a Trinuki saves zip.");
-    return n;
+    // a zip cut between two files reads as a shorter one
+    if (count != null && !(labelled && count.equals(String.valueOf(n)))) throw new IOException("The zip is damaged.");
+    Unpacked all = new Unpacked();
+    all.files = n;
+    all.cloud = count != null;
+    return all;
+  }
+
+  private static String start(InputStream in) throws IOException {
+    byte[] b = new byte[256];
+    int n = 0;
+    for (int k; n < b.length && (k = in.read(b, n, b.length - n)) > 0;) n += k;
+    return new String(b, 0, n, StandardCharsets.UTF_8);
   }
 }
