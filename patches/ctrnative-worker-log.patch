@@ -1,0 +1,47 @@
+diff -ru a/src/host/gsp.cpp b/src/host/gsp.cpp
+--- a/src/host/gsp.cpp	2027-01-01 00:21:29.199839019 +0000
++++ b/src/host/gsp.cpp	2027-01-01 00:21:46.228443231 +0000
+@@ -408,9 +408,17 @@
+       pn_lock(engine_);
+       waited += std::chrono::duration<double>(std::chrono::steady_clock::now() - began).count();
+     }
++    const auto job_from = log ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+     execute(job);
+     if (job.put_back) engine_interp_->cmdlist_restore(*job.put_back);
+     if (log) pn_unlock(engine_);
++    // of the time at work, by kind: 0 DMA, 1 list, 2 fill, 3 display transfer, 4 copy, 5 the cache flushed, 6 others
++    static double by_kind[7] = {};
++    static int kind_count[7] = {};
++    if (log) {
++      const int kind = job.id <= 4 ? static_cast<int>(job.id) : job.id == 0x108 ? 5 : 6;
++      by_kind[kind] += std::chrono::duration<double>(std::chrono::steady_clock::now() - job_from).count(), ++kind_count[kind];
++    }
+ #if defined(__ANDROID__)
+     if (hint_session) {
+       const auto elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - hint_from).count();
+@@ -435,6 +443,25 @@
+                      1000 * busy / lists, 1000 * waited / lists, 100 * busy / wall, lists / wall, 10);
+         std::fprintf(stderr, "[gsp-worker] ms a list: asked to started %.3f, ended to interrupts given %.3f, given to the next asked %.3f%c",
+                      trip_[0].exchange(0) / 1e6 / lists, trip_[1].exchange(0) / 1e6 / lists, trip_[2].exchange(0) / 1e6 / lists, 10);
++        std::fprintf(stderr, "[gsp-worker] ms of the %.0f ms at work: lists %.0f (%d), fills %.0f (%d), display transfers %.0f (%d), copies %.0f (%d), "
++                     "DMA %.0f (%d), cache flushed %.0f (%d), others %.0f (%d)%c", 1000 * busy, 1000 * by_kind[1], kind_count[1], 1000 * by_kind[2], kind_count[2],
++                     1000 * by_kind[3], kind_count[3], 1000 * by_kind[4], kind_count[4], 1000 * by_kind[0], kind_count[0], 1000 * by_kind[5], kind_count[5],
++                     1000 * by_kind[6], kind_count[6], 10);
++#if defined(__linux__)
++        // the kernel's count for this thread: time on a core, and time ready but waiting for one
++        static unsigned long long ran_before = 0, queued_before = 0;
++        unsigned long long ran = 0, queued = 0;
++        if (std::FILE* f = std::fopen("/proc/thread-self/schedstat", "re")) {
++          if (std::fscanf(f, "%llu %llu", &ran, &queued) != 2) ran = queued = 0;
++          std::fclose(f);
++        }
++        if (ran_before)
++          std::fprintf(stderr, "[gsp-worker] of %.0f ms: on a core %.0f ms, ready but waiting for a core %.0f ms%c", 1000 * wall, (ran - ran_before) / 1e6,
++                       (queued - queued_before) / 1e6, 10);
++        ran_before = ran, queued_before = queued;
++#endif
++        for (auto& k : by_kind) k = 0;
++        for (auto& k : kind_count) k = 0;
+         busy = 0, waited = 0, lists = 0, since = ended;
+       }
+     }
