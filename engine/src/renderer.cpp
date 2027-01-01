@@ -1191,6 +1191,7 @@ wgpu::TextureView Renderer::chain_texture(const pica::State& state, uint32_t add
     }
   }
   submit_for(of, chain.view); // the draws into the levels first, and those that read the texture as it was
+  flush_ops(); // (a copy into its levels among them: written at once below)
   if (!chain.texture) {
     std::erase_if(chains_, [&](const auto& c) { return c.second.used + 600 < tick_; });
     wgpu::TextureDescriptor td{};
@@ -1244,7 +1245,7 @@ wgpu::TextureView Renderer::chain_texture(const pica::State& state, uint32_t add
     at += size;
   }
   const wgpu::CommandBuffer commands = encoder.Finish();
-  gpu_.queue.Submit(1, &commands);
+  send(commands);
   chain.made_of = std::move(made_of);
   ++stats_.chains_made;
   return chain.view;
@@ -3100,6 +3101,11 @@ void Renderer::encode_draws(const wgpu::CommandEncoder& encoder, const std::vect
       if (s->clearing && s->view)
         for (const wgpu::TextureView& view : d.views)
           if (view.Get() == s->view.Get() && s->clearing) begin_pass(s, nullptr), end_pass();
+    if (d.op) {
+      end_pass();
+      (*d.op)(encoder);
+      continue;
+    }
     if (d.copies) {
       end_pass();
       for (const PendingDraw::Copy& c : *d.copies) {
@@ -3319,6 +3325,7 @@ void Renderer::submit(const std::vector<Surface*>& back) {
   }
   const wgpu::CommandBuffer commands = encoder.Finish();
   gpu_.queue.Submit(1, &commands);
+  ops_pending_ = 0;
   if (timed) clock_->mapped = start_reading(clock_->read, Clock::kPasses * 16);
   stats_.encode += std::chrono::duration<double>(std::chrono::steady_clock::now() - encode_start).count();
   Timed waited{stats_.wait};
@@ -3702,7 +3709,7 @@ fn e5(v: u32) -> u32 { return ((v >> 3u) << 3u) | (v >> 5u); }
   pass.DispatchWorkgroups((s.width * scale_ + 7) / 8, (s.height * scale_ + 7) / 8);
   pass.End();
   const wgpu::CommandBuffer commands = encoder.Finish();
-  gpu_.queue.Submit(1, &commands);
+  send(commands);
   s.as_color_version = s.version;
   return s.as_color_view;
 }
@@ -3757,7 +3764,7 @@ wgpu::TextureView Renderer::depth_as_color(Surface& s) {
   pass.DispatchWorkgroups((s.width * scale_ + 7) / 8, (s.height * scale_ + 7) / 8);
   pass.End();
   const wgpu::CommandBuffer commands = encoder.Finish();
-  gpu_.queue.Submit(1, &commands);
+  send(commands);
   s.as_color_version = s.version;
   return s.as_color_view;
 }
@@ -3838,7 +3845,7 @@ struct P { w: u32, h: u32, sx: u32, sy: u32 };
   pass.DispatchWorkgroups((copy_width * scale_ + 7) / 8, (copy_height * scale_ + 7) / 8);
   pass.End();
   const wgpu::CommandBuffer commands = encoder.Finish();
-  gpu_.queue.Submit(1, &commands);
+  send(commands);
   ++stats_.gpu_tiled_transfers;
   if (between_) keep_loaded(out);
   ++out.version;
@@ -3849,16 +3856,26 @@ struct P { w: u32, h: u32, sx: u32, sy: u32 };
 }
 
 // the linear picture a display transfer makes of a surface
-wgpu::Buffer Renderer::transferred(const wgpu::CommandEncoder& encoder, const wgpu::Texture& from, const Shown& p) {
+wgpu::Buffer Renderer::transferred_buffer(const Shown& p) {
   wgpu::BufferDescriptor bd{};
   bd.size = uint64_t{p.words} * 4;
   bd.usage = wgpu::BufferUsage::Storage | wgpu::BufferUsage::CopySrc;
-  const wgpu::Buffer out = gpu_.device.CreateBuffer(&bd);
+  return gpu_.device.CreateBuffer(&bd);
+}
+
+wgpu::Buffer Renderer::transferred(const wgpu::CommandEncoder& encoder, const wgpu::Texture& from, const Shown& p) {
+  const wgpu::Buffer out = transferred_buffer(p);
+  transferred_into(encoder, from, p, out);
+  return out;
+}
+
+void Renderer::transferred_into(const wgpu::CommandEncoder& encoder, const wgpu::Texture& from, const Shown& p, const wgpu::Buffer& out) {
+  const uint64_t out_size = uint64_t{p.words} * 4;
   const wgpu::Buffer uniform = make_buffer(gpu_, &p, sizeof p, wgpu::BufferUsage::Uniform);
   const wgpu::TextureView view = from.CreateView();
   wgpu::BindGroupEntry e[3] = {};
   e[0].binding = 0, e[0].textureView = view;
-  e[1].binding = 1, e[1].buffer = out, e[1].size = bd.size;
+  e[1].binding = 1, e[1].buffer = out, e[1].size = out_size;
   e[2].binding = 2, e[2].buffer = uniform, e[2].size = sizeof p;
   wgpu::BindGroupDescriptor group{};
   group.layout = transfer_pipeline_.GetBindGroupLayout(0);
@@ -3870,7 +3887,6 @@ wgpu::Buffer Renderer::transferred(const wgpu::CommandEncoder& encoder, const wg
   const uint32_t groups = (p.words + 63) / 64;
   pass.DispatchWorkgroups(std::min(groups, 65535u), (groups + 65534) / 65535);
   pass.End();
-  return out;
 }
 
 // what the window shows above the console's resolution: the pixels transferred, at the scale (its filter averages a
@@ -3888,7 +3904,7 @@ wgpu::TextureView Renderer::transferred_scaled(const wgpu::Texture& source, cons
   const wgpu::CommandEncoder copier = gpu_.device.CreateCommandEncoder();
   copier.CopyTextureToTexture(&from, &to, &td.size);
   const wgpu::CommandBuffer copied = copier.Finish();
-  gpu_.queue.Submit(1, &copied);
+  send(copied);
   return copy.CreateView();
 }
 
@@ -3963,7 +3979,7 @@ bool Renderer::gpu_transfer(uint32_t input, uint32_t output, uint32_t input_dime
   wgpu::Buffer back;
   if (wanted) back = read_back_buffer(encoder, out, uint64_t{words} * 4);
   const wgpu::CommandBuffer commands = encoder.Finish();
-  gpu_.queue.Submit(1, &commands);
+  send(commands);
   ++stats_.gpu_transfers;
 
   // write_back(output) delivered what overlapped: deliveries never overlap
@@ -4039,13 +4055,14 @@ void Renderer::deliver(uint32_t address, uint32_t size) {
     const double before = stats_.wait;
     std::optional<Timed> waited{std::in_place, stats_.wait};
     if (!d.buffer) {
+      flush_ops(); // what makes it first
       pictures_read_.insert(d.address);
       ++stats_.pictures_fetched;
       const uint64_t whole = (d.size + 3) & ~3u;
       const wgpu::CommandEncoder encoder = gpu_.device.CreateCommandEncoder();
       d.buffer = read_back_buffer(encoder, d.picture, whole, d.at);
       const wgpu::CommandBuffer commands = encoder.Finish();
-      gpu_.queue.Submit(1, &commands);
+      send(commands);
       d.mapped = start_reading(d.buffer, whole);
     }
     gpu_.queue.wait(gpu_.instance, d.mapped, UINT64_MAX);
@@ -4118,7 +4135,7 @@ bool Renderer::gpu_texture_copy(uint32_t input, uint32_t output, uint32_t size, 
     const wgpu::CommandEncoder encoder = gpu_.device.CreateCommandEncoder();
     encoder.CopyTextureToTexture(&src, &dst, &extent);
     const wgpu::CommandBuffer commands = encoder.Finish();
-    gpu_.queue.Submit(1, &commands);
+    send(commands);
     ++stats_.gpu_texture_copies;
     ++out.version;
     if (between_) keep_loaded(out);

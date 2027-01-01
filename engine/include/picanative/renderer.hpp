@@ -125,6 +125,8 @@ public:
   // shows a screen from it without reading anything back.
   wgpu::Buffer picture(uint32_t address, uint32_t size) const;
   wgpu::Buffer picture_late(uint32_t address, uint32_t size);
+  // the small operations waiting among the draws (along) handed to the GPU: before anything outside reads what they made
+  void flush_ops() { if (ops_pending_) submit({}); }
   // with a resolution scale: the picture at that resolution, as the surface
   // it came from had it (flipped when the transfer flipped), or null
   wgpu::TextureView picture_view(uint32_t address, bool& flip) const;
@@ -251,6 +253,13 @@ private:
   // runs the pending work, and writes back the surfaces listed
   void submit(const std::vector<Surface*>& back);
   void submit_for(const std::vector<Surface*>& read, const wgpu::TextureView& written);
+  // A small operation's commands, in order with the draws waiting: encoded along with them at the next submit, rather
+  // than handed to the GPU by a submit of their own (the draws first). `reads`: a color buffer it reads, as a draw reads
+  // a texture. At once where pictures are made between the game's, or with PN_NO_ALONG=1
+  void along(std::function<void(const wgpu::CommandEncoder&)> commands, Surface* reads = nullptr, bool draws_first = true);
+  // commands of their own handed to the GPU, after the operations waiting among the draws
+  void send(const wgpu::CommandBuffer& commands) { flush_ops(); gpu_.queue.Submit(1, &commands); }
+  size_t ops_pending_ = 0;
   // the buffers the offsets of some draws are in
   struct DrawBuffers {
     wgpu::Buffer arena, luts, uniforms;
@@ -290,6 +299,8 @@ private:
     uint32_t width, height, how, words;
   };
   wgpu::Buffer transferred(const wgpu::CommandEncoder& encoder, const wgpu::Texture& from, const Shown& shown);
+  wgpu::Buffer transferred_buffer(const Shown& shown); // the buffer it makes, and into one made before
+  void transferred_into(const wgpu::CommandEncoder& encoder, const wgpu::Texture& from, const Shown& shown, const wgpu::Buffer& out);
   wgpu::TextureView transferred_scaled(const wgpu::Texture& from, const Shown& shown);
   // output_bytes: what it writes there, in all
   bool gpu_transfer(uint32_t input, uint32_t output, uint32_t input_dimensions, uint32_t output_dimensions,

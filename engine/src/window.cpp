@@ -948,6 +948,7 @@ static void compose(pn_window* w, const pn_screen screens[2], const wgpu::Textur
     if (i == 0 && !right) renderer.shows(s.address, stride, format);
     // drawn above the console's resolution: that picture, straight
     bool flipped = false;
+    renderer.flush_ops(); // what made the pictures, among the draws waiting
     if (const wgpu::TextureView picture = renderer.picture_view(s.address, flipped)) {
       const wgpu::RenderPipeline& picture_pipeline = screen_pipeline(w, true, mask ? mask : w->filter || w->effects ? kWhole : kPlain);
       const uint32_t parameters[4] = {flipped ? 1u : 0u, w->filter, w->effects, 0};

@@ -1,5 +1,7 @@
 #pragma once
 
+#include <functional>
+
 // What renderer.cpp and between.cpp share.
 #include "picanative/color.hpp"
 #include "picanative/renderer.hpp"
@@ -109,6 +111,7 @@ struct Renderer::PendingDraw {
     wgpu::Origin3D origin{}; // in the one copied from
   };
   std::shared_ptr<const std::vector<Copy>> copies;
+  std::shared_ptr<const std::function<void(const wgpu::CommandEncoder&)>> op; // not a draw: along's commands
 };
 
 // between.cpp's
