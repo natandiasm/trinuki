@@ -370,7 +370,7 @@ void Renderer::move_bytes(const wgpu::CommandEncoder& encoder, int what, const w
   wgpu::BindGroupDescriptor group{};
   group.layout = bytes_pipelines_[what].GetBindGroupLayout(0);
   group.entryCount = 3, group.entries = e;
-  const wgpu::ComputePassEncoder pass = compute_pass(encoder);
+  const wgpu::ComputePassEncoder pass = compute_pass(encoder, 5);
   pass.SetPipeline(bytes_pipelines_[what]);
   pass.SetBindGroup(0, gpu_.device.CreateBindGroup(&group));
   pass.DispatchWorkgroups(across, down);
@@ -395,7 +395,7 @@ wgpu::Buffer Renderer::depth_bytes(const wgpu::CommandEncoder& encoder, Surface&
   wgpu::BindGroupDescriptor group{};
   group.layout = depth_pipeline_.GetBindGroupLayout(0);
   group.entryCount = 4, group.entries = e;
-  const wgpu::ComputePassEncoder pass = compute_pass(encoder);
+  const wgpu::ComputePassEncoder pass = compute_pass(encoder, 6);
   pass.SetPipeline(depth_pipeline_);
   pass.SetBindGroup(0, gpu_.device.CreateBindGroup(&group));
   pass.DispatchWorkgroups(std::min(groups, 65535u), (groups + 65534) / 65535);
