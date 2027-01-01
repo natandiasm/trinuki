@@ -1158,6 +1158,38 @@ wgpu::TextureView Renderer::chain_texture(const pica::State& state, uint32_t add
   Timed chain_timed{stats_.chain_time};
   ++stats_.chains_remade;
   deliver(address, bytes);
+  // In order with the draws, as one of them, where the levels drawn into are RGBA8 and those from memory are in the texture
+  // already as memory has them: a submit of their own first, for the draws into those buffers, was most of what a
+  // chain made again cost (Luigi's Mansion 2 makes two or three a picture)
+  if (!between_ && format == 0 && chain.texture && chain.in_memory.size() == levels) {
+    bool in_order = true;
+    uint32_t drawn = 0;
+    for (uint32_t l = 0, at = address; l < levels && in_order; ++l) {
+      const uint32_t size = texture::size(format, std::max(width >> l, 1u), std::max(height >> l, 1u));
+      if (of[l]) ++drawn;
+      else {
+        const uint8_t* data = memory_.map(at, size);
+        in_order = data && chain.in_memory[l].size() == size && std::memcmp(chain.in_memory[l].data(), data, size) == 0;
+      }
+      at += size;
+    }
+    if (in_order && drawn <= std::size(PendingDraw{}.views)) {
+      auto copies = std::make_shared<std::vector<PendingDraw::Copy>>();
+      PendingDraw op{};
+      for (uint32_t l = 0, k = 0; l < levels; ++l) {
+        if (!of[l]) continue;
+        if (!of[l]->view) of[l]->view = of[l]->texture.CreateView();
+        op.views[k++] = of[l]->view;
+        copies->push_back({of[l]->texture, chain.texture, l, {std::max(width >> l, 1u) * scale_, std::max(height >> l, 1u) * scale_, 1}});
+        chain.in_memory[l].clear();
+      }
+      op.copies = std::move(copies);
+      pending_.push_back(std::move(op));
+      chain.made_of = std::move(made_of);
+      ++stats_.chains_made;
+      return chain.view;
+    }
+  }
   submit_for(of, chain.view); // the draws into the levels first, and those that read the texture as it was
   if (!chain.texture) {
     std::erase_if(chains_, [&](const auto& c) { return c.second.used + 600 < tick_; });
@@ -3068,6 +3100,15 @@ void Renderer::encode_draws(const wgpu::CommandEncoder& encoder, const std::vect
       if (s->clearing && s->view)
         for (const wgpu::TextureView& view : d.views)
           if (view.Get() == s->view.Get() && s->clearing) begin_pass(s, nullptr), end_pass();
+    if (d.copies) {
+      end_pass();
+      for (const PendingDraw::Copy& c : *d.copies) {
+        wgpu::TexelCopyTextureInfo source{}, to{};
+        source.texture = c.from, to.texture = c.to, to.mipLevel = c.level;
+        encoder.CopyTextureToTexture(&source, &to, &c.extent);
+      }
+      continue;
+    }
     if (d.depth_upload) {
       begin_pass(nullptr, d.depth);
       const uint32_t size[4] = {d.depth->width * scale_, d.depth->height * scale_, 0, 0};
