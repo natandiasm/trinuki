@@ -264,7 +264,8 @@ wgpu::Buffer Stock::take(Context& g, const wgpu::BufferDescriptor& d) {
     Kind& k = kinds_[key];
     ++k.taken, ++k.lately;
     if (!k.ready.empty()) made = std::move(k.ready.back()), k.ready.pop_back(), held_bytes_ -= d.size;
-    if (k.taken >= 2 && !k.asked && k.ready.size() < kKept && held_bytes_ + d.size * kKept <= kMostBytes) k.asked = ask = true;
+    // (made again when one or none is left: the thread woken less often)
+    if (k.taken >= 2 && !k.asked && k.ready.size() <= 1 && held_bytes_ + d.size * kKept <= kMostBytes) k.asked = ask = true;
   }
   if (ask)
     g.queue.when_idle([this, &device = g.device, key] {
