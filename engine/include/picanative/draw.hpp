@@ -51,6 +51,7 @@ struct Config {
   // the procedural texture (unit 3): on, its coordinates (0-2), then registers 0A8, 0AC, 0AD
   uint32_t proctex = 0, proctex_coord = 0, proctex_mode = 0, proctex_lut = 0, proctex_offset = 0;
   bool lighting = false;
+  uint32_t light_variant = 0; // test builds: how its lighting is written (lighting_variant)
   bool one_light = false;    // of a general one: the lighting for simply_lit() draws alone
   uint32_t light_count = 0, light_slots = 0, light_config0 = 0, light_config1 = 0;
   uint32_t light_tables = 0;               // light_slots, of the lights whose number the shader uses
@@ -156,6 +157,9 @@ struct alignas(16) DrawUniforms {
 // changes them during a game
 void fill_general(const Config& config, DrawUniforms& uniforms);
 
+// test builds: how the lighting is written (PN_LIGHT_CYCLE), and whether 16-bit floats can be
+extern int lighting_variant;
+extern bool lighting_f16;
 extern int texture_anisotropy;
 extern bool texture_mipmaps;
 

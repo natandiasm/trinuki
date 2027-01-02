@@ -27,6 +27,8 @@
 // GPU's own z/w (a varying would be wrong where a triangle crosses the clip
 // volume: its corners behind the eye have no z/w to interpolate from).
 namespace picanative::draw {
+int lighting_variant = 0;
+bool lighting_f16 = false;
 int texture_anisotropy = std::getenv("PN_ANISOTROPY") ? std::atoi(std::getenv("PN_ANISOTROPY")) : 0;
 bool texture_mipmaps = std::getenv("PN_MIPMAPS") != nullptr;
 namespace {
@@ -236,18 +238,29 @@ std::string lighting_function(const Config& c) {
   const bool fresnel_primary = c.light_config0 >> 2 & 1, fresnel_secondary = c.light_config0 >> 3 & 1,
              clamp_highlights = c.light_config0 >> 27 & 1;
 
+  // test builds (PN_LIGHT_CYCLE): the lighting written other ways, to weigh what its parts cost a GPU. 1: in 16 bits;
+  // 2: no highlight tables read for a light whose highlight has no color; 3: no tables read (a wrong picture); 4: no
+  // lighting (a wrong picture); 5: 1 and 2
+  const int variant = static_cast<int>(c.light_variant);
+  const bool half = lighting_f16 && (variant == 1 || variant == 5), skip = variant == 2 || variant == 5, no_tables = variant == 3;
+  const std::string V3 = half ? "vec3h" : "vec3f", V4 = half ? "vec4h" : "vec4f", F1 = half ? "f16" : "f32";
+  const auto h3 = [&](const std::string& e) { return half ? "vec3h(" + e + ")" : e; };
+  const auto h1 = [&](const std::string& e) { return half ? "f16(" + e + ")" : e; };
   std::ostringstream w;
-  w << "fn lut(table: u32, entry: u32, delta: f32) -> f32 { let e = lut_data[dr.lut.x + table * 256u + entry]; "
-       "return e.x + e.y * delta; }\n";
+  if (no_tables) w << "fn lut(table: u32, entry: u32, delta: f32) -> " << F1 << " { return " << F1 << "(0.5); }\n";
+  else w << "fn lut(table: u32, entry: u32, delta: f32) -> " << F1 << " { let e = lut_data[dr.lut.x + table * 256u + entry]; "
+       "return " << h1("e.x + e.y * delta") << "; }\n";
   w << "fn rotate(q: vec4f, v: vec3f) -> vec3f { let inner = cross(q.xyz, v); return v + 2.0 * cross(q.xyz, inner + v * q.w); }\n";
   w << "fn shade(quaternion_in: vec4f, view: vec3f, t0: vec4f, t1: vec4f, t2: vec4f, t3: vec4f) -> array<vec4f, 2> {\n";
+  if (variant == 4) w << "  return array<vec4f, 2>(vec4f(0.5, 0.5, 0.5, 1.0) + t0 * 0.0, vec4f(0.0, 0.0, 0.0, 1.0));\n}\n";
+  if (variant != 4) {
   w << "  let ql = length(quaternion_in);\n";
   w << "  let q = select(vec4f(0.0, 0.0, 0.0, 1.0), quaternion_in / ql, ql > 0.0);\n";
   w << "  let textures = array<vec4f, 4>(t0, t1, t2, t3);\n";
   if (shadow)
-    w << "  let shadow = " << (shadow_invert ? "vec4f(1.0) - " : "") << "textures[" << shadow_unit << "];\n";
+    w << "  let shadow = " << V4 << "(" << (shadow_invert ? "vec4f(1.0) - " : "") << "textures[" << shadow_unit << "]);\n";
   else
-    w << "  let shadow = vec4f(1.0);\n";
+    w << "  let shadow = " << V4 << "(1.0);\n";
   if (bump == 1) {
     w << "  var surface_normal = textures[" << bump_unit << "].xyz * 2.0 - 1.0;\n";
     if (rebuild) w << "  surface_normal.z = sqrt(max(1.0 - dot(surface_normal.xy, surface_normal.xy), 0.0));\n";
@@ -258,10 +271,10 @@ std::string lighting_function(const Config& c) {
   } else {
     w << "  let surface_normal = vec3f(0.0, 0.0, 1.0);\n  let surface_tangent = vec3f(1.0, 0.0, 0.0);\n";
   }
-  w << "  let normal = rotate(q, surface_normal);\n";
-  w << "  let tangent = " << (config == 8 ? "rotate(q, surface_tangent)" : "surface_tangent") << ";\n";
-  w << "  let norm_view = " << (needs_view ? "normalize(view)" : "vec3f(0.0)") << ";\n";
-  w << "  var diffuse_sum = vec4f(0.0, 0.0, 0.0, 1.0);\n  var specular_sum = vec4f(0.0, 0.0, 0.0, 1.0);\n";
+  w << "  let normal = " << h3("rotate(q, surface_normal)") << ";\n";
+  w << "  let tangent = " << h3(config == 8 ? "rotate(q, surface_tangent)" : "surface_tangent") << ";\n";
+  w << "  let norm_view = " << (needs_view ? h3("normalize(view)") : V3 + "(0.0)") << ";\n";
+  w << "  var diffuse_sum = " << V4 << "(0.0, 0.0, 0.0, 1.0);\n  var specular_sum = " << V4 << "(0.0, 0.0, 0.0, 1.0);\n";
   for (uint32_t slot = 0; slot < c.light_count; ++slot) {
     const uint32_t flags = c.light_flags[slot];
     const bool directional = flags & 1, two_sided = flags >> 1 & 1, geometric0 = flags >> 2 & 1,
@@ -285,9 +298,9 @@ std::string lighting_function(const Config& c) {
     }
     const auto halves = [&] {
       if (needs_half) w << "    let half_v = norm_view + light_vector;\n    let half_unit = normalize(half_v);\n";
-      else w << "    let half_v = vec3f(0.0);\n    let half_unit = vec3f(0.0);\n";
+      else w << "    let half_v = " << V3 << "(0.0);\n    let half_unit = " << V3 << "(0.0);\n";
     };
-    const std::string vector = directional ? L + "[5].xyz" : "normalize(" + L + "[4].xyz + view)";
+    const std::string vector = h3(directional ? L + "[5].xyz" : "normalize(" + L + "[4].xyz + view)");
     if (!spare) {
       w << "    let light_vector = " << vector << ";\n";
       halves();
@@ -302,7 +315,7 @@ std::string lighting_function(const Config& c) {
       w << "    let dentry = clamp(floor(place * 256.0), 0.0, 255.0);\n";
       w << "    let attenuation = lut(" << u(kDistance + number) << ", u32(dentry), place * 256.0 - dentry);\n";
     } else {
-      w << "    let attenuation = 1.0;\n";
+      w << "    let attenuation = " << F1 << "(1.0);\n";
     }
     auto value = [&](const Lookup& l, const std::string& table) {
       std::string input;
@@ -311,7 +324,7 @@ std::string lighting_function(const Config& c) {
       case 1: input = "dot(norm_view, half_unit)"; break;
       case 2: input = "dot(normal, norm_view)"; break;
       case 3: input = "dot(light_vector, normal)"; break;
-      case 4: input = "dot(light_vector, " + L + "[6].xyz)"; break;
+      case 4: input = "dot(light_vector, " + h3(L + "[6].xyz") + ")"; break;
       case 5: input = config == 8 ? "dot(half_unit - normal * dot(normal, half_unit), tangent)" : "0.0"; break;
       default: input = "0.0";
       }
@@ -329,29 +342,29 @@ std::string lighting_function(const Config& c) {
       const bool with_half = spotlight && (spot.input == 0 || spot.input == 1 || spot.input == 5);
       w << "    let light_vector = " << vector << ";\n";
       if (with_half) halves();
-      w << "    let spot = " << (spotlight ? value(spot, u(kSpotlight + number)) : "1.0") << ";\n";
+      w << "    let spot = " << h1(spotlight ? value(spot, u(kSpotlight + number)) : "1.0") << ";\n";
       if (!with_half) halves();
-      w << "    var specular0 = " << L << "[0].xyz;\n    var specular1 = " << L << "[1].xyz;\n";
+      w << "    var specular0 = " << h3(L + "[0].xyz") << ";\n    var specular1 = " << h3(L + "[1].xyz") << ";\n";
       // Without checks for unlit highlights: a check splits what follows from what came before, and a GPU then waits for
       // each table read in turn instead of asking for them all at once (a fourth fewer instructions, half the waits,
       // Luigi's Mansion 2; a highlight of no color is 0 either way)
-      if (d0.on) w << "    specular0 = specular0 * " << value(d0, u(kDistribution0)) << ";\n";
+      if (d0.on) w << (skip ? "    if (any(" + L + "[0].xyz != vec3f(0.0))) { " : "    ") << "specular0 = specular0 * " << value(d0, u(kDistribution0)) << (skip ? "; }\n" : ";\n");
       if (d1.on || reflect[0].on || reflect[1].on || reflect[2].on) {
-        w << "    {\n";
-        w << "      let red = " << (reflect[0].on ? value(reflect[0], u(kReflectRed)) : "1.0") << ";\n";
-        w << "      let refl = vec3f(red, " << (reflect[1].on ? value(reflect[1], u(kReflectGreen)) : "red") << ", "
+        w << (skip ? "    if (any(" + L + "[1].xyz != vec3f(0.0))) {\n" : "    {\n");
+        w << "      let red = " << h1(reflect[0].on ? value(reflect[0], u(kReflectRed)) : "1.0") << ";\n";
+        w << "      let refl = " << V3 << "(red, " << (reflect[1].on ? value(reflect[1], u(kReflectGreen)) : "red") << ", "
           << (reflect[2].on ? value(reflect[2], u(kReflectBlue)) : "red") << ");\n";
         w << "      specular1 = " << (d1.on ? value(d1, u(kDistribution1)) : "1.0") << " * refl * specular1;\n    }\n";
       }
     } else {
-      w << "    let spot = " << (spotlight ? value(spot, u(kSpotlight + number)) : "1.0") << ";\n";
-    w << "    let d0 = " << (d0.on ? value(d0, u(kDistribution0)) : "1.0") << ";\n";
-    w << "    let red = " << (reflect[0].on ? value(reflect[0], u(kReflectRed)) : "1.0") << ";\n";
-    w << "    let refl = vec3f(red, " << (reflect[1].on ? value(reflect[1], u(kReflectGreen)) : "red") << ", "
+      w << "    let spot = " << h1(spotlight ? value(spot, u(kSpotlight + number)) : "1.0") << ";\n";
+    w << "    let d0 = " << h1(d0.on ? value(d0, u(kDistribution0)) : "1.0") << ";\n";
+    w << "    let red = " << h1(reflect[0].on ? value(reflect[0], u(kReflectRed)) : "1.0") << ";\n";
+    w << "    let refl = " << V3 << "(red, " << (reflect[1].on ? value(reflect[1], u(kReflectGreen)) : "red") << ", "
       << (reflect[2].on ? value(reflect[2], u(kReflectBlue)) : "red") << ");\n";
-    w << "    let d1 = " << (d1.on ? value(d1, u(kDistribution1)) : "1.0") << ";\n";
-    w << "    var specular0 = " << L << "[0].xyz * d0;\n";
-    w << "    var specular1 = d1 * refl * " << L << "[1].xyz;\n";
+    w << "    let d1 = " << h1(d1.on ? value(d1, u(kDistribution1)) : "1.0") << ";\n";
+    w << "    var specular0 = " << h3(L + "[0].xyz") << " * d0;\n";
+    w << "    var specular1 = d1 * refl * " << h3(L + "[1].xyz") << ";\n";
     }
     if (slot == c.light_count - 1 && fresnel.on) {
       w << "    let fresnel = " << value(fresnel, u(kFresnel)) << ";\n";
@@ -360,7 +373,7 @@ std::string lighting_function(const Config& c) {
     }
     w << "    let facing = " << (two_sided ? "abs(dot(light_vector, normal))" : "max(dot(light_vector, normal), 0.0)")
       << ";\n";
-    w << "    let highlights = " << (clamp_highlights ? "select(1.0, 0.0, facing == 0.0)" : "1.0") << ";\n";
+    w << "    let highlights = " << h1(clamp_highlights ? "select(1.0, 0.0, facing == 0.0)" : "1.0") << ";\n";
     if (geometric0 || geometric1) {
       w << "    let hl = dot(half_v, half_v);\n";
       w << "    let gfactor = select(min(facing / hl, 1.0), 0.0, hl == 0.0);\n";
@@ -368,10 +381,10 @@ std::string lighting_function(const Config& c) {
       if (geometric1) w << "    specular1 = specular1 * gfactor;\n";
     }
     const bool sp = shadow && shadow_primary && shadowed, ss = shadow && shadow_secondary && shadowed;
-    w << "    let diffuse = (" << L << "[2].xyz * facing + " << L << "[3].xyz) * attenuation * spot;\n";
+    w << "    let diffuse = (" << h3(L + "[2].xyz") << " * facing + " << h3(L + "[3].xyz") << ") * attenuation * spot;\n";
     w << "    let specular = (specular0 + specular1) * highlights * attenuation * spot;\n";
-    w << "    diffuse_sum = vec4f(diffuse_sum.xyz + diffuse" << (sp ? " * shadow.xyz" : "") << ", diffuse_sum.w);\n";
-    w << "    specular_sum = vec4f(specular_sum.xyz + specular" << (ss ? " * shadow.xyz" : "")
+    w << "    diffuse_sum = " << V4 << "(diffuse_sum.xyz + diffuse" << (sp ? " * shadow.xyz" : "") << ", diffuse_sum.w);\n";
+    w << "    specular_sum = " << V4 << "(specular_sum.xyz + specular" << (ss ? " * shadow.xyz" : "")
       << ", specular_sum.w);\n";
     if (guarded) w << "    }\n";
     w << "  }\n";
@@ -380,16 +393,17 @@ std::string lighting_function(const Config& c) {
     if (fresnel_primary) w << "  diffuse_sum.w = diffuse_sum.w * shadow.w;\n";
     if (fresnel_secondary) w << "  specular_sum.w = specular_sum.w * shadow.w;\n";
   }
-  w << "  diffuse_sum = vec4f(diffuse_sum.xyz + dr.global_ambient.xyz, diffuse_sum.w);\n";
+  w << "  diffuse_sum = " << V4 << "(diffuse_sum.xyz + " << h3("dr.global_ambient.xyz") << ", diffuse_sum.w);\n";
   // the unit hands the combiners 8-bit colors
-  w << "  return array<vec4f, 2>(floor(clamp(diffuse_sum, vec4f(0.0), vec4f(1.0)) * 255.0) / 255.0, "
-       "floor(clamp(specular_sum, vec4f(0.0), vec4f(1.0)) * 255.0) / 255.0);\n}\n";
-  w << "fn lut_abs(x: f32, two_sided: bool, table: u32) -> f32 {\n"
-       "  let r = select(max(x, 0.0), abs(x), two_sided);\n"
+  w << "  return array<vec4f, 2>(floor(clamp(vec4f(diffuse_sum), vec4f(0.0), vec4f(1.0)) * 255.0) / 255.0, "
+       "floor(clamp(vec4f(specular_sum), vec4f(0.0), vec4f(1.0)) * 255.0) / 255.0);\n}\n";
+  }
+  w << "fn lut_abs(x_in: " << F1 << ", two_sided: bool, table: u32) -> " << F1 << " {\n"
+       "  let x = f32(x_in);\n  let r = select(max(x, 0.0), abs(x), two_sided);\n"
        "  let e = clamp(floor(r * 256.0), 0.0, 255.0);\n  return lut(table, u32(e), r * 256.0 - e);\n}\n";
   // a signed index wraps into the upper half of the table
-  w << "fn lut_signed(x: f32, table: u32) -> f32 {\n"
-       "  let e = clamp(floor(x * 128.0), -128.0, 127.0);\n"
+  w << "fn lut_signed(x_in: " << F1 << ", table: u32) -> " << F1 << " {\n"
+       "  let x = f32(x_in);\n  let e = clamp(floor(x * 128.0), -128.0, 127.0);\n"
        "  return lut(table, u32(i32(e) & 0xFF), x * 128.0 - e);\n}\n";
   return w.str();
 }
@@ -650,7 +664,7 @@ std::vector<uint32_t> Config::key() const {
   for (const Field& field : fields) k.insert(k.end(), {field.offset, field.type, field.count, field.input});
   k.insert(k.end(), {aligned, plain_depth, upside_down, textures, texture0_projected, texture2_coord1, anisotropy | plain_textures << 8});
   for (int s = 0; s < 6; ++s) k.insert(k.end(), {tev[s][0], tev[s][1], tev[s][2], tev_scale[s]});
-  k.insert(k.end(), {buffer_update, alpha_test, fog, fog_flip, lighting, light_count | (light_count > 1 ? 0x100u : 0u) /* of old: from_key() */, light_tables, light_config0,
+  k.insert(k.end(), {buffer_update, alpha_test, fog, fog_flip, lighting && !general ? 1u | light_variant << 8 : static_cast<uint32_t>(lighting), light_count | (light_count > 1 ? 0x100u : 0u) /* of old: from_key() */, light_tables, light_config0,
                      light_config1});
   k.insert(k.end(), light_flags, light_flags + 8);
   k.insert(k.end(), {lut_absolute, lut_input, lut_scale, logic_mode, blend, color_mask, depth_test, depth_write,
@@ -702,6 +716,7 @@ Config configure(const pica::State& state, const vertex::Layout& layout) {
   c.fog = (r[0x0E0] & 7) == 5 || (r[0x0E0] & 7) == 1; // 1: linear, a table of its own (Renderer::record)
   c.fog_flip = c.fog && (r[0x0E0] >> 16 & 1);
   c.lighting = (r[0x08F] & 1) && !(r[0x1C6] & 1) && reads_lighting(c);
+  c.light_variant = c.lighting ? lighting_variant : 0;
   if (c.lighting) {
     c.light_count = (r[0x1C2] & 7) + 1;
     c.light_slots = r[0x1D9] & 0x77777777;
@@ -1433,6 +1448,7 @@ std::optional<Config> Config::from_key(const std::vector<uint32_t>& k) {
   c.plain_textures = c.anisotropy >> 8, c.anisotropy &= 0xFF;
   for (int s = 0; s < 6; ++s) c.tev[s][0] = next(), c.tev[s][1] = next(), c.tev[s][2] = next(), c.tev_scale[s] = next();
   c.buffer_update = next(), c.alpha_test = next(), c.fog = next(), c.fog_flip = next(), c.lighting = next();
+  c.light_variant = k[at - 1] >> 8 & 0xFF;
   c.light_count = next() & 0xFF, c.light_slots = c.light_tables = next(), c.light_config0 = next(), c.light_config1 = next();
   for (uint32_t& flags : c.light_flags) flags = next();
   c.lut_absolute = next(), c.lut_input = next(), c.lut_scale = next(), c.logic_mode = next(), c.blend = next(), c.color_mask = next();
@@ -1558,6 +1574,7 @@ std::string general_wgsl(const Config& c) {
 
 std::string fragment_wgsl(const Config& c) {
   std::ostringstream w;
+  if (c.lighting && !c.general && lighting_f16 && (c.light_variant == 1 || c.light_variant == 5)) w << "enable f16;\n";
   w << draw_struct(c);
   w << "@group(0) @binding(3) var<storage, read> lut_data: array<vec2f>;\n"
     << (c.layered() ? "@group(1) @binding(0) var tex0: texture_2d_array<f32>;\n" : "@group(1) @binding(0) var tex0: texture_2d<f32>;\n") <<

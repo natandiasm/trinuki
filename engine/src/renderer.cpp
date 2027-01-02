@@ -2307,6 +2307,7 @@ uint32_t Renderer::inputs_of(uint64_t program, const pica::ShaderUnit& unit) {
 
 // kept for the next runs (warm_pipelines), once
 void Renderer::keep_recipe(const Recipe& recipe) {
+  if (draw::lighting_variant != 0) return; // a test's
   if (recipes_path_.empty() || !recipes_known_.insert(recipe.id).second) return;
   std::ofstream out(recipes_path_, std::ios::binary | std::ios::app);
   put_string(out, recipe.id), put_string(out, recipe.vertex), put_string(out, recipe.fragment);
@@ -3019,7 +3020,31 @@ wgpu::ComputePassEncoder Renderer::compute_pass(const wgpu::CommandEncoder& enco
 }
 
 // a submit in some seconds, one with something in it: how long each pass took the GPU, the longest told
+// PN_LIGHT_CYCLE=s, test builds: every s seconds the lighting written another way (draw::lighting_variant), the GPU's
+// time told for each (start_clock)
+void Renderer::cycle_lighting() {
+  static const char* fixed = std::getenv("PN_LIGHT_VARIANT"); // the same one throughout, for tests
+  if (fixed && !draw::lighting_variant) {
+    draw::lighting_f16 = gpu_.device.HasFeature(wgpu::FeatureName::ShaderF16), draw::lighting_variant = std::atoi(fixed), kept_.clear();
+    return;
+  }
+  static const int period = std::getenv("PN_LIGHT_CYCLE") ? std::atoi(std::getenv("PN_LIGHT_CYCLE")) : 0;
+  if (period <= 0) return;
+  static auto next = std::chrono::steady_clock::now() + std::chrono::seconds(period);
+  static int step = 0;
+  const auto now = std::chrono::steady_clock::now();
+  if (now < next) return;
+  next = now + std::chrono::seconds(period);
+  draw::lighting_f16 = gpu_.device.HasFeature(wgpu::FeatureName::ShaderF16);
+  int v = 0;
+  do v = ++step % 6;
+  while (!draw::lighting_f16 && (v == 1 || v == 5));
+  draw::lighting_variant = v, kept_.clear();
+  std::fprintf(stderr, "[picanative] the lighting written as %d from here (16 bits %s)\n", v, draw::lighting_f16 ? "there" : "not there");
+}
+
 void Renderer::start_clock(size_t draws) {
+  cycle_lighting();
   static const bool log = std::getenv("PN_LOG_SLOW") != nullptr;
   if (!log || !gpu_.device.HasFeature(wgpu::FeatureName::TimestampQuery)) return;
   if (clock_ && clock_->recording) return; // submits one after the other, for a tenth of a second
@@ -3100,7 +3125,7 @@ void Renderer::start_clock(size_t draws) {
           std::fprintf(stderr, "[picanative] draws by fragment stage:%s\n", said.c_str());
         }
       }
-      std::fprintf(stderr, "[picanative] the GPU took %.1f ms for %zu passes:%s; from the first to the last %.1f ms; the processor so far %.1f ms for %llu thousand vertices\n", static_cast<double>(all) / 1e6, c.passes.size(),
+      std::fprintf(stderr, "[picanative] the GPU took %.1f ms for %zu passes (lighting %d, %zu compiling):%s; from the first to the last %.1f ms; the processor so far %.1f ms for %llu thousand vertices\n", static_cast<double>(all) / 1e6, c.passes.size(), c.variant, compiling_.size(),
                    said.c_str(), to > from ? static_cast<double>(to - from) / 1e6 : 0.0, stats_.vertices_time * 1e3, static_cast<unsigned long long>(stats_.vertices_worked / 1000));
     }
     c.read.Unmap();
@@ -3118,7 +3143,7 @@ void Renderer::start_clock(size_t draws) {
     bd.usage = wgpu::BufferUsage::MapRead | wgpu::BufferUsage::CopyDst;
     clock_->read = gpu_.device.CreateBuffer(&bd);
   }
-  clock_->passes.clear(), clock_->recording = true;
+  clock_->passes.clear(), clock_->recording = true, clock_->variant = draw::lighting_variant;
 }
 
 // The vertices of a draw just recorded, whose pipeline takes them from a buffer: begun on other threads while the next

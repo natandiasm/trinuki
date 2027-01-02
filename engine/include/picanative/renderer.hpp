@@ -376,6 +376,7 @@ private:
   struct Clock;
   const wgpu::PassTimestampWrites* clock_pass(uint32_t width, uint32_t height);
   void start_clock(size_t draws);
+  void cycle_lighting();
   std::shared_ptr<Clock> clock_;
   std::chrono::steady_clock::time_point clocked_at_{};
   // the programs written out for the kinds of draws met, and which a draw is (draw::Config::straight)

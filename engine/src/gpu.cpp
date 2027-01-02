@@ -130,6 +130,8 @@ bool create(Context& context, std::string& error, wgpu::BackendType backend) {
     if (!std::getenv("PN_ONE_THREAD")) features_wanted.push_back(wgpu::FeatureName::ImplicitDeviceSynchronization), context.threads = true;
   if (context.adapter.HasFeature(wgpu::FeatureName::TextureCompressionETC2)) // PN_NO_ETC2=1: not used
     if (!std::getenv("PN_NO_ETC2")) features_wanted.push_back(wgpu::FeatureName::TextureCompressionETC2), context.etc2 = true;
+  if (std::getenv("PN_LIGHT_CYCLE") && context.adapter.HasFeature(wgpu::FeatureName::ShaderF16)) // a test's
+    features_wanted.push_back(wgpu::FeatureName::ShaderF16);
   if (std::getenv("PN_LOG_SLOW") && context.adapter.HasFeature(wgpu::FeatureName::TimestampQuery))
     features_wanted.push_back(wgpu::FeatureName::TimestampQuery);
   // as Aurora sets Dawn up: DXC rather than FXC, no bounds checks added to

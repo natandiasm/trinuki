@@ -243,6 +243,9 @@ final class Settings {
     // test: the window in Mailbox, not FIFO. FIFO on Android has two images: the last draw into the window waits for the
     // display to let one go, and the GPU's queue, in order, with it: a picture a little past 16.7 ms took 33
     l.add("PN_VSYNC=0");
+    // test: every 45 s the lighting written another way (in 16 bits, fewer table reads, none, no lighting), the GPU's time
+    // of each in host.log
+    l.add("PN_LIGHT_CYCLE=45");
     return l;
   }
 

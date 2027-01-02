@@ -25,6 +25,7 @@ struct Renderer::Clock {
   struct Pass { uint32_t width, height, draws, vertices, halves, longest, look = 0, shader = 0; };
   std::vector<Pass> passes; // the first is the vertices' compute pass, if any
   bool recording = false;
+  int variant = 0; // draw::lighting_variant
 };
 
 uint64_t hash_of(const std::string& id); // upkeep.cpp
