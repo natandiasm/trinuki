@@ -48,6 +48,9 @@ class Dialog extends Page {
 
   @Override void back() { t.closeDialog(); }
 
+  /** A touch beside the panel. */
+  void beside() { back(); }
+
   @Override void build(float x0, float x1) {
     float middle = (x0 + x1) / 2, wide = vertical ? 700 : 800, inner = wide - 96;
     float textTall = text.isEmpty() ? 0 : d.paragraph(null, text, 0, 0, inner, 27, 0, false, 0, 10) + 14;

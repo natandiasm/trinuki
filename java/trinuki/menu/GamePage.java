@@ -11,6 +11,8 @@ final class GamePage extends Page {
   private final String name;
   Game j;
   private boolean ready;
+  private Cloud.Status cloud;     // of its saves; null: no cloud save in this build, or nothing to say of it
+  private boolean kept;           // an account is connected
   private String saves = "", settings = "", module = "";
 
   GamePage(MenuView t, String name) {
@@ -31,6 +33,11 @@ final class GamePage extends Page {
     long bytes = 0;
     for (File one : f) bytes += one.length();
     saves = f.isEmpty() ? "No saves yet" : (f.size() == 1 ? "1 file" : f.size() + " files") + "  ·  " + SaveFiles.sizeText(bytes);
+    Cloud all = Cloud.of(t.owner);
+    kept = all.connected();
+    cloud = all.available() ? all.status(j) : null;
+    if (cloud == Cloud.Status.NONE) cloud = null;
+    if (cloud != null) saves = f.isEmpty() ? CloudPage.text(cloud) : SaveFiles.sizeText(bytes) + "  ·  " + (kept ? CloudPage.text(cloud) : "Only on this phone");
     Settings a = Settings.of(t.owner, j);
     settings = "Picture " + (a.value("scale").equals("auto") ? "automatic" : a.value("scale") + "×") + "  ·  FPS " + (a.value("show_fps").equals("on") ? "on screen" : "hidden");
   }
@@ -48,8 +55,8 @@ final class GamePage extends Page {
     if (preparing) button(x, 0, l, "See preparation", Texts.status(ta), Art.Glyph.CLOCK, Art.ORANGE, () -> t.open(new PreparationPage(t)));
     else if (ready) button(x, 0, l, "Start", "Play the game", Art.Glyph.PLAY, Art.GREEN, () -> t.owner.startGame(j));
     else button(x, 0, l, "Prepare", "Only the first time. Takes a few minutes", Art.Glyph.WRENCH, Art.ORANGE, () -> t.owner.prepare(j));
-    button(x, 1, l, "Saves", saves, Art.Glyph.CARD, Art.BLUE, () -> t.open(new SavesPage(t, j)));
-    button(x, 2, l, "Settings", settings, Art.Glyph.GEAR, 0xFF7C8494, () -> t.open(new SettingsPage(t, j)));
+    savesButton(x, l);
+    button(x, 2, l, "Settings", settings, Art.Glyph.GEAR, Art.SLATE, () -> t.open(new SettingsPage(t, j)));
     hints.add(new Hint('A', "Select", () -> item().does.run()));
     hints.add(new Hint('B', "Back", this::back));
     hints.add(new Hint('X', "Add shortcut", () -> t.owner.createShortcut(j)));
@@ -64,6 +71,24 @@ final class GamePage extends Page {
     q.button("Save problem report", Art.INK, () -> t.owner.saveReport(j));
     q.button("Remove game from this device", Art.RED, () -> t.owner.removeGame(j));
     t.ask(q.button("Cancel", Art.GREY, null));
+  }
+
+  // with the cloud's mark at its right
+  private void savesButton(float x, float l) {
+    Runnable does = () -> t.open(new SavesPage(t, j));
+    if (cloud == null) {
+      button(x, 1, l, "Saves", saves, Art.Glyph.CARD, Art.BLUE, does);
+      return;
+    }
+    int color = kept ? CloudPage.color(cloud) : Art.BLUE;
+    items.add(new Item(new RectF(x, 268, x + l, 406), "Saves. " + saves, does, (c, r, focus, a) -> {
+      d.keycap(c, r, 34, a);
+      d.stamp(c, Art.Glyph.CARD, new RectF(r.left + 24, r.top + 21, r.left + 116, r.top + 113), Art.BLUE);
+      d.text(c, "Saves", r.left + 144, r.top + 66, 42, Art.INK, true, Art.LEFT, r.width() - 230);
+      d.text(c, saves, r.left + 144, r.top + 104, 25, color, false, Art.LEFT, r.width() - 230);
+      d.drawGlyph(c, Art.Glyph.CLOUD, r.right - 50, r.centerY() - 3, 44, Art.BLUE);
+      d.seal(c, kept ? CloudPage.glyph(cloud) : Art.Glyph.PLUS, r.right - 32, r.centerY() + 11, 24, !kept ? Art.BLUE : cloud == Cloud.Status.SAVED ? Art.GREEN : color);
+    }));
   }
 
   private void button(float x, int n, float l, String name, String under, Art.Glyph f, int color, Runnable does) {

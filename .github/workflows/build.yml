@@ -47,6 +47,8 @@ jobs:
           fi
           [ -z "$SIGNING_KEY" ] || echo "SIGNED=yes" >> "$GITHUB_ENV"
           BUILD=$((10 + GITHUB_RUN_NUMBER)) ./build.sh # above the builds made by hand before this workflow
+      - name: Tests # after the build, which fetches Android's classes
+        run: ./tests/run.sh
       - name: Same signature as every other build
         if: env.SIGNED == 'yes' # a pull request from a fork has no secrets: its build is only for trying
         run: |

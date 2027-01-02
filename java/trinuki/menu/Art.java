@@ -22,7 +22,7 @@ import java.util.Map;
 // The look: a light grey, glossy console menu, all drawn here. Units: the screen is 720 high (MenuView scales).
 final class Art {
   static final int INK = 0xFF3A3B42, GREY = 0xFF62636C, GREEN = 0xFF18B884, ORANGE = 0xFFF0861A, BLUE = 0xFF2E8BEA,
-      YELLOW = 0xFFDDB400, RED = 0xFFDB4A3F, PURPLE = 0xFF8A63D2, MARK = 0xFF3FEBAA, MARK_EDGE = 0xFF22C98C, ICON = 0xFF86A3CC;
+      YELLOW = 0xFFDDB400, SLATE = 0xFF7C8494, RED = 0xFFDB4A3F, PURPLE = 0xFF8A63D2, MARK = 0xFF3FEBAA, MARK_EDGE = 0xFF22C98C, ICON = 0xFF86A3CC;
 
   private static final Typeface NORMAL = Typeface.create("sans-serif", Typeface.NORMAL), MEDIUM = Typeface.create("sans-serif-medium", Typeface.NORMAL);
   private final Paint p = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
@@ -281,7 +281,7 @@ final class Art {
 
   // ---- the small drawings: in a square of 100, centred on (cx, cy) ----
 
-  enum Glyph { PLUS, CARD, HELP, HOUSE, FEWER_TILES, MORE_TILES, PLAY, GEAR, EXIT, ENTER, TRASH, WRENCH, SHORTCUT, CHECK, PLAIN_HOUSE, FAILURE, CLOCK, HEART, STAR, PAGE }
+  enum Glyph { PLUS, CARD, HELP, HOUSE, FEWER_TILES, MORE_TILES, PLAY, GEAR, EXIT, ENTER, TRASH, WRENCH, SHORTCUT, CHECK, PLAIN_HOUSE, FAILURE, CLOCK, HEART, STAR, PAGE, CLOUD }
 
   void drawGlyph(Canvas c, Glyph f, float cx, float cy, float side, int color) {
     c.save();
@@ -462,6 +462,17 @@ final class Art {
         path.close();
         clipping(c, () -> { for (int i = 0; i < 4; ++i) c.drawRoundRect(32, 38 + i * 13, i == 3 ? 56 : 70, 44 + i * 13, 3, 3, p); });
         break;
+      case CLOUD:
+        path.moveTo(28, 80);
+        path.cubicTo(12, 80, 5, 69, 5, 58);
+        path.cubicTo(5, 47, 13, 39, 24, 38);
+        path.cubicTo(28, 24, 39, 17, 51, 17);
+        path.cubicTo(66, 17, 77, 27, 79, 41);
+        path.cubicTo(89, 43, 95, 50, 95, 60);
+        path.cubicTo(95, 72, 86, 80, 75, 80);
+        path.close();
+        c.drawPath(path, p);
+        break;
     }
     p.setStyle(Paint.Style.FILL);
     c.restore();
@@ -511,6 +522,27 @@ final class Art {
     r.inset(side * .09f, side * .09f);
     edge(c, r, side * .26f, side * .085f, color);
     drawGlyph(c, f, cx, cy, side * .66f, color);
+  }
+
+  /** The same filled with its colour, and a halo that grows with the pulse: one that calls. */
+  void badgeCalling(Canvas c, Glyph f, float cx, float cy, float side, int color, float pulse) {
+    float halo = side * (.66f + .14f * pulse);
+    box(c, new RectF(cx - halo, cy - halo, cx + halo, cy + halo), side * .4f, color & 0xFFFFFF | 0x48000000);
+    r.set(cx - side * .62f, cy - side * .62f, cx + side * .62f, cy + side * .62f);
+    box(c, r, side * .34f, 0xF8FFFFFF);
+    r.inset(side * .06f, side * .06f);
+    stamp(c, f, new RectF(r), color);
+  }
+
+  /** A small round mark over something else; no glyph: an exclamation mark. */
+  void seal(Canvas c, Glyph f, float cx, float cy, float side, int color) {
+    r.set(cx - side / 2, cy - side / 2, cx + side / 2, cy + side / 2);
+    r.inset(-side * .09f, -side * .09f);
+    box(c, r, side, 0xFFFFFFFF);
+    r.inset(side * .09f, side * .09f);
+    box(c, r, side / 2, color);
+    if (f != null) drawGlyph(c, f, cx, cy, side * .64f, 0xFFFFFFFF);
+    else text(c, "!", cx, cy + side * .28f, side * .8f, 0xFFFFFFFF, true, CENTERED, 0);
   }
 
   /** A square of colour with a white glyph: the big buttons' icons. */
