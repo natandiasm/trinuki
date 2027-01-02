@@ -28,7 +28,7 @@ final class GamePage extends Page {
     for (Game one : Game.all(t.owner)) if (one.name.equals(name)) j = one;
     if (j == null) return;
     ready = j.ready();
-    module = j.newCode() ? "New code was found while you played  ·  prepare it again to make it faster" : ready ? (j.olderCode(t.owner) ? "Prepared by an earlier version  ·  " : "Prepared on this device  ·  ") + SaveFiles.sizeText(j.module().length()) : "Not prepared on this device yet";
+    module = j.newCode() ? "New code was found while you played  ·  it is prepared when you leave the game" : ready ? (j.olderCode(t.owner) ? "Prepared by an earlier version  ·  " : "Prepared on this device  ·  ") + SaveFiles.sizeText(j.module().length()) : "Not prepared on this device yet";
     List<File> f = SaveFiles.walk(j.saves());
     long bytes = 0;
     for (File one : f) bytes += one.length();
@@ -52,9 +52,9 @@ final class GamePage extends Page {
     if (j == null) return;
     float l = Math.min(700, (x1 - x0) * .5f), x = x1 - 50 - l;
     Work ta = Work.current();
-    boolean preparing = ta != null && !ta.ended && name.equals(ta.game);
-    if (preparing) button(x, 0, l, "See preparation", Texts.status(ta), Art.Glyph.CLOCK, Art.ORANGE, () -> t.open(new PreparationPage(t)));
-    else if (ready) button(x, 0, l, "Start", "Play the game", Art.Glyph.PLAY, Art.GREEN, () -> t.owner.startGame(j));
+    boolean preparing = ta != null && !ta.ended && name.equals(ta.game), quiet = preparing && ta.quiet;
+    if (preparing && !quiet) button(x, 0, l, "See preparation", Texts.status(ta), Art.Glyph.CLOCK, Art.ORANGE, () -> t.open(new PreparationPage(t)));
+    else if (ready) button(x, 0, l, "Start", quiet ? "New code is being prepared. You can play now" : "Play the game", Art.Glyph.PLAY, Art.GREEN, () -> t.owner.startGame(j));
     else button(x, 0, l, "Prepare", "Only the first time. Takes a few minutes", Art.Glyph.WRENCH, Art.ORANGE, () -> t.owner.prepare(j));
     savesButton(x, l);
     button(x, 2, l, "Settings", settings, Art.Glyph.GEAR, Art.SLATE, () -> t.open(new SettingsPage(t, j)));

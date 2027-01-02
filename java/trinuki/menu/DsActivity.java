@@ -48,10 +48,9 @@ import java.util.List;
 import java.util.TimeZone;
 
 // A DS game on the screen: the engine of nds/ gives a picture and its sound at a time; here they are shown and played, and
-// the buttons and the touch screen told. One thread runs the game, at the pace its sound is played; another draws.
+// the buttons and the touch screen told. One thread runs the game, at an even pace (DsPace); another draws.
 public final class DsActivity extends Activity implements GameMenu.Over, SurfaceHolder.Callback {
   private static final int WIDE = 256, TALL = 192, RATE = 32768, HEARD = 16000;
-  private static final double PICTURES = 33513982.0 / 560190; // a second: the console's own
 
   static { System.loadLibrary("trinuki_ds"); }
 
@@ -178,7 +177,7 @@ public final class DsActivity extends Activity implements GameMenu.Over, Surface
       getWindow().setAttributes(p);
     }
     Surface to = screen.getHolder().getSurface();
-    if (Build.VERSION.SDK_INT >= 30 && to != null && to.isValid()) to.setFrameRate((float) (PICTURES * each), Surface.FRAME_RATE_COMPATIBILITY_DEFAULT);
+    if (Build.VERSION.SDK_INT >= 30 && to != null && to.isValid()) to.setFrameRate((float) (DsPace.PICTURES * each), Surface.FRAME_RATE_COMPATIBILITY_DEFAULT);
   }
 
   /** The two screens as large as they fit, in the middle. */
@@ -267,18 +266,27 @@ public final class DsActivity extends Activity implements GameMenu.Over, Surface
         opened = true;
       }
     }
-    AudioTrack sound = speaker();
+    Speaker sound = Speaker.open();
+    DsPace pace = new DsPace();
     Hint hint = Build.VERSION.SDK_INT >= 31 ? Hint.of(this) : null;
     ByteBuffer pixels = ByteBuffer.allocateDirect(WIDE * 2 * TALL * 4);
     ByteBuffer finer = null;
     List<Shot> made = new ArrayList<>();
-    long last = 0, apart = 0;                            // when the last picture is shown, and how long
     int asked = -1;
     boolean byGpu = false;
     short[] samples = new short[8192];
-    long due = System.nanoTime(), since = due, looked = due;
+    long since = System.nanoTime(), looked = since;
     int count = painted;
     while (playing) {
+      long waiting = sound == null ? -1 : sound.waiting();
+      if (waiting == 0) {
+        android.util.Log.w("Trinuki", "the sound ran out");
+        sound.fill();                                    // better one silence than one after each picture
+        pace.refilled();
+        waiting = -1;
+      }
+      long left = pace.begin(System.nanoTime(), waiting, sound == null ? 1 : sound.wanted) - System.nanoTime();
+      if (left > 0) sleep(left);
       long before = System.nanoTime();
       int at = touched, n, now3d = look, wide = (now3d & 32) != 0 ? Settings.DS_WIDE : WIDE;
       synchronized (ENGINE) {
@@ -315,26 +323,18 @@ public final class DsActivity extends Activity implements GameMenu.Over, Surface
         break;
       }
       synchronized (drawing) {
-        long now = System.nanoTime(), whole = (long) (1e9 / PICTURES);
+        long now = System.nanoTime();
         for (Shot s : made) {
-          // evenly, one after another; a little faster than they come, so that they never pile up
-          long next = last + apart;
-          s.due = last == 0 || next < now || next > now + 2 * whole ? now : next;
-          last = s.due;
-          apart = whole / made.size() * 499 / 500;
+          s.due = pace.show(now, made.size());
           ready.add(s);
         }
         drawing.notifyAll();
       }
-      // the sound sets the pace: its writes wait for room. Without it, or were it to take all, the clock does
-      if (sound != null && sound.write(samples, 0, n) < 0) {
-        sound.release();
-        sound = null; // the headphones were taken off, or the like
-        sound = speaker();
+      if (sound != null && !sound.play(samples, n)) {
+        sound.close();
+        sound = Speaker.open(); // the headphones were taken off, or the like
       }
       long now = System.nanoTime();
-      due = Math.max(due + (long) (1e9 / PICTURES), now - 50_000_000L); // late: not caught up beyond that
-      if (due - now > (sound == null ? 0 : 60_000_000L)) sleep(due - now);
       if (now - since >= 1_000_000_000L) {
         String rate = Math.round((painted - count) * 1e9 / (now - since)) + " FPS";
         main.post(() -> fps.setText(rate));
@@ -358,11 +358,7 @@ public final class DsActivity extends Activity implements GameMenu.Over, Surface
     }
     main.post(() -> watch(0));
     listening = false;
-    if (sound != null) {
-      sound.pause();
-      sound.flush();
-      sound.release();
-    }
+    if (sound != null) sound.close();
     if (hint != null) hint.close();
   }
 
@@ -391,18 +387,60 @@ public final class DsActivity extends Activity implements GameMenu.Over, Surface
     }
   }
 
-  private static AudioTrack speaker() {
-    try {
-      int least = AudioTrack.getMinBufferSize(RATE, AudioFormat.CHANNEL_OUT_STEREO, AudioFormat.ENCODING_PCM_16BIT);
-      AudioTrack t = new AudioTrack.Builder()
-          .setAudioAttributes(new AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_GAME).setContentType(AudioAttributes.CONTENT_TYPE_MUSIC).build())
-          .setAudioFormat(new AudioFormat.Builder().setSampleRate(RATE).setChannelMask(AudioFormat.CHANNEL_OUT_STEREO).setEncoding(AudioFormat.ENCODING_PCM_16BIT).build())
-          .setBufferSizeInBytes(Math.max(least, 4 * RATE * 4 / 60)).setTransferMode(AudioTrack.MODE_STREAM).build();
-      t.play();
-      return t;
-    } catch (RuntimeException e) {
-      android.util.Log.w("Trinuki", "no sound", e);
-      return null;
+  /** The game's sound, and how much of it waits to be played. */
+  private static final class Speaker {
+    private static final int PICTURE = RATE / 60 + 2; // samples (both sides as one)
+    private final AudioTrack track;
+    private final int room;                              // as PICTURE
+    final long wanted;                                   // half of it, in nanoseconds
+    private long written;
+
+    private Speaker(AudioTrack track) {
+      this.track = track;
+      room = track.getBufferSizeInFrames();
+      wanted = room * 500_000_000L / RATE;
+    }
+
+    static Speaker open() {
+      try {
+        int least = AudioTrack.getMinBufferSize(RATE, AudioFormat.CHANNEL_OUT_STEREO, AudioFormat.ENCODING_PCM_16BIT);
+        AudioTrack t = new AudioTrack.Builder()
+            .setAudioAttributes(new AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_GAME).setContentType(AudioAttributes.CONTENT_TYPE_MUSIC).build())
+            .setAudioFormat(new AudioFormat.Builder().setSampleRate(RATE).setChannelMask(AudioFormat.CHANNEL_OUT_STEREO).setEncoding(AudioFormat.ENCODING_PCM_16BIT).build())
+            .setBufferSizeInBytes(Math.max(least, 4 * PICTURE * 4) + 2 * PICTURE * 4).setTransferMode(AudioTrack.MODE_STREAM).build();
+        Speaker s = new Speaker(t);
+        t.play();
+        s.fill();
+        return s;
+      } catch (RuntimeException e) {
+        android.util.Log.w("Trinuki", "no sound", e);
+        return null;
+      }
+    }
+
+    /** Silence, as much as there is room for but for the next picture's: it starts to play once it is full. */
+    void fill() {
+      int n = Math.max(0, room - PICTURE) * 2;
+      play(new short[n], n);
+    }
+
+    /** False: it plays no more. */
+    boolean play(short[] samples, int n) {
+      int took = track.write(samples, 0, n);
+      written += Math.max(0, took / 2);
+      return took >= 0;
+    }
+
+    /** In nanoseconds; -1: this device does not tell. */
+    long waiting() {
+      int left = (int) written - track.getPlaybackHeadPosition(); // (both go round after 2^32)
+      return left < 0 || left > room + PICTURE ? -1 : left * 1_000_000_000L / RATE;
+    }
+
+    void close() {
+      track.pause();
+      track.flush();
+      track.release();
     }
   }
 
@@ -459,7 +497,7 @@ public final class DsActivity extends Activity implements GameMenu.Over, Surface
     private Hint(PerformanceHintManager.Session session) { this.session = session; }
     static Hint of(Activity a) {
       PerformanceHintManager m = a.getSystemService(PerformanceHintManager.class);
-      PerformanceHintManager.Session s = m == null ? null : m.createHintSession(new int[] {Process.myTid()}, (long) (0.65e9 / PICTURES));
+      PerformanceHintManager.Session s = m == null ? null : m.createHintSession(new int[] {Process.myTid()}, (long) (.65 * DsPace.PICTURE));
       return s == null ? null : new Hint(s);
     }
     void took(long nanoseconds) { session.reportActualWorkDuration(Math.max(1, nanoseconds)); }

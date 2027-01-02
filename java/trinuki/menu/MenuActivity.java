@@ -16,6 +16,7 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.ParcelFileDescriptor;
+import android.os.PowerManager;
 import android.provider.OpenableColumns;
 import android.view.View;
 import android.view.WindowInsets;
@@ -76,7 +77,7 @@ public final class MenuActivity extends Activity {
       rom = saved.getParcelable("rom");
     }
     else openRequested(getIntent());
-    if (Work.busy() && !(view.page() instanceof GamePage)) view.open(new PreparationPage(view));
+    if (Work.busy() && !Work.current().quiet && !(view.page() instanceof GamePage)) view.open(new PreparationPage(view));
   }
 
   @Override protected void onSaveInstanceState(Bundle b) {
@@ -225,6 +226,7 @@ public final class MenuActivity extends Activity {
   // ---- a ROM added ----
 
   void chooseRom() {
+    if (instead(this::chooseRom)) return;
     if (Work.busy()) {
       view.open(new PreparationPage(view));
       Dialog.notice(view, "One at a time", "Wait for this to finish before adding another game.");
@@ -283,6 +285,7 @@ public final class MenuActivity extends Activity {
   }
 
   private void importRom(Uri uri) {
+    if (instead(() -> importRom(uri))) return;
     if (Work.busy()) return;
     new Thread(() -> { // a cloud's file may take its time to open
       ParcelFileDescriptor f = null;
@@ -362,6 +365,13 @@ public final class MenuActivity extends Activity {
   private void moved() {
     if (!visible) return;
     Work t = Work.current();
+    if (t != null && t.quiet) {
+      if (t.ended) Work.dismiss(); // not done: tried again after the next time it is played
+      if (t.ended && view.page() instanceof PreparationPage) view.exit();
+      else if (view.page() != null && !(view.page() instanceof HomePage)) view.page().moved();
+      view.invalidate();
+      return;
+    }
     if (t != null && !t.ended) getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
     else getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
     if (t != null && t.ended && (t.error == null || t.cancelled)) {
@@ -403,6 +413,7 @@ public final class MenuActivity extends Activity {
   void prepare(Game j) { prepare(j, null, null); }
 
   private void prepare(Game j, String learn, List<String> after) {
+    if (instead(() -> prepare(j, learn, after))) return;
     if (Work.busy()) {
       view.open(new PreparationPage(view));
       if (!j.name.equals(Work.current().game)) Dialog.notice(view, "One at a time", "Wait for this to finish before preparing another game.");
@@ -420,13 +431,23 @@ public final class MenuActivity extends Activity {
 
   // look: for newer saves in the cloud first
   private void startGame(Game j, boolean look) {
+    if (instead(() -> startGame(j, look))) return;
     if (Work.busy()) {
       Dialog.notice(view, "Wait for the preparation", "Another game is being prepared and uses almost all the memory. Start this one when it is done.");
       return;
     }
     notes().edit().remove("learned").apply();
     if (j.rom.ds) {
-      play(j, look);
+      String now = "rather not " + j.name, which = Game.recompiler(this, true);
+      if (!look || !j.olderCode(this) || which.equals(remember(now, ""))) {
+        play(j, look);
+        return;
+      }
+      view.ask(new Dialog(view, "Prepare it again first?", "This version of the app converts more of this game's code, so the game runs faster and uses less battery. "
+          + "It takes a few minutes, once. Your saves stay as they are.").button("Play now", Art.GREY, () -> {
+        keep(now, which);
+        play(j, true);
+      }).button("Prepare first", 0xFF0B7F59, () -> prepare(j)));
       return;
     }
     ownLists(j);
@@ -469,6 +490,7 @@ public final class MenuActivity extends Activity {
 
   /** All the shaders the game is known to need compiled now, however long it takes, and the menu again after. */
   void compileShaders(Game j) {
+    if (instead(() -> compileShaders(j))) return;
     if (Work.busy()) {
       Dialog.notice(view, "Wait for the preparation", "Another game is being prepared and uses almost all the memory.");
       return;
@@ -702,7 +724,10 @@ public final class MenuActivity extends Activity {
     if (!(view.page() instanceof GamePage && ((GamePage) view.page()).name().equals(j.name))) view.replace(new GamePage(view, j.name));
     else view.page().moved();
     if (said.length > 1 && said[1].equals(SHADERS)) compiled(j);
-    if (said.length > 1) return;
+    if (said.length > 1) {
+      learnQuietly(j);
+      return;
+    }
     // host.log's last word: why it stopped
     Matcher m = Pattern.compile("\\[host\\] stopped after (\\d+) frames: (.*)").matcher(SaveFiles.tail(new File(Game.base(this), "host.log"), 16384));
     String reason = null;
@@ -725,6 +750,21 @@ public final class MenuActivity extends Activity {
     else if (reason == null) stopped(j, "The game closed suddenly", "The engine stopped without saying why. A report helps to find out.");
     else if (!reason.equals("the game exited") && !reason.equals("the window was closed"))
       stopped(j, "The game stopped", "The engine said: “" + reason + "”. A report helps to find out why.");
+  }
+
+  // what the player asks for comes before the app's own work, which is stopped first: what it compiled so far is kept
+  private boolean instead(Runnable asked) {
+    if (!Work.busy() || !Work.current().quiet) return false;
+    Work.current().stopWork();
+    handler.postDelayed(asked, 100);
+    return true;
+  }
+
+  /** The code a DS game ran for the first time converted too, for the next time: until then it runs slowly. */
+  private void learnQuietly(Game j) {
+    if (!j.newCode() || Work.busy() || getSystemService(PowerManager.class).isPowerSaveMode()) return;
+    Work.prepare(this, j, null, null).quiet = true;
+    if (view.page() != null) view.page().moved();
   }
 
   private void stopped(Game j, String title, String text) {
@@ -752,6 +792,7 @@ public final class MenuActivity extends Activity {
   }
 
   void removeGame(Game j) {
+    if (instead(() -> removeGame(j))) return;
     if (Work.busy() && j.name.equals(Work.current().game)) {
       Dialog.notice(view, "The game is being prepared", "Cancel the preparation before removing it.");
       return;

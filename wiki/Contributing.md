@@ -7,7 +7,7 @@ one used so far are the most useful, above all those with a Mali GPU or little m
 
 1. Install the [latest version](https://github.com/natandiasm/trinuki/releases/latest).
 2. In the game's settings, choose the resolution and the frame rate, and do not change them during the test. "1×" and
-   "Original" are a good start.
+   "As the game" are a good start.
 3. Play for at least 5 minutes: some in a place you already know, then some in a new one.
 
 ## 2. Save the report

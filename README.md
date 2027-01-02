@@ -51,7 +51,7 @@ engine of their own](nds/README.md), made for Trinuki.
 - **A menu over the game**, with Android's Back button: resolution, frame rate, screen layout, filters and touch controls change while you play.
 - **Controllers** over Bluetooth or USB, detected and mapped on their own. Any button can be changed in Settings.
 - **Smoother motion.** Aims for 60 FPS, or more if the phone and its display can. The game's own speed never changes, and
-  "Original" turns this off.
+  "As the game" turns this off.
 - **Screen layouts:** like a 3DS, side by side, large top screen, top screen only, or your own.
 - **Ponpoko, its own graphics engine.** Draws the 3DS's graphics on the phone's GPU, keeping what it learns about each game so
   that it runs smoother the next time. It is based on picanative.
@@ -108,7 +108,7 @@ It is optional, and off until you connect an account: tap the cloud in the main 
 3. **Shaders** (3DS only). The game's graphics programs are translated ahead of time when possible, otherwise while playing.
 4. **Run.** The engine loads the library and the game runs as native code.
 5. **Learn.** If a game reaches code that was not translated yet, only what changed is rebuilt. A DS game keeps running
-   meanwhile, slower there, and is rebuilt when you prepare it again.
+   meanwhile, slower there, and is rebuilt by itself once you leave it.
 
 ## Technical details
 

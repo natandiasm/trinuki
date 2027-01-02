@@ -134,7 +134,7 @@ class Gpu {
   unsigned done(const GpuPicture& p, const std::shared_ptr<const Layers>& l);  // the texture with it
 
   void *display_ = nullptr, *surface_ = nullptr, *context_ = nullptr;
-  Program programs_[4][2], compose_, copy_, behind_, join_;
+  Program programs_[4][2], composes_[2][2], copy_, behind_, join_;
   int set_ = 0;                      // of the layers: the chip may still be reading those of the picture before
   bool tells_ = false;               // the chip measures its time
   unsigned clocks_[4] = {};

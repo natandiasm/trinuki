@@ -47,6 +47,7 @@ final class Work {
   volatile String error;                    // why it failed, for the player
   volatile long phaseSince = SystemClock.elapsedRealtime();
   final long beginning = SystemClock.elapsedRealtime();
+  boolean quiet;                          // the app's own idea: it asks nothing at its end, and a game started meanwhile stops it
   List<String> after;                     // the game started again once prepared, with these settings; null: not
   private final ArrayDeque<String> lines = new ArrayDeque<>();
   private volatile int process;           // the script's shell

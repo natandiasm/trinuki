@@ -75,10 +75,10 @@ final class Game {
     }
   }
 
-  /** Whether another recompiler made it; not known for a game prepared before this was written down: no. */
+  /** Whether another recompiler made it; not known for a 3DS game prepared before this was written down: no. */
   boolean olderCode(Context c) {
     String made = SaveFiles.tail(new File(folder, "prepared.txt"), 64).trim();
-    return ready() && !made.isEmpty() && !made.equals(recompiler(c, rom.ds));
+    return ready() && (rom.ds || !made.isEmpty()) && !made.equals(recompiler(c, rom.ds)); // (a DS game's is only missing when it is an old one)
   }
 
   static final String SEEN = "seen.ds"; // the code of a DS game met as it was played: the next preparation converts it too

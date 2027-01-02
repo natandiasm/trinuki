@@ -26,7 +26,7 @@ part of the way to their next position. The game's speed does not change.
 
 | Frame rate | What it does |
 |---|---|
-| Original | Only the game's own pictures. Each game has its own rate, often 30 or 60 |
+| As the game | Only the game's own pictures. Each game has its own rate, often 30 or 60 |
 | Always 60 FPS | Never goes lower. If it is too much for the phone, the game itself slows down |
 | Up to 60, 90, 120 or 144 FPS | Goes lower when the phone does not keep up |
 | Automatic | Starts at 60, and goes up or down with what the phone holds |
