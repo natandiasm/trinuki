@@ -30,7 +30,7 @@ set_source_files_properties(src/shadergen_vertex.cpp PROPERTIES COMPILE_DEFINITI
 # and the pipelines a game made in its earlier runs: against all that writes their shaders. For src/draw.cpp a number set
 # by hand, so that additions there leave them valid: CHANGE IT with any change to the key (draw::Config) or the vertex
 # stage of draws that were possible before (the fragment stage is written anew from the key: Renderer::read_recipe)
-set(PICANATIVE_RECIPES "342f8a52209af17fc289731fce71f298a23cec68a42e0b4c2a6de68e239a529a")
+set(PICANATIVE_RECIPES "9f50bcb94879aeae8046082eeae57564ed782edcf216a866a05670a65c377895")
 string(SHA256 PICANATIVE_RECIPES "${PICANATIVE_RECIPES}${PICANATIVE_TRANSLATOR}")
 string(SUBSTRING "${PICANATIVE_RECIPES}" 0 16 PICANATIVE_RECIPES)
 set_source_files_properties(src/upkeep.cpp PROPERTIES COMPILE_DEFINITIONS "PICANATIVE_RECIPES=\"${PICANATIVE_RECIPES}\"")
