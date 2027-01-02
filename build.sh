@@ -126,7 +126,11 @@ echo "== APK"
 A=$STAGE; mkdir -p "$A/classes" "$A/dex" "$A/assets/sysdata"
 BUILD=${BUILD:-6}; VERSION=${VERSION:-v0.1.$BUILD} # the workflow gives a higher BUILD each time:
 CODE=${VERSION_CODE:-$(( $(tr -dc 0-9 <<< "$CTRN_TAG") * 100 + BUILD ))} # Android only installs a higher code over an app
-sed "s/VERSION_CODE/$CODE/;s/VERSION_NAME/$VERSION/" "$ROOT/AndroidManifest.xml" > "$A/AndroidManifest.xml"
+# cloud save: this app's key at Dropbox, which is public (there is no secret). DROPBOX_KEY= builds without it
+DROPBOX_KEY=${DROPBOX_KEY-354bh10xox4m0jr}
+[[ $DROPBOX_KEY =~ ^[a-z0-9]*$ ]] || { echo "DROPBOX_KEY is letters and digits" >&2; exit 1; }
+echo "$DROPBOX_KEY" > "$A/assets/dropbox.txt"
+sed "s/VERSION_CODE/$CODE/;s/VERSION_NAME/$VERSION/;s/DROPBOX_KEY/${DROPBOX_KEY:-none}/" "$ROOT/AndroidManifest.xml" > "$A/AndroidManifest.xml"
 cp "$W"/ctrnative/sysdata/*.romfs "$A/assets/sysdata/"
 mkdir "$A/assets/licenses"; cp "$ROOT/LICENSE" "$A/assets/licenses/trinuki.txt"
 # what the APK carries, each under its own license: Help's "Licenses and credits" shows them (Credits.java)

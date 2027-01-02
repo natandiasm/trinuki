@@ -33,6 +33,16 @@
         <!-- what a game's shortcut opens; in no task of its own -->
         <activity android:name="trinuki.menu.Shortcuts" android:theme="@android:style/Theme.NoDisplay" android:exported="false"
             android:taskAffinity="" android:excludeFromRecents="true" android:noHistory="true" />
+        <!-- where the browser returns to after Dropbox's sign-in (build.sh puts the app's key) -->
+        <activity android:name="trinuki.menu.DropboxLogin" android:theme="@android:style/Theme.NoDisplay" android:exported="true"
+            android:taskAffinity="" android:excludeFromRecents="true" android:noHistory="true">
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="db-DROPBOX_KEY" />
+            </intent-filter>
+        </activity>
         <activity android:name="trinuki.menu.GameActivity" android:theme="@android:style/Theme.NoTitleBar.Fullscreen"
             android:exported="false" android:process=":game" android:launchMode="singleTop" android:screenOrientation="sensorLandscape"
             android:configChanges="layoutDirection|smallestScreenSize|screenSize|uiMode|screenLayout|orientation|navigation|keyboardHidden|keyboard|locale" />
