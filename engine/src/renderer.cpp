@@ -4112,7 +4112,7 @@ void Renderer::transferred_into(const wgpu::CommandEncoder& encoder, const wgpu:
 
 // what the window shows above the console's resolution: the pixels transferred, at the scale (its filter averages a
 // downscale)
-wgpu::TextureView Renderer::transferred_scaled(const wgpu::Texture& source, const Shown& p) {
+wgpu::TextureView Renderer::transferred_scaled(const wgpu::Texture& source, const Shown& p, Surface* reads) {
   wgpu::TextureDescriptor td{};
   td.size = {p.width * ((p.how >> 12 & 1) + 1) * scale_, p.height * ((p.how >> 13 & 1) + 1) * scale_, 1};
   td.format = wgpu::TextureFormat::RGBA8Unorm;
@@ -4122,6 +4122,10 @@ wgpu::TextureView Renderer::transferred_scaled(const wgpu::Texture& source, cons
   from.texture = source;
   from.origin = {0, (p.how >> 16 & 1023) * scale_, 0};
   to.texture = copy;
+  if (reads && !between_) { // with the draws waiting, as the transfer it goes with
+    along([from, to, size = td.size](const wgpu::CommandEncoder& encoder) { encoder.CopyTextureToTexture(&from, &to, &size); }, reads);
+    return copy.CreateView();
+  }
   const wgpu::CommandEncoder copier = gpu_.device.CreateCommandEncoder();
   copier.CopyTextureToTexture(&from, &to, &td.size);
   const wgpu::CommandBuffer copied = copier.Finish();
@@ -4188,24 +4192,32 @@ bool Renderer::gpu_transfer(uint32_t input, uint32_t output, uint32_t input_dime
   forget_textures(output, output_bytes);
 
   if (kept && on_ahead) on_ahead();
-  submit({}); // the draws into the surface first
-  const wgpu::CommandEncoder encoder = gpu_.device.CreateCommandEncoder();
   const Shown shown{copy_width, copy_height,
                     static_cast<uint32_t>(format) | (flip ? 1u : 0u) << 8 | static_cast<uint32_t>(input_format) << 9 |
                         (sx - 1) << 12 | (sy - 1) << 13 | first << 16 | scale_ << 26,
                     words};
-  const wgpu::Buffer out = transferred(encoder, s.texture, shown);
   // copied where the CPU can read it only when something reads it; at once where the picture before was read
   const bool wanted = pictures_read_.count(output) != 0;
-  wgpu::Buffer back;
-  if (wanted) back = read_back_buffer(encoder, out, uint64_t{words} * 4);
-  const wgpu::CommandBuffer commands = encoder.Finish();
-  send(commands);
+  wgpu::Buffer out, back;
+  // PN_TRANSFER_APART=1: each in a submit of its own, after one of the draws waiting (two of the few a frame has)
+  static const bool apart = std::getenv("PN_TRANSFER_APART") != nullptr;
+  const bool along_draws = !wanted && !between_ && !apart;
+  if (along_draws) { // with the draws waiting: the next submit has it after the draws into the surface
+    out = transferred_buffer(shown);
+    along([this, from = s.texture, shown, out](const wgpu::CommandEncoder& encoder) { transferred_into(encoder, from, shown, out); }, &s);
+  } else {
+    submit({}); // the draws into the surface first
+    const wgpu::CommandEncoder encoder = gpu_.device.CreateCommandEncoder();
+    out = transferred(encoder, s.texture, shown);
+    if (wanted) back = read_back_buffer(encoder, out, uint64_t{words} * 4);
+    const wgpu::CommandBuffer commands = encoder.Finish();
+    send(commands);
+  }
   ++stats_.gpu_transfers;
 
   // write_back(output) delivered what overlapped: deliveries never overlap
   wgpu::TextureView scaled;
-  if (scale_ > 1) scaled = transferred_scaled(s.texture, shown);
+  if (scale_ > 1) scaled = transferred_scaled(s.texture, shown, along_draws ? &s : nullptr);
   pictures_.push_back({output, bytes, out, scaled, flip});
   if (between_ && copy_width == 240 && copy_height == 400) keep_frame(output, bytes, &s, shown); // the top screen's
   else if (between_) keep_stored(s, shown, out);

@@ -371,7 +371,13 @@ bool Renderer::store_late(Surface& s) {
   wgpu::Buffer out;
   const auto format = static_cast<uint32_t>(s.format);
   const Shown shown{s.width, s.height, format | format << 9 | 1u << 14 | scale_ << 26, bytes / 4};
-  if (s.depth) {
+  static const bool apart = std::getenv("PN_TRANSFER_APART") != nullptr;
+  if (s.depth && !between_ && !apart) { // with the draws waiting, as a color buffer's below
+    out = room(gpu_, bytes);
+    along([this, texture = s.texture, width = s.width, height = s.height, pixel = s.pixel_bytes(), bytes, out](const wgpu::CommandEncoder& encoder) {
+      depth_bytes_into(encoder, texture, width, height, pixel, bytes, out);
+    }, &s);
+  } else if (s.depth) {
     submit({}); // the draws into it first
     const wgpu::CommandEncoder encoder = gpu_.device.CreateCommandEncoder();
     out = depth_bytes(encoder, s);
@@ -467,6 +473,13 @@ void Renderer::move_bytes(const wgpu::CommandEncoder& encoder, int what, const w
 }
 
 wgpu::Buffer Renderer::depth_bytes(const wgpu::CommandEncoder& encoder, Surface& s) {
+  const wgpu::Buffer out = room(gpu_, s.bytes());
+  depth_bytes_into(encoder, s.texture, s.width, s.height, s.pixel_bytes(), s.bytes(), out);
+  return out;
+}
+
+void Renderer::depth_bytes_into(const wgpu::CommandEncoder& encoder, const wgpu::Texture& texture, uint32_t width, uint32_t height, uint32_t pixel,
+                                uint32_t size, const wgpu::Buffer& out) {
   if (!depth_pipeline_) {
     wgpu::ComputePipelineDescriptor cd{};
     cd.compute.module = shader_module(gpu_, kDepthWgsl), cd.compute.entryPoint = "main";
@@ -475,15 +488,14 @@ wgpu::Buffer Renderer::depth_bytes(const wgpu::CommandEncoder& encoder, Surface&
     depth_pixels_pipeline_ = gpu_.device.CreateComputePipeline(&cd);
   }
   static const bool bytes = std::getenv("PN_TRANSFER_BYTES") != nullptr;
-  const bool by_pixels = !bytes && s.width % 8 == 0 && s.height % 8 == 0 && s.bytes() == s.width * s.height * s.pixel_bytes();
+  const bool by_pixels = !bytes && width % 8 == 0 && height % 8 == 0 && size == width * height * pixel;
   const wgpu::ComputePipeline& pipeline = by_pixels ? depth_pixels_pipeline_ : depth_pipeline_;
-  const uint32_t words = s.bytes() / 4, groups = (words + 63) / 64, p[4] = {s.width, words, s.pixel_bytes(), scale_};
-  const wgpu::Buffer out = room(gpu_, s.bytes());
+  const uint32_t words = size / 4, groups = (words + 63) / 64, p[4] = {width, words, pixel, scale_};
   wgpu::TextureViewDescriptor depth{}, stencil{};
   depth.aspect = wgpu::TextureAspect::DepthOnly, stencil.aspect = wgpu::TextureAspect::StencilOnly;
   wgpu::BindGroupEntry e[4] = {};
-  e[0].binding = 0, e[0].textureView = s.texture.CreateView(&depth);
-  e[1].binding = 1, e[1].textureView = s.texture.CreateView(&stencil);
+  e[0].binding = 0, e[0].textureView = texture.CreateView(&depth);
+  e[1].binding = 1, e[1].textureView = texture.CreateView(&stencil);
   e[2].binding = 2, e[2].buffer = out;
   e[3].binding = 3, e[3].buffer = constants(p, sizeof p), e[3].size = sizeof p;
   wgpu::BindGroupDescriptor group{};
@@ -492,10 +504,9 @@ wgpu::Buffer Renderer::depth_bytes(const wgpu::CommandEncoder& encoder, Surface&
   const wgpu::ComputePassEncoder pass = compute_pass(encoder, 6);
   pass.SetPipeline(pipeline);
   pass.SetBindGroup(0, gpu_.device.CreateBindGroup(&group));
-  if (by_pixels) pass.DispatchWorkgroups((s.width / (s.pixel_bytes() == 4 ? 1 : 2) + 7) / 8, (s.height / (s.pixel_bytes() == 3 ? 2 : 1) + 7) / 8);
+  if (by_pixels) pass.DispatchWorkgroups((width / (pixel == 4 ? 1 : 2) + 7) / 8, (height / (pixel == 3 ? 2 : 1) + 7) / 8);
   else pass.DispatchWorkgroups(std::min(groups, 65535u), (groups + 65534) / 65535);
   pass.End();
-  return out;
 }
 
 // what the screen shows, when memory does not have it yet and no one transfer made it: put together on the GPU

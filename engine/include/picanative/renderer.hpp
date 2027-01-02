@@ -304,7 +304,7 @@ private:
   wgpu::Buffer constants(const void* data, size_t size);
   wgpu::Buffer transferred_buffer(const Shown& shown); // the buffer it makes, and into one made before
   void transferred_into(const wgpu::CommandEncoder& encoder, const wgpu::Texture& from, const Shown& shown, const wgpu::Buffer& out);
-  wgpu::TextureView transferred_scaled(const wgpu::Texture& from, const Shown& shown);
+  wgpu::TextureView transferred_scaled(const wgpu::Texture& from, const Shown& shown, Surface* reads = nullptr);
   // output_bytes: what it writes there, in all
   bool gpu_transfer(uint32_t input, uint32_t output, uint32_t input_dimensions, uint32_t output_dimensions,
                     uint32_t flags, uint32_t output_bytes);
@@ -539,6 +539,8 @@ private:
   void depth_from(Surface& s, const wgpu::Buffer& from, uint32_t at);
   void color_from(const wgpu::CommandEncoder& encoder, Surface& s, const wgpu::Buffer& from, uint32_t at);
   wgpu::Buffer depth_bytes(const wgpu::CommandEncoder& encoder, Surface& s);
+  void depth_bytes_into(const wgpu::CommandEncoder& encoder, const wgpu::Texture& texture, uint32_t width, uint32_t height, uint32_t pixel, uint32_t size,
+                        const wgpu::Buffer& out);
   wgpu::ComputePipeline depth_pixels_pipeline_, depth_pipeline_;
   wgpu::Buffer gathered(uint32_t address, uint32_t size, uint32_t& at, bool own);
   bool transfer_late(uint32_t input, uint32_t output, uint32_t input_dimensions, uint32_t output_dimensions, uint32_t flags,
