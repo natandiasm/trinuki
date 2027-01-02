@@ -242,7 +242,7 @@ fn tiled(x: u32, y: u32) -> u32 {
 wgpu::Buffer room(gpu::Context& gpu, uint64_t bytes) {
   wgpu::BufferDescriptor bd{};
   bd.size = bytes, bd.usage = wgpu::BufferUsage::Storage | wgpu::BufferUsage::CopySrc | wgpu::BufferUsage::CopyDst;
-  return gpu.device.CreateBuffer(&bd);
+  return gpu.stock.take(gpu, bd);
 }
 
 } // namespace

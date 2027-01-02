@@ -25,7 +25,7 @@ static wgpu::Buffer empty_buffer(gpu::Context& g, size_t size, wgpu::BufferUsage
   wgpu::BufferDescriptor d{};
   d.size = align_up(static_cast<uint32_t>(std::max<size_t>(size, 16)), 16);
   d.usage = usage | wgpu::BufferUsage::CopyDst;
-  return g.device.CreateBuffer(&d);
+  return g.stock.take(g, d);
 }
 
 wgpu::Buffer make_buffer(gpu::Context& g, const void* data, size_t size, wgpu::BufferUsage usage) {
@@ -3435,7 +3435,7 @@ void Renderer::submit(const std::vector<Surface*>& back) {
     make_room(arena_, 16);
     if (made_bytes_) vertices_.finish(); // they read the arena, which may move now
     arena_.resize(align_up(static_cast<uint32_t>(arena_.size()), 16), 0); // the whole buffer written: Dawn clears it first otherwise
-    arena = empty_buffer(gpu_, arena_.size(), wgpu::BufferUsage::Storage | wgpu::BufferUsage::Index);
+    arena = reused(arenas_free_, arena_.size(), wgpu::BufferUsage::Storage | wgpu::BufferUsage::Index);
     if (!luts_buffer_) {
       wgpu::BufferDescriptor bd{};
       bd.size = kLutCapacity * 4;
@@ -3448,7 +3448,7 @@ void Renderer::submit(const std::vector<Surface*>& back) {
     luts_.clear();
     luts = luts_buffer_;
     send_shapes();
-    uniforms = empty_buffer(gpu_, uniforms_.size(), wgpu::BufferUsage::Uniform);
+    uniforms = reused(uniforms_free_, uniforms_.size(), wgpu::BufferUsage::Uniform);
     if (made_bytes_) vertices_.finish(); // it reads them
     arena_most_ = std::max(arena_most_, arena_.size());
     arena_bytes = rooms_.hold(arena_), uniform_bytes = rooms_.hold(uniforms_);
@@ -3496,7 +3496,7 @@ void Renderer::submit(const std::vector<Surface*>& back) {
     wgpu::BufferDescriptor bdesc{};
     bdesc.size = align_up(static_cast<uint32_t>(size), 4);
     bdesc.usage = wgpu::BufferUsage::CopyDst | wgpu::BufferUsage::MapRead;
-    const wgpu::Buffer buffer = gpu_.device.CreateBuffer(&bdesc);
+    const wgpu::Buffer buffer = gpu_.stock.take(gpu_, bdesc);
     wgpu::TexelCopyTextureInfo src{};
     src.texture = s->texture;
     src.aspect = s->depth ? wgpu::TextureAspect::DepthOnly : wgpu::TextureAspect::All;
@@ -3517,6 +3517,10 @@ void Renderer::submit(const std::vector<Surface*>& back) {
   const wgpu::CommandBuffer commands = encoder.Finish();
   gpu_.queue.Submit(1, &commands);
   ops_pending_ = 0;
+  if (!between_) { // used again from the next submit on: what that one writes into them comes after this one in the queue
+    for (auto [free, buffer] : {std::pair{&arenas_free_, &arena}, std::pair{&uniforms_free_, &uniforms}})
+      if (free->size() < 6) free->push_back(*buffer);
+  }
   if (timed) clock_->mapped = start_reading(clock_->read, Clock::kPasses * 16);
   stats_.encode += std::chrono::duration<double>(std::chrono::steady_clock::now() - encode_start).count();
   Timed waited{stats_.wait};
@@ -3545,6 +3549,21 @@ void Renderer::submit(const std::vector<Surface*>& back) {
   last_vs_offset_ = last_draw_offset_ = UINT32_MAX;
   arena_known_.clear(), ++round_; // what was drawn may have gone to memory
   if (shapes_full_) restart_shapes(); // no draw waiting names a place in it
+}
+
+// A buffer for a submit's arena or uniforms: one of those given back after an earlier submit, or a new one of a size
+// that later ones fit in
+wgpu::Buffer Renderer::reused(std::vector<wgpu::Buffer>& free, size_t size, wgpu::BufferUsage usage) {
+  const uint64_t wanted = align_up(static_cast<uint32_t>(std::max<size_t>(size, 16)), 16);
+  for (auto it = free.begin(); it != free.end(); ++it)
+    if (it->GetSize() >= wanted && it->GetSize() <= wanted * 4) {
+      const wgpu::Buffer b = std::move(*it);
+      free.erase(it);
+      return b;
+    }
+  wgpu::BufferDescriptor d{};
+  d.size = std::max<uint64_t>(4096, std::bit_ceil(wanted)), d.usage = usage | wgpu::BufferUsage::CopyDst;
+  return gpu_.stock.take(gpu_, d);
 }
 
 void Renderer::waited_for(uint32_t address, double seconds) {
@@ -4051,7 +4070,7 @@ wgpu::Buffer Renderer::transferred_buffer(const Shown& p) {
   wgpu::BufferDescriptor bd{};
   bd.size = uint64_t{p.words} * 4;
   bd.usage = wgpu::BufferUsage::Storage | wgpu::BufferUsage::CopySrc;
-  return gpu_.device.CreateBuffer(&bd);
+  return gpu_.stock.take(gpu_, bd);
 }
 
 wgpu::Buffer Renderer::transferred(const wgpu::CommandEncoder& encoder, const wgpu::Texture& from, const Shown& p) {
@@ -4220,7 +4239,7 @@ wgpu::Buffer Renderer::read_back_buffer(const wgpu::CommandEncoder& encoder, con
   wgpu::BufferDescriptor bd{};
   bd.size = size;
   bd.usage = wgpu::BufferUsage::MapRead | wgpu::BufferUsage::CopyDst;
-  const wgpu::Buffer to = gpu_.device.CreateBuffer(&bd);
+  const wgpu::Buffer to = gpu_.stock.take(gpu_, bd);
   encoder.CopyBufferToBuffer(from, at, to, 0, size);
   return to;
 }

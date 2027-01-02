@@ -230,6 +230,51 @@ void Queue::later(std::function<void(const wgpu::Queue&)> work) {
   asked_.notify_one();
 }
 
+void Queue::when_idle(std::function<void()> work) {
+  if (!threads_) return work();
+  {
+    const std::lock_guard held(lock_);
+    if (!thread_.joinable()) thread_ = std::thread([this] { run(); });
+    idle_.push_back(std::move(work));
+  }
+  asked_.notify_one();
+}
+
+wgpu::Buffer Stock::take(Context& g, const wgpu::BufferDescriptor& d) {
+  if (!g.queue.threaded() || d.mappedAtCreation) return g.device.CreateBuffer(&d);
+  constexpr size_t kKept = 3;                 // of a kind
+  constexpr uint64_t kMostBytes = 48u << 20;  // of all
+  const std::pair<uint64_t, uint64_t> key{d.size, static_cast<uint64_t>(d.usage)};
+  wgpu::Buffer made;
+  bool ask = false;
+  {
+    const std::lock_guard held(lock_);
+    Kind& k = kinds_[key];
+    ++k.taken;
+    if (!k.ready.empty()) made = std::move(k.ready.back()), k.ready.pop_back(), held_bytes_ -= d.size;
+    if (k.taken >= 2 && !k.asked && k.ready.size() < kKept && held_bytes_ + d.size * kKept <= kMostBytes) k.asked = ask = true;
+  }
+  if (ask)
+    g.queue.when_idle([this, &device = g.device, key] {
+      wgpu::BufferDescriptor bd{};
+      bd.size = key.first, bd.usage = static_cast<wgpu::BufferUsage>(key.second);
+      for (;;) {
+        {
+          const std::lock_guard held(lock_);
+          Kind& k = kinds_[key];
+          if (k.ready.size() >= kKept || held_bytes_ + bd.size > kMostBytes) {
+            k.asked = false;
+            return;
+          }
+        }
+        wgpu::Buffer b = device.CreateBuffer(&bd);
+        const std::lock_guard held(lock_);
+        kinds_[key].ready.push_back(std::move(b)), held_bytes_ += bd.size;
+      }
+    });
+  return made ? made : g.device.CreateBuffer(&d);
+}
+
 void Queue::keep(bool on) {
   if (!threads_) return;
   {
@@ -261,8 +306,16 @@ void Queue::run() {
 #endif
   std::unique_lock held(lock_);
   for (;;) {
-    asked_.wait(held, [&] { return end_ || (!work_.empty() && !kept_); });
-    if (work_.empty()) return;
+    asked_.wait(held, [&] { return end_ || (!kept_ && (!work_.empty() || !idle_.empty())); });
+    if (work_.empty() && (end_ || kept_)) return;
+    if (work_.empty()) { // (none of it waited for)
+      auto work = std::move(idle_.front());
+      idle_.pop_front();
+      held.unlock();
+      work(), work = nullptr;
+      held.lock();
+      continue;
+    }
     auto work = std::move(work_.front());
     work_.pop_front();
     held.unlock();

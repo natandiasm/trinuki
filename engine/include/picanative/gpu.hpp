@@ -8,6 +8,7 @@
 #include <deque>
 #include <filesystem>
 #include <functional>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -55,6 +56,9 @@ public:
   void start(const wgpu::Queue& queue, bool threads);
 
   void later(std::function<void(const wgpu::Queue&)> work);
+  // done by the thread when it has nothing else to do: not waited for by settle(), nor ever by the one asking
+  void when_idle(std::function<void()> work);
+  bool threaded() const { return threads_; }
   void settle();
   // while one lives, what is asked for is kept: the thread, at work on the first of it, would have the device to itself
   // each time the one asking needs it for the rest. (Anything that waits for the queue lets it go before.)
@@ -112,15 +116,38 @@ private:
   std::mutex lock_, running_; // running_: held while it works
   std::condition_variable asked_, done_;
   std::deque<std::function<void(const wgpu::Queue&)>> work_;
+  std::deque<std::function<void()>> idle_;
   std::atomic<size_t> left_{0}; // asked for and not done
   uint64_t asked_for_ = 0, done_so_far_ = 0;
   std::atomic<int64_t> aside_{0}, waited_{0};
+};
+
+struct Context;
+
+// Buffers made ahead by the queue's thread, between its work: making one takes the device's lock, which that thread
+// holds for much of the time while it sends work to the GPU, and the thread that records the game's lists otherwise
+// waited for it at each buffer (a fifth of its time, Luigi's Mansion 2 on a Snapdragon 695). Only of the kinds asked for
+// again and again; a new buffer, as if made then
+class Stock {
+public:
+  wgpu::Buffer take(Context& g, const wgpu::BufferDescriptor& d);
+
+private:
+  struct Kind {
+    std::vector<wgpu::Buffer> ready;
+    uint32_t taken = 0;
+    bool asked = false;
+  };
+  std::mutex lock_;
+  std::map<std::pair<uint64_t, uint64_t>, Kind> kinds_;
+  uint64_t held_bytes_ = 0;
 };
 
 struct Context {
   wgpu::Instance instance;
   wgpu::Adapter adapter;
   wgpu::Device device;
+  Stock stock; // (before the queue: its thread, which fills it, ends first)
   Queue queue;
   std::string adapter_name;
   wgpu::BackendType backend = wgpu::BackendType::Undefined;

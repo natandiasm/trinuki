@@ -406,6 +406,8 @@ private:
   uint32_t lookup_tables(const pica::State& state);
 
   gpu::Context& gpu_;
+  std::vector<wgpu::Buffer> arenas_free_, uniforms_free_; // (reused)
+  wgpu::Buffer reused(std::vector<wgpu::Buffer>& free, size_t size, wgpu::BufferUsage usage);
   Memory& memory_;
   bool cached_, trusted_;
   bool async_ = false;
