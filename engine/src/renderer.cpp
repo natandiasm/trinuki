@@ -3688,11 +3688,15 @@ void Renderer::state_replaced() {
 
 void Renderer::forget_textures(uint32_t address, uint32_t size) {
   std::erase_if(pictures_, [&](const Picture& p) { return address < p.address + p.size && p.address < address + size; });
-  for (auto it = known_.begin(); it != known_.end();)
+  // both kept in the order of their addresses: only those that start from a largest texture before the range to its end
+  // (called at each transfer, fill and first draw into a buffer, with thousands of textures known)
+  constexpr uint32_t kLargest = 16u << 20; // more than a 1024x1024 texture of 4 bytes a pixel, with its levels
+  const std::tuple<uint32_t, uint32_t, uint32_t, uint32_t> from{address > kLargest ? address - kLargest : 0, 0, 0, 0}, to{address + size, 0, 0, 0};
+  for (auto it = known_.lower_bound(from), end = known_.lower_bound(to); it != end;)
     if (address < it->second.address + it->second.bytes && it->second.address < address + size) it = known_.erase(it);
     else ++it;
-  for (auto& [key, chain] : chains_)
-    if (address < std::get<0>(key) + chain.bytes && std::get<0>(key) < address + size) chain.made_of.clear();
+  for (auto it = chains_.lower_bound(from), end = chains_.lower_bound(to); it != end; ++it)
+    if (address < std::get<0>(it->first) + it->second.bytes) it->second.made_of.clear();
 }
 
 namespace {
