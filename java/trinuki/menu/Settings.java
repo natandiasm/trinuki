@@ -240,7 +240,9 @@ final class Settings {
     l.add("CTRN_WAIT_STATS=10");
     l.add("PN_SAMPLE=1"); // test: where the worker, the thread handing work to the GPU and the game's thread spend their time
     l.add("CTRN_GPU_THREAD_LOG=1"); // the worker's share of the time at work, and a list's way from asked to its interrupt
-    l.add("PN_DRAW_CLOCK=1"); // test: each draw timed on its own for a tenth of a second every three
+    // test: the window in Mailbox, not FIFO. FIFO on Android has two images: the last draw into the window waits for the
+    // display to let one go, and the GPU's queue, in order, with it: a picture a little past 16.7 ms took 33
+    l.add("PN_VSYNC=0");
     return l;
   }
 
