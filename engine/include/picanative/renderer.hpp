@@ -257,9 +257,9 @@ private:
   // A small operation's commands, in order with the draws waiting: encoded along with them at the next submit, rather
   // than handed to the GPU by a submit of their own (the draws first). `reads`: a color buffer it reads, as a draw reads
   // a texture. At once where pictures are made between the game's, or with PN_NO_ALONG=1
-  void along(std::function<void(const wgpu::CommandEncoder&)> commands, Surface* reads = nullptr, bool draws_first = true);
+  void along(std::function<void(const gpu::Encoder&)> commands, Surface* reads = nullptr, bool draws_first = true);
   // commands of their own handed to the GPU, after the operations waiting among the draws
-  void send(const wgpu::CommandBuffer& commands) { flush_ops(); gpu_.queue.Submit(1, &commands); }
+  void send(const gpu::Commands& commands) { flush_ops(); gpu_.queue.Submit(commands); }
   size_t ops_pending_ = 0;
   // the buffers the offsets of some draws are in
   struct DrawBuffers {
@@ -269,7 +269,7 @@ private:
     const float* made;                        // the draws' vertices, sent already; null: to be made
     wgpu::Buffer shapes;                      // instead of the arena, for the arrays of the draws marked so
   };
-  void encode_draws(const wgpu::CommandEncoder& encoder, const std::vector<PendingDraw>& draws, const DrawBuffers& with);
+  void encode_draws(const gpu::Encoder& encoder, const std::vector<PendingDraw>& draws, const DrawBuffers& with);
   // what the GPU drew over a range goes to memory; with forget, the surfaces
   // over it also stop holding it (memory is about to change there)
   // covered: all of the range is about to be written, so what lies wholly in it need not go to memory at all
@@ -299,11 +299,11 @@ private:
   struct Shown {
     uint32_t width, height, how, words;
   };
-  wgpu::Buffer transferred(const wgpu::CommandEncoder& encoder, const wgpu::Texture& from, const Shown& shown);
-  wgpu::ComputePassEncoder compute_pass(const wgpu::CommandEncoder& encoder, uint32_t kind);
+  wgpu::Buffer transferred(const gpu::Encoder& encoder, const wgpu::Texture& from, const Shown& shown);
+  gpu::Pass compute_pass(const gpu::Encoder& encoder, uint32_t kind);
   wgpu::Buffer constants(const void* data, size_t size);
   wgpu::Buffer transferred_buffer(const Shown& shown); // the buffer it makes, and into one made before
-  void transferred_into(const wgpu::CommandEncoder& encoder, const wgpu::Texture& from, const Shown& shown, const wgpu::Buffer& out);
+  void transferred_into(const gpu::Encoder& encoder, const wgpu::Texture& from, const Shown& shown, const wgpu::Buffer& out);
   wgpu::TextureView transferred_scaled(const wgpu::Texture& from, const Shown& shown, Surface* reads = nullptr);
   // output_bytes: what it writes there, in all
   bool gpu_transfer(uint32_t input, uint32_t output, uint32_t input_dimensions, uint32_t output_dimensions,
@@ -315,8 +315,8 @@ private:
   // still holds for it)
   bool drop(uint32_t address, uint32_t size);
   // a copy of a buffer the CPU can map, once the encoder's commands have run
-  wgpu::Buffer read_back_buffer(const wgpu::CommandEncoder& encoder, const wgpu::Buffer& from, uint64_t size, uint64_t at = 0);
-  wgpu::Future start_reading(const wgpu::Buffer& buffer, uint64_t size);
+  wgpu::Buffer read_back_buffer(const gpu::Encoder& encoder, const wgpu::Buffer& from, uint64_t size, uint64_t at = 0);
+  void finish_reading(const gpu::Queue::Mapping& m);
   // a color surface (in a color buffer format) or a depth one (D24S8)
   Surface& surface(uint32_t address, uint32_t width, uint32_t height, bool depth, uint32_t format = 0);
   void load(Surface& surface);
@@ -341,8 +341,8 @@ private:
   const wgpu::BindGroupLayout& shadow_layout();
   wgpu::PipelineLayout pipeline_layouts_[4];
   wgpu::BindGroupLayout layered_layout_, shadow_layout_;
-  void open_shadow(const wgpu::CommandEncoder& encoder, Surface& s);
-  void close_shadow(const wgpu::CommandEncoder& encoder, Surface& s);
+  void open_shadow(const gpu::Encoder& encoder, Surface& s);
+  void close_shadow(const gpu::Encoder& encoder, Surface& s);
   uint32_t linear_fog(const pica::State& state);
   wgpu::Sampler sampler(uint32_t config);
   wgpu::BindGroup texture_group(const wgpu::TextureView views[3], const wgpu::Sampler samplers[3], bool layered = false);
@@ -513,7 +513,7 @@ private:
     wgpu::Buffer picture;
     uint32_t at; // where in it, in bytes
     wgpu::Buffer buffer; // the CPU's copy, null until asked for
-    wgpu::Future mapped;
+    gpu::Queue::Mapping mapped;
     Was before; // memory when the transfer ran: bytes the game changed since are left to it
   };
   std::vector<Delivery> deliveries_;
@@ -538,16 +538,16 @@ private:
   bool store_late(Surface& s);
   bool load_late(Surface& s);
   void depth_from(Surface& s, const wgpu::Buffer& from, uint32_t at);
-  void color_from(const wgpu::CommandEncoder& encoder, Surface& s, const wgpu::Buffer& from, uint32_t at);
-  wgpu::Buffer depth_bytes(const wgpu::CommandEncoder& encoder, Surface& s);
-  void depth_bytes_into(const wgpu::CommandEncoder& encoder, const wgpu::Texture& texture, uint32_t width, uint32_t height, uint32_t pixel, uint32_t size,
+  void color_from(const gpu::Encoder& encoder, Surface& s, const wgpu::Buffer& from, uint32_t at);
+  wgpu::Buffer depth_bytes(const gpu::Encoder& encoder, Surface& s);
+  void depth_bytes_into(const gpu::Encoder& encoder, const wgpu::Texture& texture, uint32_t width, uint32_t height, uint32_t pixel, uint32_t size,
                         const wgpu::Buffer& out);
   wgpu::ComputePipeline depth_pixels_pipeline_, depth_pipeline_;
   wgpu::Buffer gathered(uint32_t address, uint32_t size, uint32_t& at, bool own);
   bool transfer_late(uint32_t input, uint32_t output, uint32_t input_dimensions, uint32_t output_dimensions, uint32_t flags,
                      uint32_t input_bytes, uint32_t output_bytes);
   bool copy_late(uint32_t input, uint32_t output, uint32_t size, uint32_t input_gap, uint32_t output_gap);
-  void move_bytes(const wgpu::CommandEncoder& encoder, int what, const wgpu::Buffer& from, const wgpu::Buffer& to,
+  void move_bytes(const gpu::Encoder& encoder, int what, const wgpu::Buffer& from, const wgpu::Buffer& to,
                   const uint32_t (&parameters)[12], uint32_t across, uint32_t down);
   wgpu::ShaderModule bytes_module_;
   wgpu::ComputePipeline bytes_pipelines_[5];

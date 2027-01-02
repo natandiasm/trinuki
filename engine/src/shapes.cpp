@@ -121,7 +121,7 @@ void Renderer::send_shapes() {
     bd.usage = wgpu::BufferUsage::Storage | wgpu::BufferUsage::CopyDst;
     shapes_buffer_ = gpu_.device.CreateBuffer(&bd);
   }
-  gpu_.queue.unused().WriteBuffer(shapes_buffer_, shapes_sent_, shapes_added_.data(), shapes_added_.size());
+  gpu_.queue.write_unused(shapes_buffer_, shapes_sent_, shapes_added_.data(), shapes_added_.size());
   shapes_sent_ += static_cast<uint32_t>(shapes_added_.size());
   shapes_added_.clear();
 }

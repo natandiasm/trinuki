@@ -265,6 +265,7 @@ struct pn_window {
   wgpu::ShaderModule screen_modules[2];
   wgpu::RenderPipeline enlarged_pipeline; // over the window, what a plain one drew
   wgpu::Texture plain[4]; // what the plain one from the memory draws into, a slot's: the screen at the console's size
+  wgpu::TextureView plain_view[4];
   wgpu::Sampler smooth;
   wgpu::Buffer upload[4]; // per screen, and the top's right eye
   uint32_t upload_size[4] = {};
@@ -305,6 +306,7 @@ struct pn_window {
   wgpu::Future handed{};                      // as `sent`, of the picture given to the queue's thread last; and what that took
   double handing = 0;
   wgpu::Future sent{};                        // the GPU's work up to the last picture shown
+  uint64_t last = 0;                          // the number of that work in the queue
   wgpu::Future older{};                       // and up to the one before it
   wgpu::Future presented{};                   // the queue's thread's own: the GPU's work up to the last picture it handed over
   int extra = 0, rests = 0, late = 0, good = 0; // times it stopped; turns missed or before that work was done, less the others; in time since
@@ -670,10 +672,20 @@ int pn_window_shot(pn_window* w, const pn_screen screens[2], const char* path);
 } // extern "C"
 
 namespace {
+double seconds_now() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
+
 // the window's next frame, or false with nothing to draw into
-bool acquire(pn_window* w, wgpu::SurfaceTexture& frame) {
+// (asked for with the engine free: it waits for the device's lock, which the thread handing work over may hold for long,
+// and the game's lists would wait for this one. The surface changes on this thread alone)
+bool acquire(pn_window* w, wgpu::SurfaceTexture& frame, Hold& hold) {
   if (!w->surface) return false; // in the background (Android): no window to draw into
+  hold.lock.unlock();
+  const double asked = seconds_now();
   w->surface.GetCurrentTexture(&frame);
+  const double from = seconds_now();
+  w->entered = from - asked;
+  hold.lock.lock();
+  w->spent.locked += seconds_now() - from;
   if (frame.status == wgpu::SurfaceGetCurrentTextureStatus::SuccessOptimal ||
       frame.status == wgpu::SurfaceGetCurrentTextureStatus::SuccessSuboptimal)
     return true;
@@ -689,14 +701,14 @@ wgpu::BindGroup layer_group(pn_window* w, const wgpu::RenderPipeline& pipeline, 
   e[0].binding = 0, e[0].textureView = texture.CreateView();
   e[1].binding = 1, e[1].sampler = w->smooth;
   wgpu::BindGroupDescriptor bd{};
-  bd.layout = pipeline.GetBindGroupLayout(0);
+  bd.layout = w->engine->gpu.layout(pipeline);
   bd.entryCount = 2;
   bd.entries = e;
   return w->engine->gpu.device.CreateBindGroup(&bd);
 }
 
 // what the host draws over the game, in a pass over the whole window
-void draw_overlay(pn_window* w, const wgpu::RenderPassEncoder& pass) {
+void draw_overlay(pn_window* w, const gpu::Pass& pass) {
   if (!w->overlay) return;
   pn_window::Rect places[2];
   w->screens(places);
@@ -746,7 +758,6 @@ float between(pn_window* w) {
   return std::fabs(part - 1.0f) < 0.01f ? -1 : part;
 }
 
-double seconds_now() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 
 void handed(pn_window* w);
 
@@ -755,7 +766,7 @@ void handed(pn_window* w);
 bool wait_for_gpu(pn_window* w) {
   constexpr double kLongest = 0.25; // seconds: past it something is wrong, and the window is asked all the same
   Hold::showing = true;
-  w->engine->gpu.queue.settle(); // the last picture handed over: the window has no other to draw into before
+  w->engine->gpu.queue.settle(w->last); // the last picture handed over: the window has no other to draw into before
   const double from = seconds_now();
   double locked = 0;
   for (bool behind = false;; behind = true) {
@@ -788,7 +799,7 @@ bool wait_for_gpu(pn_window* w) {
 void hand_over(pn_window* w, double asked, double acquired, double drawn, wgpu::Texture&& texture) {
   ++w->spent.pictures, w->spent.window += acquired - asked, w->spent.drawing += drawn - acquired;
   // after its draws, by the thread that hands those over: waited for here, the engine, and the game with it, would wait too
-  w->engine->gpu.queue.later([w, surface = w->surface, texture = std::move(texture)](const wgpu::Queue& queue) mutable {
+  w->last = w->engine->gpu.queue.later([w, surface = w->surface, texture = std::move(texture)](const wgpu::Queue& queue) mutable {
     const double from = seconds_now();
     // Android's window waits in Present for the GPU to be done with the picture before (two on their way, not three),
     // and Dawn holds the device all that time: every other thread's call to it waited as long (the drawing worker 40 % of
@@ -817,30 +828,28 @@ void handed(pn_window* w) {
 }
 
 // a picture made earlier into the window
-void show(pn_window* w, const wgpu::Texture& texture) {
+void show(pn_window* w, const wgpu::Texture texture, Hold& hold) {
   const double asked = seconds_now();
   wgpu::SurfaceTexture frame;
-  if (!acquire(w, frame)) return;
+  if (!acquire(w, frame, hold)) return;
   const double acquired = seconds_now();
   gpu::Context& g = w->engine->gpu;
   { // all that holds the window's texture let go of before it is handed over
-    const wgpu::CommandEncoder encoder = g.device.CreateCommandEncoder();
+    const gpu::Encoder encoder;
     wgpu::RenderPassColorAttachment ca{};
-    const wgpu::TextureView view = frame.texture.CreateView();
-    ca.view = view;
     ca.loadOp = wgpu::LoadOp::Clear; // wholly covered: nothing to load
     ca.storeOp = wgpu::StoreOp::Store;
     wgpu::RenderPassDescriptor rp{};
     rp.colorAttachmentCount = 1;
     rp.colorAttachments = &ca;
-    const wgpu::RenderPassEncoder pass = encoder.BeginRenderPass(&rp);
+    const gpu::Pass pass = encoder.BeginRenderPass(&rp, frame.texture);
     pass.SetPipeline(w->layer_pipeline);
     pass.SetBindGroup(0, layer_group(w, w->layer_pipeline, texture));
     pass.Draw(4);
     draw_overlay(w, pass);
     pass.End();
-    const wgpu::CommandBuffer commands = encoder.Finish();
-    g.queue.Submit(1, &commands);
+    const gpu::Commands commands = encoder.Finish();
+    g.queue.Submit(commands);
   }
   hand_over(w, asked, acquired, seconds_now(), std::move(frame.texture));
 }
@@ -880,9 +889,8 @@ void pn_window_present(pn_window* w, const pn_screen screens[2]) {
     late = now - w->asked_time > 1.6 / pn_window_present_hz(w) || behind;
   w->asked_time = now;
   wgpu::SurfaceTexture frame;
-  if (!acquire(w, frame)) return;
+  if (!acquire(w, frame, hold)) return;
   const double acquired = seconds_now();
-  w->entered = acquired - now;
   w->part = rests ? -1 : between(w);
   Renderer& renderer = *w->engine->renderer;
   if (w->part >= 0 && (w->stereo == 0 || !screens[0].right || screens[0].right == screens[0].address)) {
@@ -946,7 +954,7 @@ static void compose(pn_window* w, const pn_screen screens[2], const wgpu::Textur
   };
   // one screen into a pass, at a place in its target
   // mask: 0 all colors, 1 red alone, 2 green and blue (an anaglyph's eyes); right: the right eye's picture
-  auto draw = [&](const wgpu::RenderPassEncoder& pass, int i, const pn_window::Rect& place, int mask = 0,
+  auto draw = [&](const gpu::Pass& pass, int i, const pn_window::Rect& place, int mask = 0,
                   bool right = false) {
     if (place.w <= 0) return; // hidden in this layout
     pn_screen s = screens[i];
@@ -970,11 +978,11 @@ static void compose(pn_window* w, const pn_screen screens[2], const wgpu::Textur
       e[1].binding = 1, e[1].sampler = w->smooth;
       e[2].binding = 2, e[2].buffer = uniform, e[2].size = sizeof parameters;
       wgpu::BindGroupDescriptor bd{};
-      bd.layout = picture_pipeline.GetBindGroupLayout(0);
+      bd.layout = g.layout(picture_pipeline);
       bd.entryCount = 3;
       bd.entries = e;
       pass.SetPipeline(picture_pipeline);
-      pass.SetBindGroup(0, g.device.CreateBindGroup(&bd));
+      pass.SetBindGroup(0, pass.group(bd));
       pass.SetViewport(place.x, place.y, place.w, place.h, 0, 1);
       pass.Draw(3);
       return;
@@ -1007,7 +1015,7 @@ static void compose(pn_window* w, const pn_screen screens[2], const wgpu::Textur
     e[1].binding = 1, e[1].buffer = uniform, e[1].size = sizeof parameters;
     const wgpu::RenderPipeline& memory_pipeline = screen_pipeline(w, false, plain ? kPlain : mask); // (0: whole)
     wgpu::BindGroupDescriptor bd{};
-    bd.layout = memory_pipeline.GetBindGroupLayout(0);
+    bd.layout = g.layout(memory_pipeline);
     bd.entryCount = 2;
     bd.entries = e;
     if (plain) { // its own pass, sent before this one
@@ -1017,54 +1025,53 @@ static void compose(pn_window* w, const pn_screen screens[2], const wgpu::Textur
         td.size = {lcd_width, 240, 1};
         td.format = wgpu::TextureFormat::RGBA8Unorm;
         td.usage = wgpu::TextureUsage::RenderAttachment | wgpu::TextureUsage::TextureBinding;
-        small = g.device.CreateTexture(&td);
+        small = g.device.CreateTexture(&td), w->plain_view[slot] = small.CreateView();
       }
-      const wgpu::CommandEncoder encoder = g.device.CreateCommandEncoder();
+      const gpu::Encoder encoder;
       wgpu::RenderPassColorAttachment ca{};
-      ca.view = small.CreateView();
+      ca.view = w->plain_view[slot];
       ca.loadOp = wgpu::LoadOp::Clear;
       ca.storeOp = wgpu::StoreOp::Store;
       wgpu::RenderPassDescriptor rp{};
       rp.colorAttachmentCount = 1;
       rp.colorAttachments = &ca;
-      const wgpu::RenderPassEncoder first = encoder.BeginRenderPass(&rp);
+      const gpu::Pass first = encoder.BeginRenderPass(&rp);
       first.SetPipeline(memory_pipeline);
-      first.SetBindGroup(0, g.device.CreateBindGroup(&bd));
+      first.SetBindGroup(0, first.group(bd));
       first.Draw(3);
       first.End();
-      const wgpu::CommandBuffer commands = encoder.Finish();
-      g.queue.Submit(1, &commands);
+      const gpu::Commands commands = encoder.Finish();
+      g.queue.Submit(commands);
       wgpu::BindGroupEntry shown{};
-      shown.binding = 0, shown.textureView = small.CreateView();
+      shown.binding = 0, shown.textureView = w->plain_view[slot];
       wgpu::BindGroupDescriptor sd{};
       sd.layout = w->enlarged_pipeline.GetBindGroupLayout(0);
       sd.entryCount = 1;
       sd.entries = &shown;
       pass.SetPipeline(w->enlarged_pipeline);
-      pass.SetBindGroup(0, g.device.CreateBindGroup(&sd));
+      pass.SetBindGroup(0, pass.group(sd));
     } else {
       pass.SetPipeline(memory_pipeline);
-      pass.SetBindGroup(0, g.device.CreateBindGroup(&bd));
+      pass.SetBindGroup(0, pass.group(bd));
     }
     pass.SetViewport(place.x, place.y, place.w, place.h, 0, 1);
     pass.Draw(3);
   };
   // a frame's screens into a target, the margins dark grey
   auto frame_pass = [&](const wgpu::Texture& target, auto&& fill) {
-    const wgpu::CommandEncoder encoder = g.device.CreateCommandEncoder();
+    const gpu::Encoder encoder;
     wgpu::RenderPassColorAttachment ca{};
-    ca.view = target.CreateView();
     ca.loadOp = wgpu::LoadOp::Clear;
     ca.storeOp = wgpu::StoreOp::Store;
     ca.clearValue = {0.094, 0.094, 0.094, 1.0};
     wgpu::RenderPassDescriptor rp{};
     rp.colorAttachmentCount = 1;
     rp.colorAttachments = &ca;
-    const wgpu::RenderPassEncoder pass = encoder.BeginRenderPass(&rp);
+    const gpu::Pass pass = encoder.BeginRenderPass(&rp, target);
     fill(pass);
     pass.End();
-    const wgpu::CommandBuffer commands = encoder.Finish();
-    g.queue.Submit(1, &commands);
+    const gpu::Commands commands = encoder.Finish();
+    g.queue.Submit(commands);
   };
 
 #if defined(__ANDROID__)
@@ -1077,8 +1084,8 @@ static void compose(pn_window* w, const pn_screen screens[2], const wgpu::Textur
       w->second_surface.GetCurrentTexture(&lower);
       if (lower.status == wgpu::SurfaceGetCurrentTextureStatus::SuccessOptimal ||
           lower.status == wgpu::SurfaceGetCurrentTextureStatus::SuccessSuboptimal) {
-        frame_pass(lower.texture, [&](const wgpu::RenderPassEncoder& pass) { draw(pass, 1, w->second_place()); });
-        g.queue.later([surface = w->second_surface](const wgpu::Queue&) { surface.Present(); });
+        frame_pass(lower.texture, [&](const gpu::Pass& pass) { draw(pass, 1, w->second_place()); });
+        g.queue.later([surface = w->second_surface, texture = std::move(lower.texture)](const wgpu::Queue&) mutable { surface.Present(), texture = nullptr; }); // (as in hand_over)
       } else if (lower.status == wgpu::SurfaceGetCurrentTextureStatus::Lost) {
         // its window went away: never configure it again (that loses the device)
         w->second_surface.Unconfigure();
@@ -1088,7 +1095,7 @@ static void compose(pn_window* w, const pn_screen screens[2], const wgpu::Textur
   }
 #endif
 
-  frame_pass(*target, [&](const wgpu::RenderPassEncoder& pass) {
+  frame_pass(*target, [&](const gpu::Pass& pass) {
     pn_window::Rect places[2];
     w->screens(places);
     for (int i = 0; i < 2; ++i) {
@@ -1148,7 +1155,7 @@ int pn_window_present_queued_tagged(pn_window* w, uint64_t* tag) {
   const pn_window::Made made = std::move(w->queue.front());
   w->queue.pop_front();
   if (tag) *tag = made.tag;
-  show(w, made.texture);
+  show(w, made.texture, hold);
   if (w->shown) w->spare.push_back(w->shown);
   w->shown = made.texture;
   return static_cast<int>(w->queue.size());
@@ -1157,7 +1164,7 @@ int pn_window_present_queued_tagged(pn_window* w, uint64_t* tag) {
 void pn_window_present_again(pn_window* w) {
   wait_for_gpu(w);
   Hold hold(w->engine->lock);
-  if (w->shown) show(w, w->shown);
+  if (w->shown) show(w, w->shown, hold);
 }
 
 int pn_window_queue_keep(pn_window* w, int count) {
@@ -1225,10 +1232,10 @@ int pn_window_shot(pn_window* w, const pn_screen screens[2], const char* path) {
   to.buffer = back;
   to.layout.bytesPerRow = row;
   to.layout.rowsPerImage = td.size.height;
-  const wgpu::CommandEncoder encoder = g.device.CreateCommandEncoder();
+  const gpu::Encoder encoder;
   encoder.CopyTextureToBuffer(&from, &to, &td.size);
-  const wgpu::CommandBuffer commands = encoder.Finish();
-  g.queue.Submit(1, &commands), g.queue.settle();
+  const gpu::Commands commands = encoder.Finish();
+  g.queue.Submit(commands), g.queue.settle();
   bool mapped = false;
   gpu::wait(g, g.queue.alone([&] { return back.MapAsync(wgpu::MapMode::Read, 0, bd.size, wgpu::CallbackMode::WaitAnyOnly,
                              [&](wgpu::MapAsyncStatus status, wgpu::StringView) { mapped = status == wgpu::MapAsyncStatus::Success; }); }));

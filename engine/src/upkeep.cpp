@@ -199,8 +199,10 @@ void Renderer::tell_memory() {
                ms(&Stats::pipeline_time), more(&Stats::chains_remade), ms(&Stats::chain_time), ms(&Stats::vertices_time));
   told_stats_ = stats_;
   static double aside = 0, waited = 0; // so far
-  std::fprintf(stderr, "[picanative] handed to the GPU by a thread of its own: %.0f ms, waited for %.0f ms\n", (gpu_.queue.aside() - aside) * 1000, (gpu_.queue.waited() - waited) * 1000);
-  aside = gpu_.queue.aside(), waited = gpu_.queue.waited();
+  static uint64_t submits = 0;
+  std::fprintf(stderr, "[picanative] handed to the GPU by a thread of its own: %.0f ms in %llu submits, waited for %.0f ms\n", (gpu_.queue.aside() - aside) * 1000,
+               static_cast<unsigned long long>(gpu_.queue.submits() - submits), (gpu_.queue.waited() - waited) * 1000);
+  aside = gpu_.queue.aside(), waited = gpu_.queue.waited(), submits = gpu_.queue.submits();
   static double compiled = 0;
   static gpu::CompilersTime then;
   const gpu::CompilersTime spent = gpu::compilers_time();

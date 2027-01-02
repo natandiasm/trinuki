@@ -178,7 +178,7 @@ bool create(Context& context, std::string& error, wgpu::BackendType backend) {
     if (error.empty()) error = "cannot create a GPU device";
     return false;
   }
-  context.queue.start(context.device.GetQueue(), context.threads);
+  context.queue.start(context.device, context.threads);
   return true;
 }
 
@@ -202,7 +202,10 @@ Held Rooms::hold(Bytes& bytes) {
   return held;
 }
 
-void Queue::start(const wgpu::Queue& queue, bool threads) { queue_ = queue, threads_ = threads && !std::getenv("PN_NO_SENDER"); }
+void Queue::start(const wgpu::Device& device, bool threads) {
+  device_ = device, queue_ = device.GetQueue(), threads_ = threads && !std::getenv("PN_NO_SENDER");
+  deferred_ = threads_ && !std::getenv("PN_ENCODE_HERE");
+}
 
 Queue::~Queue() {
   settle();
@@ -214,22 +217,54 @@ Queue::~Queue() {
   if (thread_.joinable()) thread_.join();
 }
 
-void Queue::Submit(size_t count, const wgpu::CommandBuffer* commands) {
-  if (!threads_) return queue_.Submit(count, commands);
-  later([held = std::vector<wgpu::CommandBuffer>(commands, commands + count)](const wgpu::Queue& queue) { queue.Submit(held.size(), held.data()); });
+void Queue::Submit(const Commands& commands) {
+  if (deferred()) return void(add({.commands = commands}));
+  const wgpu::CommandEncoder encoder = device_.CreateCommandEncoder();
+  commands->replay(device_, encoder), commands->clear();
+  later([finished = encoder.Finish(), this](const wgpu::Queue& queue) { queue.Submit(1, &finished), ++submits_; });
 }
 
-void Queue::later(std::function<void(const wgpu::Queue&)> work) {
-  if (!threads_) return work(queue_);
+void Queue::write(const wgpu::Buffer& buffer, uint64_t offset, Held bytes) { add({.buffer = buffer, .offset = offset, .bytes = std::move(bytes)}); }
+
+uint64_t Queue::later(std::function<void(const wgpu::Queue&)> work) { return add({.other = std::move(work)}); }
+
+uint64_t Queue::add(Work work) {
+  if (!threads_) return take(work), send(), 0;
+  uint64_t number;
   {
     std::unique_lock held(lock_);
     if (!thread_.joinable()) thread_ = std::thread([this] { run(); });
-    if (left_.load() >= kMost) kept_ = false, asked_.notify_one();
-    done_.wait(held, [&] { return left_.load() < kMost; });
-    work_.push_back(std::move(work)), ++left_, ++asked_for_;
-    if (kept_) return;
+    if (left_.load() >= most()) {
+      kept_ = false, ++waiting_, asked_.notify_one();
+      done_.wait(held, [&] { return left_.load() < most(); });
+      --waiting_;
+    }
+    work_.push_back(std::move(work)), ++left_, number = ++asked_for_;
+    if (kept_) return number;
   }
   asked_.notify_one();
+  return number;
+}
+
+void Queue::take(Work& work) {
+  if (work.commands) {
+    if (!open_) open_ = device_.CreateCommandEncoder();
+    work.commands->replay(device_, open_), work.commands->uses(open_uses_), work.commands->clear();
+  } else if (work.buffer) {
+    // what the submit being made reads there is what was there before
+    if (!work.unused && open_uses_.count(work.buffer.Get())) send();
+    if (!work.bytes->empty()) queue_.WriteBuffer(work.buffer, work.offset, work.bytes->data(), (work.bytes->size() + 3) & ~size_t{3});
+  } else {
+    send(), work.other(queue_);
+  }
+  work = {};
+}
+
+void Queue::send() {
+  if (!open_) return;
+  const wgpu::CommandBuffer commands = open_.Finish();
+  open_ = nullptr, open_uses_.clear();
+  queue_.Submit(1, &commands), ++submits_;
 }
 
 void Queue::when_idle(std::function<void()> work) {
@@ -291,7 +326,7 @@ wgpu::Buffer Stock::take(Context& g, const wgpu::BufferDescriptor& d) {
 }
 
 void Queue::keep(bool on) {
-  if (!threads_) return;
+  if (!threads_ || (on && deferred())) return; // (nothing of Dawn's is asked for by the one asking then)
   {
     const std::lock_guard held(lock_);
     kept_ = on;
@@ -299,12 +334,31 @@ void Queue::keep(bool on) {
   if (!on) asked_.notify_one();
 }
 
-void Queue::settle() {
+bool Queue::reached(uint64_t number) {
+  const std::lock_guard held(lock_);
+  return done_so_far_ >= number;
+}
+
+Queue::Mapping Queue::map(const wgpu::Buffer& buffer, uint64_t size) {
+  Mapping m{std::make_shared<wgpu::Future>()};
+  m.number = later([buffer, size, future = m.future](const wgpu::Queue&) {
+    *future = buffer.MapAsync(wgpu::MapMode::Read, 0, size, wgpu::CallbackMode::WaitAnyOnly, [](wgpu::MapAsyncStatus, wgpu::StringView) {});
+  });
+  return m;
+}
+
+void Queue::settle() { settle(UINT64_MAX); }
+
+void Queue::settle(uint64_t number) {
   if (left_.load(std::memory_order_acquire) == 0) return;
   const auto from = std::chrono::steady_clock::now();
   std::unique_lock held(lock_);
+  number = std::min(number, asked_for_);
+  if (done_so_far_ >= number) return;
   if (std::exchange(kept_, false)) asked_.notify_one();
-  done_.wait(held, [&, all = asked_for_] { return done_so_far_ >= all; }); // (others go on asking for more)
+  ++waiting_, asked_.notify_one();
+  done_.wait(held, [&] { return done_so_far_ >= number; }); // (others go on asking for more)
+  --waiting_;
   waited_.fetch_add(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - from).count(), std::memory_order_relaxed);
 }
 
@@ -319,8 +373,29 @@ void Queue::run() {
   for (long i = 0, n = std::min<long>(sysconf(_SC_NPROCESSORS_CONF), CPU_SETSIZE); i < n; ++i) CPU_SET(i, &every);
   sched_setaffinity(0, sizeof every, &every);
 #endif
+  size_t taken = 0; // in the submit being made: not done yet
+  const auto work_at = [&](std::unique_lock<std::mutex>& held, auto&& what) {
+    held.unlock();
+    const auto from = std::chrono::steady_clock::now();
+    {
+      const std::lock_guard working(running_);
+      what();
+    }
+    aside_.fetch_add(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - from).count(), std::memory_order_relaxed);
+    held.lock();
+    if (open_) return;
+    left_ -= taken, done_so_far_ += taken, taken = 0;
+    done_.notify_all();
+  };
   std::unique_lock held(lock_);
   for (;;) {
+    if (taken) { // a submit not sent yet waits a little for more, unless someone waits for it
+      const auto more = [&] { return end_ || waiting_ || (!kept_ && !work_.empty()); };
+      if (!asked_.wait_for(held, std::chrono::microseconds(1500), more) || work_.empty() || kept_) {
+        work_at(held, [&] { send(); });
+        continue;
+      }
+    }
     asked_.wait(held, [&] { return end_ || (!kept_ && (!work_.empty() || !idle_.empty())); });
     if (work_.empty() && (end_ || kept_)) return;
     if (work_.empty()) { // (none of it waited for)
@@ -331,18 +406,12 @@ void Queue::run() {
       held.lock();
       continue;
     }
-    auto work = std::move(work_.front());
-    work_.pop_front();
-    held.unlock();
-    const auto from = std::chrono::steady_clock::now();
-    {
-      const std::lock_guard working(running_);
-      work(queue_), work = nullptr;
-    }
-    aside_.fetch_add(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - from).count(), std::memory_order_relaxed);
-    held.lock();
-    --left_, ++done_so_far_;
-    done_.notify_all();
+    Work work = std::move(work_.front());
+    work_.pop_front(), ++taken;
+    work_at(held, [&] {
+      take(work);
+      if (!deferred()) send();
+    });
   }
 }
 
@@ -362,10 +431,9 @@ std::vector<uint8_t> read_back(Context& context, const wgpu::Buffer& buffer, uin
   descriptor.size = (size + 3) & ~uint64_t{3};
   descriptor.usage = wgpu::BufferUsage::CopyDst | wgpu::BufferUsage::MapRead;
   const wgpu::Buffer staging = context.device.CreateBuffer(&descriptor);
-  const wgpu::CommandEncoder encoder = context.device.CreateCommandEncoder();
+  const Encoder encoder;
   encoder.CopyBufferToBuffer(buffer, 0, staging, 0, descriptor.size);
-  const wgpu::CommandBuffer commands = encoder.Finish();
-  context.queue.Submit(1, &commands), context.queue.settle();
+  context.queue.Submit(encoder.Finish()), context.queue.settle();
   std::vector<uint8_t> out(size);
   bool mapped = false;
   wait(context, context.queue.alone([&] {

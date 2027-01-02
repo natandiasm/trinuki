@@ -20,7 +20,7 @@ struct Renderer::Clock {
   static constexpr uint32_t kPasses = 512;
   wgpu::QuerySet times;
   wgpu::Buffer resolved, read;
-  wgpu::Future mapped{};
+  gpu::Queue::Mapping mapped{};
   wgpu::PassTimestampWrites writes{};
   struct Pass { uint32_t width, height, draws, vertices, halves, longest, look = 0, shader = 0; };
   std::vector<Pass> passes; // the first is the vertices' compute pass, if any
@@ -113,7 +113,7 @@ struct Renderer::PendingDraw {
     wgpu::Origin3D origin{}; // in the one copied from
   };
   std::shared_ptr<const std::vector<Copy>> copies;
-  std::shared_ptr<const std::function<void(const wgpu::CommandEncoder&)>> op; // not a draw: along's commands
+  std::shared_ptr<const std::function<void(const gpu::Encoder&)>> op; // not a draw: along's commands
   uint32_t look = 0, shader = 0; // PN_DRAW_CLOCK: what it is (lights, blending...), its fragment stage's name, hashed
 };
 

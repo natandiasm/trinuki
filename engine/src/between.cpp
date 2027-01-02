@@ -291,7 +291,7 @@ bool Renderer::stand_in(uint32_t address, float part) {
   if (at < 2 || !frames[at - 1].moves) return false;
   const Between::Frame &f = frames[at - 1], &before = frames[at - 2];
 
-  const wgpu::CommandEncoder encoder = gpu_.device.CreateCommandEncoder();
+  const gpu::Encoder encoder;
   std::unordered_map<void*, wgpu::Buffer> again; // this picture's own of each buffer the frame made
   const auto read = [&](const wgpu::Buffer& b) {
     const auto own = again.find(b.Get());
@@ -349,8 +349,8 @@ bool Renderer::stand_in(uint32_t address, float part) {
     for (const Between::Move& m : batch.moves) move(m);
   }
   const wgpu::Buffer out = f.from ? transferred(encoder, f.from->texture, f.shown) : read(f.made);
-  const wgpu::CommandBuffer commands = encoder.Finish();
-  gpu_.queue.Submit(1, &commands);
+  const gpu::Commands commands = encoder.Finish();
+  gpu_.queue.Submit(commands);
   stand_in_ = {f.address, f.bytes, out, scale_ > 1 && f.from ? transferred_scaled(f.from->texture, f.shown) : nullptr, (f.shown.how >> 8 & 1) != 0};
   ++stats_.between;
   return true;

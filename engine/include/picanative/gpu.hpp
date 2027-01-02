@@ -1,5 +1,7 @@
 #pragma once
 
+#include "picanative/commands.hpp"
+
 #include <webgpu/webgpu_cpp.h>
 
 #include <atomic>
@@ -13,6 +15,8 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -48,14 +52,26 @@ private:
 // picture's draws and the copies of what they read are half of what a picture costs the engine, and the game waits for the
 // engine. Everything goes in the order it was asked for; settle() waits until all asked for so far is with the driver,
 // which a map or a large write into something in use asks for first. PN_NO_SENDER=1: all of it at once, as before.
+//
+// That thread gives Dawn the commands as well (commands.hpp), several lists as one submit where nothing written between
+// them is read by those before. PN_ENCODE_HERE=1: the one that wrote them down does, each list a submit.
 class Queue {
 public:
   Queue() = default;
   Queue(Queue&&) = delete;
   ~Queue();
-  void start(const wgpu::Queue& queue, bool threads);
+  void start(const wgpu::Device& device, bool threads);
 
-  void later(std::function<void(const wgpu::Queue&)> work);
+  // its number, for reached() and settle()
+  uint64_t later(std::function<void(const wgpu::Queue&)> work);
+  bool reached(uint64_t number); // done, and all asked for before it
+  void settle(uint64_t number);  // until it is: what was asked for since goes on by itself
+  // a buffer mapped to be read once what was asked for so far is done, without waiting for any of it
+  struct Mapping {
+    std::shared_ptr<wgpu::Future> future; // the thread's until `number` is reached
+    uint64_t number = 0;
+  };
+  Mapping map(const wgpu::Buffer& buffer, uint64_t size);
   // done by the thread when it has nothing else to do: not waited for by settle(), nor ever by the one asking
   void when_idle(std::function<void()> work);
   bool threaded() const { return threads_; }
@@ -67,14 +83,16 @@ public:
     explicit Together(Queue& q) : queue(q) { queue.keep(true); }
     ~Together() { queue.keep(false); }
   };
-  void Submit(size_t count, const wgpu::CommandBuffer* commands);
+  void Submit(const Commands& commands);
+  // bytes given away, into a buffer
+  void write(const wgpu::Buffer& buffer, uint64_t offset, Held bytes);
   void WriteBuffer(const wgpu::Buffer& buffer, uint64_t offset, const void* data, size_t size) {
-    if (aside(size)) return later([buffer, offset, held = copy(data, size)](const wgpu::Queue& queue) { queue.WriteBuffer(buffer, offset, held.data(), held.size()); });
+    if (aside(size)) return void(add({.buffer = buffer, .offset = offset, .bytes = copy(data, size)}));
     settle(), queue_.WriteBuffer(buffer, offset, data, size);
   }
   void WriteTexture(const wgpu::TexelCopyTextureInfo* to, const void* data, size_t size, const wgpu::TexelCopyBufferLayout* layout, const wgpu::Extent3D* extent) {
     if (aside(size))
-      return later([to = *to, layout = *layout, extent = *extent, held = copy(data, size)](const wgpu::Queue& queue) { queue.WriteTexture(&to, held.data(), held.size(), &layout, &extent); });
+      return void(later([to = *to, layout = *layout, extent = *extent, held = copy(data, size)](const wgpu::Queue& queue) { queue.WriteTexture(&to, held->data(), held->size(), &layout, &extent); }));
     settle(), queue_.WriteTexture(to, data, size, layout, extent);
   }
   template <typename Mode, typename F> wgpu::Future OnSubmittedWorkDone(Mode mode, F&& done) {
@@ -99,15 +117,34 @@ public:
     return alone.owns_lock() && ask();
   }
   // for what nothing handed over before can be using: new buffers, or parts of one never written yet
-  const wgpu::Queue& unused() const { return queue_; }
+  void write_unused(const wgpu::Buffer& buffer, uint64_t offset, const void* data, size_t size) {
+    if (deferred() && size <= kCopied) return void(add({.buffer = buffer, .offset = offset, .bytes = copy(data, size), .unused = true}));
+    queue_.WriteBuffer(buffer, offset, data, size);
+  }
+  // commands given to Dawn by the thread
+  bool deferred() const { return deferred_; }
+  uint64_t submits() const { return submits_.load(std::memory_order_relaxed); } // so far
   double aside() const { return aside_.load(std::memory_order_relaxed) * 1e-9; } // seconds of work done there
   double waited() const { return waited_.load(std::memory_order_relaxed) * 1e-9; } // and waited for by others
 
 private:
-  static constexpr size_t kMost = 6; // on the way
+  struct Work {
+    std::function<void(const wgpu::Queue&)> other; // or:
+    Commands commands;                             // or:
+    wgpu::Buffer buffer;
+    uint64_t offset = 0;
+    Held bytes;
+    bool unused = false; // nothing asked for before reads there
+  };
+  static constexpr size_t kMost = 6, kMostDeferred = 48; // on the way
+  static constexpr size_t kCopied = 4u << 20;            // a larger write is waited with
+  size_t most() const { return deferred() ? kMostDeferred : kMost; }
   // a write of this size taken along rather than waited with
-  bool aside(size_t size) const { return size <= 256u << 10 && left_.load(std::memory_order_acquire) != 0; }
-  static std::vector<uint8_t> copy(const void* data, size_t size) { return {static_cast<const uint8_t*>(data), static_cast<const uint8_t*>(data) + size}; }
+  bool aside(size_t size) const { return deferred() ? size <= kCopied : size <= 256u << 10 && left_.load(std::memory_order_acquire) != 0; }
+  static Held copy(const void* data, size_t size) { return std::make_shared<const Bytes>(static_cast<const uint8_t*>(data), static_cast<const uint8_t*>(data) + size); }
+  uint64_t add(Work work);
+  void take(Work& work); // the thread's: done, or put in the submit it is making
+  void send();           // that submit, if any
   void run();
   void keep(bool on);
   wgpu::Queue queue_;
@@ -115,7 +152,14 @@ private:
   std::thread thread_;
   std::mutex lock_, running_; // running_: held while it works
   std::condition_variable asked_, done_;
-  std::deque<std::function<void(const wgpu::Queue&)>> work_;
+  std::deque<Work> work_;
+  int waiting_ = 0; // for the thread, now
+  wgpu::Device device_;
+  // the submit being made, the thread's alone: its commands, and the buffers they use
+  wgpu::CommandEncoder open_;
+  std::unordered_set<void*> open_uses_;
+  bool deferred_ = false;
+  std::atomic<uint64_t> submits_{0};
   std::deque<std::function<void()>> idle_;
   std::atomic<size_t> left_{0}; // asked for and not done
   uint64_t asked_for_ = 0, done_so_far_ = 0;
@@ -154,6 +198,15 @@ struct Context {
   wgpu::BackendType backend = wgpu::BackendType::Undefined;
   bool etc2 = false; // it reads ETC2 textures
   bool threads = false; // it may be called from several at once
+  // a pipeline's first group's layout, asked of Dawn once (that takes the device's lock)
+  template <typename P> const wgpu::BindGroupLayout& layout(const P& pipeline) {
+    auto& [kept, of] = layouts_[pipeline.Get()];
+    if (!of) kept = std::shared_ptr<const void>(std::make_shared<P>(pipeline)), of = pipeline.GetBindGroupLayout(0);
+    return of;
+  }
+
+private:
+  std::unordered_map<const void*, std::pair<std::shared_ptr<const void>, wgpu::BindGroupLayout>> layouts_;
 };
 
 // A device without a window, for tools and tests. backend Undefined lets
