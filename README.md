@@ -44,6 +44,8 @@ process to the phone, with a menu, touch controls and controller support.
 - **Everything on the phone.** Add a ROM, wait while it is converted, play. Each game is converted only once.
 - **A menu like the 3DS's.** Each game has its own page to start it, manage its saves (export, import, delete) and change
   its settings. You can also put a game on the phone's home screen.
+- **Cloud save.** Connect your own Dropbox, and every game's saves are backed up there, to continue on another phone
+  ([how it works](#cloud-save)).
 - **Touch controls**, hidden while a controller is connected. Move them anywhere on the screen, change their size and visibility, or hide them with one tap. The 3DS's bottom screen is touched directly.
 - **A menu over the game**, with Android's Back button: resolution, frame rate, screen layout, filters and touch controls change while you play.
 - **Controllers** over Bluetooth or USB, detected and mapped on their own. Any button can be changed in Settings.
@@ -78,6 +80,20 @@ DLC and DS or DSi games are not supported.
 1. Download the APK from the [latest release](../../releases/latest) and install it.
 2. Open Trinuki, tap **Add** and choose your game.
 3. Wait for it to be converted, then tap **Start**.
+
+## Cloud save
+
+It is optional, and off until you connect an account: tap the cloud in the main menu, then **Connect Dropbox**.
+
+- **When:** saves are sent once you connect and each time you leave a game. Before a game starts, Trinuki brings newer
+  saves from the cloud. If you played on two devices, it asks which saves to keep. Replaced saves are kept as a backup on
+  the phone.
+- **What is sent:** each game's saves and extra data, with its title, in a `.zip` of up to 150 MB. Never ROMs or keys,
+  nor what a game writes to the virtual SD card.
+- **Where:** straight from your phone to your Dropbox. Trinuki has no server of its own.
+- **What Trinuki can access:** only its own folder there (`Apps/Trinuki`), not your other files. It also reads your
+  name, email and free space, to show them on the Cloud save page. Your password is typed on Dropbox's site, never in the app.
+- **To stop:** tap **Disconnect** on the same page. The saves already sent stay in your Dropbox until you delete them.
 
 ## How it works
 
