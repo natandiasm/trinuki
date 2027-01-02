@@ -13,7 +13,6 @@
 | Version | Resolution | Frame rate | Lowest | Typical | Highest | Length |
 |---|---|---|---|---|---|---|
 | v0.1.212 | 4× (automatic) | As the game | 40.6 | 46.0 | 46.5 | 2 min |
-| v0.1.169 | 4× (automatic) | As the game | 57.1 | 59.5 | 60.3 | 2 min |
 
 ## Notes
 
