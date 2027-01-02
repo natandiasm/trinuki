@@ -9,6 +9,8 @@ import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.database.Cursor;
+import android.graphics.Canvas;
+import android.graphics.RectF;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
@@ -122,6 +124,7 @@ public final class MenuActivity extends Activity {
 
   @Override protected void onPause() {
     super.onPause();
+    if (start != null) start.end(); // no game opens over another app
     visible = false;
     Work.listen(null);
     Cloud.of(this).listen(null);
@@ -185,6 +188,7 @@ public final class MenuActivity extends Activity {
   private void cloudMoved() {
     if (!visible) return;
     if (view.page() instanceof CloudPage || view.page() instanceof GamePage) view.page().moved();
+    if (start != null) return; // what there is to tell waits
     Cloud.Word w = Cloud.of(this).word();
     if (w != null && w.restore) view.ask(new Dialog(view, w.title, w.text).button("Not now", Art.GREY, null).button("Restore all", 0xFF0B7F59, Cloud.of(this)::restoreAll));
     else if (w != null) Dialog.notice(view, w.title, w.text);
@@ -411,7 +415,10 @@ public final class MenuActivity extends Activity {
   }
 
   /** The player's own start: with the settings as they are now. */
-  void startGame(Game j) {
+  void startGame(Game j) { startGame(j, true); }
+
+  // look: for newer saves in the cloud first
+  private void startGame(Game j, boolean look) {
     if (Work.busy()) {
       Dialog.notice(view, "Wait for the preparation", "Another game is being prepared and uses almost all the memory. Start this one when it is done.");
       return;
@@ -419,13 +426,13 @@ public final class MenuActivity extends Activity {
     notes().edit().remove("learned").apply();
     ownLists(j);
     if (new File(j.folder, SEEN_TO).isFile() || !GameActivity.hasShaders(j.folder)) {
-      play(j);
+      play(j, look);
       return;
     }
     view.ask(new Dialog(view, "Compile the shaders first?", "It takes a few minutes, once, and the game then slows down less while you play. "
         + "The effects of places not visited yet are still made as you get there, and kept for the next time.").button("Play now", Art.GREY, () -> {
       seenTo(j);
-      play(j);
+      play(j, look);
     }).button("Compile first", 0xFF0B7F59, () -> compileShaders(j)));
   }
 
@@ -492,14 +499,98 @@ public final class MenuActivity extends Activity {
     } else Toast.makeText(this, "Stopped. The shaders already compiled are kept", Toast.LENGTH_LONG).show();
   }
 
-  private void play(Game j) {
+  private void play(Game j, boolean look) {
     ActivityManager.MemoryInfo m = new ActivityManager.MemoryInfo();
     getSystemService(ActivityManager.class).getMemoryInfo(m);
-    Runnable go = () -> run(j, Settings.of(this, j).variables());
+    Runnable go = () -> {
+      if (look && Cloud.of(this).connected()) newest(j, Cloud.Which.NEWEST);
+      else run(j, Settings.of(this, j).variables());
+    };
     if (!j.rom.newOnly || m.availMem >= NEW_ONLY_NEEDS) go.run();
     else view.ask(new Dialog(view, "Little memory left", "This game was made for the New Nintendo 3DS and needs more memory than the others. This phone has "
         + SaveFiles.sizeText(m.availMem) + " free now, so Android may close the game. Close the other apps before you play.")
         .button("Cancel", Art.GREY, null).button("Play anyway", 0xFF0B7F59, go));
+  }
+
+  private static final int LONGEST_LOOK = 4000; // ms; then the game starts as it is
+  private Waiting start; // the game about to start; null: none
+
+  private void newest(Game j, Cloud.Which which) {
+    if (start != null) return;
+    start = new Waiting(j, which);
+    if (which == Cloud.Which.NEWEST) {
+      start.show("Checking your saves…", "Play now");
+      handler.postDelayed(start.late, LONGEST_LOOK);
+    } else if (which == Cloud.Which.PHONE) start.show("Keeping this phone’s saves…", "Play now");
+    else start.show("Getting the saves you chose…", "Play without them");
+    Cloud.of(this).beforeStart(j, which, start);
+  }
+
+  // A game about to start, and the panel the player sees meanwhile
+  private final class Waiting implements Cloud.Start {
+    private final Game j;
+    private final Cloud.Which which;
+    private final Runnable late = () -> go(null);
+    private Dialog panel;
+    private volatile boolean over;
+
+    Waiting(Game j, Cloud.Which which) {
+      this.j = j;
+      this.which = which;
+    }
+
+    void show(String title, String without) {
+      panel = new Dialog(view, title, j.rom.title) {
+        @Override void back() { end(); } // the game does not start
+        @Override void beside() {} // (the start button touched twice)
+        @Override void decorate(Canvas c) { d.bar(c, new RectF(box.centerX() - 200, box.top + 44, box.centerX() + 200, box.top + 68), -1, t.stripe()); }
+      };
+      panel.lead = 62;
+      view.ask(panel.button(without, Art.INK, this::begin));
+    }
+
+    void end() {
+      over = true;
+      handler.removeCallbacks(late);
+      if (start == this) start = null;
+      if (view.dialog == panel) view.closeDialog();
+    }
+
+    private void begin() {
+      end();
+      run(j, Settings.of(MenuActivity.this, j).variables());
+    }
+
+    // another page or question took the panel's place: the player went elsewhere
+    private boolean left() {
+      if (!over && view.dialog != panel) end();
+      return over;
+    }
+
+    @Override public boolean over() { return over; }
+
+    @Override public void getting() {
+      if (left()) return;
+      handler.removeCallbacks(late);
+      show("Getting your latest saves…", "Play without them");
+    }
+
+    @Override public void choose(Dropbox.Remote there) {
+      if (left()) return;
+      end();
+      CloudPage.choose(view, j, there, "Cancel", () -> newest(j, Cloud.Which.PHONE), () -> newest(j, Cloud.Which.CLOUD));
+    }
+
+    @Override public void go(String problem) {
+      if (left()) return;
+      if (problem != null && which == Cloud.Which.CLOUD) { // not with others than the ones chosen
+        end();
+        Dialog.notice(view, "The saves did not come", problem + " The game was not started, and the saves on this phone are as they were.");
+        return;
+      }
+      if (problem != null) Toast.makeText(MenuActivity.this, "Cloud save: " + problem, Toast.LENGTH_LONG).show();
+      begin();
+    }
   }
 
   private int ending; // times waited for that
@@ -584,7 +675,7 @@ public final class MenuActivity extends Activity {
       Game j = game(String.valueOf(SaveFiles.text(again)).trim());
       again.delete();
       if (j != null) {
-        startGame(j);
+        startGame(j, false); // the engine's own wish, in the middle of a game
         return;
       }
     }

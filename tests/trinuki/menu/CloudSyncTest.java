@@ -1,5 +1,8 @@
 package trinuki.menu;
 
+import static trinuki.menu.CloudSync.Before.ASK;
+import static trinuki.menu.CloudSync.Before.GET;
+import static trinuki.menu.CloudSync.Before.START;
 import static trinuki.menu.CloudSync.Result.CONFLICT;
 import static trinuki.menu.CloudSync.Result.NEWER;
 import static trinuki.menu.CloudSync.Result.NOTHING;
@@ -76,6 +79,7 @@ final class CloudSyncTest {
     CloudSync.Result sync() throws IOException { return sync.sync(game, "t1", "Game", cloud.list()); }
     void restore() throws IOException { sync.restore(game, "t1", "Game", cloud.list()); }
     void keepPhone() throws IOException { sync.keepPhone(game, "t1", "Game", cloud.list()); }
+    CloudSync.Before before() throws IOException { return sync.before(game, "t1", "Game", cloud.list()); }
     boolean pending() { return CloudState.read(game).pending; }
     int backups() { return SaveFiles.walk(new File(game, "backups")).size(); }
   }
@@ -93,6 +97,7 @@ final class CloudSyncTest {
       openGameIsLeftAlone();
       damagedCloudChangesNothing();
       changedWhileChoosing();
+      beforeStarting();
       onlyThisGamesFile();
     } finally {
       SaveFiles.erase(temp);
@@ -272,6 +277,41 @@ final class CloudSyncTest {
     a.sync.keepPhone(a.game, "t1", "Game", seen);
     SaveFiles.importZip(a.game, "t1", "Game", Files.newInputStream(SaveFiles.walk(new File(a.game, "backups")).get(0).toPath()));
     assert a.save().equals("B2");
+  }
+
+  private static void beforeStarting() throws IOException {
+    Cloud c = new Cloud();
+    Phone a = new Phone(c), b = new Phone(c);
+    assert a.before() == START : "nothing anywhere";
+    a.play("1");
+    assert a.before() == START && c.sent == 0 : "not sent yet: sent after the game";
+    a.sync();
+    assert a.before() == START;
+    assert b.before() == GET && b.save() == null : "never had here";
+    b.restore();
+    b.play("2");
+    b.sync();
+    assert a.before() == GET && a.save().equals("1");
+    SaveFiles.erase(new File(b.game, "user"));
+    assert b.before() == START : "erased here: they come back only when asked for";
+    a.restore();
+    a.play("3");
+    a.sync();
+    assert b.before() == START : "the same, with newer ones there";
+    b.put("savedata/main", "B");
+    assert b.before() == ASK && b.save().equals("B");
+    b.put("savedata/main", "3"); // the same on both after all
+    assert b.before() == START && !b.pending();
+    a.open = "t1";
+    a.put("savedata/main", "4");
+    try {
+      b.play("5");
+      b.sync();
+      a.before();
+      assert false;
+    } catch (CloudSync.Open e) {
+      assert a.save().equals("4");
+    }
   }
 
   private static void onlyThisGamesFile() {

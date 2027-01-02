@@ -185,6 +185,16 @@ final class CloudPage extends Page {
     items.add(it);
   }
 
+  /** Which side to keep. there: the cloud's. */
+  static void choose(MenuView t, Game j, Dropbox.Remote there, String out, Runnable phone, Runnable fromCloud) {
+    long here = 0;
+    for (File f : SaveFiles.cloudFiles(j.saves())) here = Math.max(here, f.lastModified());
+    t.ask(new Dialog(t, "Which saves do you want to keep?", j.rom.title + " was played on two devices. The saves you don’t choose are kept as a backup on this phone.")
+        .button("This phone  ·  " + SaveFiles.date(here), SURE, phone)
+        .button("Cloud  ·  " + (there == null ? "?" : SaveFiles.date(there.modified)), Art.BLUE, fromCloud)
+        .button(out, Art.GREY, null).list().begin(2));
+  }
+
   private void chosen(Game j) {
     Dropbox.Remote there = cloud.file(j);
     String title = j.rom.title;
@@ -196,12 +206,7 @@ final class CloudPage extends Page {
         Dialog.notice(t, title, "This game has no saves yet. What you save in it is sent when you leave it.");
         return;
       case CONFLICT:
-        long here = 0;
-        for (File f : SaveFiles.cloudFiles(j.saves())) here = Math.max(here, f.lastModified());
-        t.ask(new Dialog(t, "Which saves do you want to keep?", title + " was played on two devices. The saves you don’t choose are kept as a backup on this phone.")
-            .button("This phone  ·  " + SaveFiles.date(here), SURE, () -> cloud.keepPhone(j))
-            .button("Cloud  ·  " + (there == null ? "?" : SaveFiles.date(there.modified)), Art.BLUE, () -> cloud.restore(Collections.singletonList(j)))
-            .button("Decide later", Art.GREY, null).list().begin(2));
+        choose(t, j, there, "Decide later", () -> cloud.keepPhone(j), () -> cloud.restore(Collections.singletonList(j)));
         return;
       default:
         Dialog q = new Dialog(t, title, there == null ? "Not in the cloud yet." : "In the cloud: " + SaveFiles.date(there.modified) + ", " + SaveFiles.sizeText(there.size)).list();

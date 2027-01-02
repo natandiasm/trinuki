@@ -12,8 +12,8 @@ import java.util.function.Predicate;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
-// One game's saves and the cloud's, brought to the same. What is here is never replaced without the player's word, nor
-// touched while the game is open; what is replaced, on either side, stays among the game's backups.
+// One game's saves and the cloud's, brought to the same. What is here is replaced only on the player's word, or
+// by what follows it as the game starts, and never touched while the game is open; what is replaced, on either side, stays among the game's backups.
 final class CloudSync {
   /** Held by whoever reads a game's saves whole or moves them; a game starts only when it is free. Never held over the network. */
   static final ReentrantLock SAVES = new ReentrantLock();
@@ -29,6 +29,9 @@ final class CloudSync {
 
   /** NOTHING: no saves on either side. NEWER, ONLY_CLOUD: there are some to restore. */
   enum Result { NOTHING, SAVED, NEWER, ONLY_CLOUD, CONFLICT }
+
+  /** What a game about to start needs. GET: the cloud's saves follow the ones here. ASK: both sides changed. */
+  enum Before { START, GET, ASK }
 
   /** The game is being played. */
   static final class Open extends IOException {
@@ -97,8 +100,8 @@ final class CloudSync {
     String here;
     SAVES.lock();
     try {
+      begin(name); // (before the look: a start just after it is marked again)
       closed(name);
-      begin(name);
       s = CloudState.read(folder);
       here = SaveFiles.fingerprint(new File(folder, "user"));
     } finally {
@@ -133,6 +136,27 @@ final class CloudSync {
     }
   }
 
+  /** Nothing is replaced yet. */
+  Before before(File folder, String name, String title, List<Dropbox.Remote> all) throws IOException {
+    Dropbox.Remote there = find(all, title, name);
+    CloudState s = CloudState.read(folder);
+    String here;
+    SAVES.lock();
+    try {
+      here = SaveFiles.fingerprint(new File(folder, "user"));
+    } finally {
+      SAVES.unlock();
+    }
+    switch (s.decide(here, there == null ? null : there.rev)) {
+      case DOWNLOAD:
+        return here == null && s.rev != null ? Before.START : Before.GET; // (erased here: only when asked for)
+      case CONFLICT:
+        return sync(folder, name, title, all) == Result.CONFLICT ? Before.ASK : Before.START; // (or the same on both)
+      default:
+        return Before.START;
+    }
+  }
+
   /** The cloud's saves in the game, the ones here kept as a backup. */
   void restore(File folder, String name, String title, List<Dropbox.Remote> all) throws IOException {
     closed(name);
@@ -142,8 +166,8 @@ final class CloudSync {
       String print = SaveFiles.inspectCloud(name, zip, unpacked());
       SAVES.lock();
       try {
-        closed(name);
         begin(name);
+        closed(name);
         try (java.io.InputStream in = new java.io.FileInputStream(zip)) {
           SaveFiles.importZip(folder, name, title, in);
         }

@@ -339,6 +339,56 @@ final class Cloud implements Dropbox.Tokens {
     });
   }
 
+  /** The saves a game starts with: the newest, or the ones the player chose. */
+  enum Which { NEWEST, PHONE, CLOUD }
+
+  /** A game waiting for its saves. All but over() on the screen's thread. */
+  interface Start {
+    /** No longer waited for: nothing more is begun. */
+    boolean over();
+    void getting();
+    /** Both sides changed: a choice first. there: the cloud's. */
+    void choose(Dropbox.Remote there);
+    /** To be started. problem: why the saves are the ones already here; null: as they should be, or no answer. */
+    void go(String problem);
+  }
+
+  /** One of choose and go is called once, unless it is over. */
+  void beforeStart(Game j, Which which, Start s) {
+    if (!connected() || trouble() == Trouble.AGAIN) {
+      s.go(which == Which.NEWEST ? null : "Connect your Dropbox again.");
+      return;
+    }
+    queue.execute(() -> {
+      if (s.over()) return;
+      String problem = null;
+      boolean getting = which != Which.NEWEST;
+      try {
+        list();
+        if (which == Which.PHONE) sync.keepPhone(j.folder, j.name, j.rom.title, files());
+        else {
+          if (which == Which.NEWEST) {
+            CloudSync.Before b = sync.before(j.folder, j.name, j.rom.title, files());
+            if (b == CloudSync.Before.ASK) {
+              mark(j.name, Status.CONFLICT);
+              screen.post(() -> s.choose(file(j)));
+              return;
+            }
+            getting = b == CloudSync.Before.GET;
+            if (getting) screen.post(s::getting);
+          }
+          if (s.over()) return;
+          if (getting) sync.restore(j.folder, j.name, j.rom.title, files());
+        }
+        mark(j.name, null);
+      } catch (IOException | RuntimeException e) {
+        if (getting) problem = offline(e) ? "Dropbox did not answer." : String.valueOf(e.getMessage());
+      }
+      String why = problem;
+      screen.post(() -> s.go(why));
+    });
+  }
+
   void keepPhone(Game j) {
     mark(j.name, Status.QUEUED);
     queue.execute(() -> each(Collections.singletonList(j), true, false, g -> {

@@ -355,7 +355,7 @@ final class MenuView extends View {
         else if (q != null) {
           playSoundEffect(SoundEffectConstants.CLICK);
           q.does.run();
-        } else if (!dragging && p == dialog && !dialog.box.contains(x, y)) dialog.back();
+        } else if (!dragging && p == dialog && !dialog.box.contains(x, y)) dialog.beside();
         dragging = false;
         return true;
       case MotionEvent.ACTION_CANCEL:
