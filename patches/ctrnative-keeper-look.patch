@@ -1,0 +1,157 @@
+diff -ru '--exclude=*.orig' a/src/host/fast_thread.hpp b/src/host/fast_thread.hpp
+--- a/src/host/fast_thread.hpp	2027-01-02 02:51:25.320877396 +0000
++++ b/src/host/fast_thread.hpp	2027-01-02 02:52:01.011086978 +0000
+@@ -26,6 +26,24 @@
+   std::this_thread::yield(); // whoever else is to run on this core
+ }
+ 
++// One turn of a short wait for `value` to change from `seen` (as stand_by: the core standing still until then, or some
++// 100 us at most)
++inline void watch_for_change(std::atomic<uint32_t>& value, uint32_t seen) {
++#if defined(__aarch64__) && defined(__linux__)
++  static const bool wakes = (getauxval(AT_HWCAP) & 1u << 2 /* EVTSTRM */) != 0 && !std::getenv("CTRN_NO_STAND_BY");
++  if (wakes) {
++    static_assert(sizeof value == sizeof(uint32_t));
++    uint32_t now;
++    __asm__ volatile("ldaxr %w0, %1" : "=r"(now), "+Q"(*reinterpret_cast<uint32_t*>(&value)) : : "memory");
++    if (now == seen) __asm__ volatile("wfe" : : : "memory");
++    else __asm__ volatile("clrex" : : : "memory");
++  }
++#else
++  (void)value, (void)seen;
++#endif
++  std::this_thread::yield(); // whoever else is to run on this core
++}
++
+ } // namespace host
+ 
+ // Android: the two threads a picture waits for (the one all the game's threads run on, the drawing worker) kept off the
+diff -ru '--exclude=*.orig' a/src/host/kernel.cpp b/src/host/kernel.cpp
+--- a/src/host/kernel.cpp	2027-01-02 02:51:25.326075316 +0000
++++ b/src/host/kernel.cpp	2027-01-02 02:52:06.558834519 +0000
+@@ -786,7 +786,7 @@
+   if (!stopped_.exchange(true)) why_ = why;
+   finished_.notify_all();
+   reached_.notify_all();
+-  wake_timekeeper_.notify_all();
++  wakes_.fetch_add(1, std::memory_order_release), wake_timekeeper_.notify_all();
+ }
+ 
+ void Kernel::native_call(Thread& self, const std::function<void()>& work) {
+@@ -1041,7 +1041,7 @@
+     next->core_given.store(true, std::memory_order_release);
+     next->baton.notify_one();
+   } else {
+-    wake_timekeeper_.notify_one(); // nobody can run: time will wake someone
++    wakes_.fetch_add(1, std::memory_order_release), wake_timekeeper_.notify_one(); // nobody can run: time will wake someone
+     if (freeze_) frozen_.notify_all();
+   }
+ }
+@@ -1131,7 +1131,7 @@
+ void Kernel::block(Thread& self, std::unique_lock<std::mutex>& lock) {
+   // a new deadline: the real-time timekeeper told only if it would wake later; the fixed step's looks at deadlines
+   // only once no thread can run, which hand_to tells it (a futex wake and a thread switch saved at each wait)
+-  if (!virtual_ && self.wake_at < keeper_until_) wake_timekeeper_.notify_one();
++  if (!virtual_ && self.wake_at < keeper_until_) wakes_.fetch_add(1, std::memory_order_release), wake_timekeeper_.notify_one();
+   if (!virtual_) return reschedule(self, lock);
+   // fixed step: the slice's instructions run so far are charged now, and the thread back with the core starts a slice
+   // fitted to where time is then. Left as it was, the slice begun long before ran out later and was charged whole, up
+@@ -1150,7 +1150,7 @@
+ void Kernel::advance_to(uint64_t ns, std::unique_lock<std::mutex>& lock) {
+   target_ns_ = ns;
+   host_turn_ = false;
+-  wake_timekeeper_.notify_all(); // the timekeeper, and a thread holding the core for the host (spend_slice)
++  wakes_.fetch_add(1, std::memory_order_release), wake_timekeeper_.notify_all(); // the timekeeper, and a thread holding the core for the host (spend_slice)
+   const auto host_turn = [&] {
+     if (stopped_) return true;
+     if (running_) return holding_ && vt_ns_ >= target_ns_; // a thread that spent its slice up to here: the host's turn
+@@ -1271,6 +1271,24 @@
+       lock.lock();
+     } else {
+       keeper_until_ = timed ? deadline - kSpin : deadline;
++#if defined(__ANDROID__)
++      // nobody can run, and what wakes one (the interrupt of a GPU request, most often) is mostly a fraction of a
++      // millisecond away: looked for a while first, the lock let go, the core standing still until it comes. Asleep, this
++      // thread woke 0.4 ms late on average, six times an image (Luigi's Mansion 2 on a Snapdragon 695), with the game
++      // waiting. CTRN_KEEPER_LOOK_US=n: so long (1000), 0: not
++      static const int look_us = std::getenv("CTRN_KEEPER_LOOK_US") ? std::atoi(std::getenv("CTRN_KEEPER_LOOK_US")) : 1000;
++      if (fibers_ && !running_ && look_us > 0) {
++        const uint32_t seen = wakes_.load(std::memory_order_acquire);
++        const Clock::time_point until = std::min<Clock::time_point>(keeper_until_, Clock::now() + std::chrono::duration_cast<Clock::duration>(std::chrono::microseconds(look_us)));
++        lock.unlock();
++        while (wakes_.load(std::memory_order_acquire) == seen && !stopped_ && Clock::now() < until) watch_for_change(wakes_, seen);
++        lock.lock();
++        if (wakes_.load(std::memory_order_acquire) != seen || stopped_ || Clock::now() >= keeper_until_) {
++          keeper_until_ = Clock::time_point{};
++          continue;
++        }
++      }
++#endif
+       wake_timekeeper_.wait_until(lock, keeper_until_);
+       keeper_until_ = Clock::time_point{}; // awake: every new deadline is seen at its next pass
+     }
+@@ -1494,7 +1512,7 @@
+   // by a game thread: its reschedule hands the core over; with a game thread running in fixed step, the
+   // timekeeper has nothing to do until none can
+   if (!by_game) poked_ = true;
+-  if (!by_game && !(virtual_ && running_)) wake_timekeeper_.notify_one();
++  if (!by_game && !(virtual_ && running_)) wakes_.fetch_add(1, std::memory_order_release), wake_timekeeper_.notify_one();
+ }
+ 
+ // CTRN_WAIT_STATS=seconds: each millisecond, every game thread's state and what it waits for (the objects, the call
+@@ -1574,7 +1592,7 @@
+ 
+ void Kernel::wake() {
+   poked_ = true;
+-  wake_timekeeper_.notify_one();
++  wakes_.fetch_add(1, std::memory_order_release), wake_timekeeper_.notify_one();
+ }
+ 
+ std::string Kernel::wait() {
+@@ -1583,7 +1601,7 @@
+     finished_.wait(lock, [&] { return stopped_.load(); });
+     for (auto& t : threads_) t->baton.notify_all(); // let the game threads see the stop
+   }
+-  wake_timekeeper_.notify_all();
++  wakes_.fetch_add(1, std::memory_order_release), wake_timekeeper_.notify_all();
+   if (keeper_.joinable()) keeper_.join();
+   return why_;
+ }
+@@ -1938,7 +1956,7 @@
+       t->interval = std::chrono::nanoseconds(std::max<int64_t>(interval, 0));
+       if (std::none_of(timers_.begin(), timers_.end(), [&](auto& w) { return w.lock() == t; })) timers_.push_back(t);
+       check_at_ = std::min(check_at_, t->at);
+-      if (!virtual_ && t->at < keeper_until_) wake_timekeeper_.notify_one();
++      if (!virtual_ && t->at < keeper_until_) wakes_.fetch_add(1, std::memory_order_release), wake_timekeeper_.notify_one();
+     } else if (number == 0x1C) {
+       t->at = Clock::time_point::max();
+     } else {
+@@ -2647,7 +2665,7 @@
+     for (auto& t : threads_)
+       if (t.get() != running_ && t->state != Thread::State::Dead) t->on_hand_code = hand_code_on_stack(*t);
+   preempt_ = true, poked_ = true;
+-  wake_timekeeper_.notify_all();
++  wakes_.fetch_add(1, std::memory_order_release), wake_timekeeper_.notify_all();
+   const bool done = frozen_.wait_for(lock, limit, [&] { return stopped_ || (!running_ && freeze_ready()); });
+   if (stopped_ || (!done && !keep)) thaw();
+   return done && !stopped_;
+@@ -2663,7 +2681,7 @@
+ void Kernel::thaw() {
+   freeze_ = 0;
+   poked_ = true;
+-  wake_timekeeper_.notify_all();
++  wakes_.fetch_add(1, std::memory_order_release), wake_timekeeper_.notify_all();
+ }
+ 
+ namespace {
+diff -ru '--exclude=*.orig' a/src/host/kernel.hpp b/src/host/kernel.hpp
+--- a/src/host/kernel.hpp	2027-01-02 02:51:25.326805491 +0000
++++ b/src/host/kernel.hpp	2027-01-02 02:52:01.010907302 +0000
+@@ -331,6 +331,7 @@
+   std::vector<void*> dead_fibers_;          // ended threads' stacks, freed by the timekeeper
+   std::atomic<bool> look_soon_{false};      // look_soon()
+   std::thread::id fibers_on_;               // the timekeeper's thread
++  std::atomic<uint32_t> wakes_{0};          // times the timekeeper was woken (its look before it sleeps: timekeeper)
+   std::atomic<bool> poked_{false};          // the host changed something a waiting thread may be woken by
+   Clock::time_point check_at_{};            // real time: when the running fiber next looks for a more urgent one
+   void wait_for_core(Thread& self, std::unique_lock<std::mutex>& lock);
