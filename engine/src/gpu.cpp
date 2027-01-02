@@ -243,14 +243,26 @@ void Queue::when_idle(std::function<void()> work) {
 wgpu::Buffer Stock::take(Context& g, const wgpu::BufferDescriptor& d) {
   if (!g.queue.threaded() || d.mappedAtCreation) return g.device.CreateBuffer(&d);
   constexpr size_t kKept = 3;                 // of a kind
-  constexpr uint64_t kMostBytes = 48u << 20;  // of all
+  constexpr uint64_t kMostBytes = 32u << 20;  // of all
   const std::pair<uint64_t, uint64_t> key{d.size, static_cast<uint64_t>(d.usage)};
   wgpu::Buffer made;
+  std::vector<wgpu::Buffer> unused; // let go of after the lock (that takes the device's)
   bool ask = false;
   {
     const std::lock_guard held(lock_);
+    if (++takes_ % 1024 == 0) // those of kinds no longer asked for
+      for (auto it = kinds_.begin(); it != kinds_.end();) {
+        Kind& k = it->second;
+        if (!k.lately && !k.asked) {
+          held_bytes_ -= it->first.first * k.ready.size();
+          for (wgpu::Buffer& b : k.ready) unused.push_back(std::move(b));
+          it = kinds_.erase(it);
+          continue;
+        }
+        k.lately = 0, ++it;
+      }
     Kind& k = kinds_[key];
-    ++k.taken;
+    ++k.taken, ++k.lately;
     if (!k.ready.empty()) made = std::move(k.ready.back()), k.ready.pop_back(), held_bytes_ -= d.size;
     if (k.taken >= 2 && !k.asked && k.ready.size() < kKept && held_bytes_ + d.size * kKept <= kMostBytes) k.asked = ask = true;
   }

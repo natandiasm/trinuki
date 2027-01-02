@@ -135,12 +135,13 @@ public:
 private:
   struct Kind {
     std::vector<wgpu::Buffer> ready;
-    uint32_t taken = 0;
+    uint32_t taken = 0, lately = 0; // lately: since the last look over them all
     bool asked = false;
   };
   std::mutex lock_;
   std::map<std::pair<uint64_t, uint64_t>, Kind> kinds_;
   uint64_t held_bytes_ = 0;
+  uint32_t takes_ = 0;
 };
 
 struct Context {

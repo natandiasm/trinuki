@@ -3285,7 +3285,7 @@ void Renderer::encode_draws(const wgpu::CommandEncoder& encoder, const std::vect
     for (Surface* s : clearing)
       if (s->clearing && s->view)
         for (const wgpu::TextureView& view : d.views)
-          if (view.Get() == s->view.Get() && s->clearing) begin_pass(s, nullptr), end_pass();
+          if (view.Get() == s->view.Get() && s->clearing) begin_pass(s->depth ? nullptr : s, s->depth ? s : nullptr), end_pass();
     if (d.op) {
       end_pass();
       (*d.op)(encoder);
